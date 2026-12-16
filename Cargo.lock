@@ -3825,7 +3825,7 @@ dependencies = [
 
 [[package]]
 name = "wavesprig-apo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "object",
  "wavesprig-core",
@@ -3839,7 +3839,7 @@ dependencies = [
 
 [[package]]
 name = "wavesprig-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "eframe",
  "egui_kittest",
@@ -3857,7 +3857,7 @@ dependencies = [
 
 [[package]]
 name = "wavesprig-capture"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "wavesprig-core",
  "wavesprig-dsp",
@@ -3866,7 +3866,7 @@ dependencies = [
 
 [[package]]
 name = "wavesprig-control"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3885,7 +3885,7 @@ dependencies = [
 
 [[package]]
 name = "wavesprig-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3894,7 +3894,7 @@ dependencies = [
 
 [[package]]
 name = "wavesprig-deploy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proptest",
  "serde",
@@ -3907,14 +3907,14 @@ dependencies = [
 
 [[package]]
 name = "wavesprig-dsp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "wavesprig-core",
 ]
 
 [[package]]
 name = "wavesprig-i18n"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fluent-syntax",
  "i18n-embed",
@@ -3925,7 +3925,7 @@ dependencies = [
 
 [[package]]
 name = "wavesprig-identify"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proptest",
  "serde",
@@ -3935,7 +3935,7 @@ dependencies = [
 
 [[package]]
 name = "wavesprig-messages"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "i18n-embed-fl",
  "rust-embed",
@@ -3948,7 +3948,7 @@ dependencies = [
 
 [[package]]
 name = "wavesprig-obs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "i18n-embed-fl",
  "rust-embed",
@@ -3966,7 +3966,7 @@ dependencies = [
 
 [[package]]
 name = "wavesprig-registration"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows 0.101.0",
  "windows-registry",
@@ -3974,7 +3974,7 @@ dependencies = [
 
 [[package]]
 name = "wavesprig-session"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "thiserror 2.0.21",
  "wavesprig-capture",
@@ -3991,7 +3991,7 @@ dependencies = [
 
 [[package]]
 name = "wavesprig-settings"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4001,7 +4001,7 @@ dependencies = [
 
 [[package]]
 name = "wavesprig-setup"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "i18n-embed-fl",
@@ -4021,7 +4021,7 @@ dependencies = [
 
 [[package]]
 name = "wavesprig-shm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "wavesprig-core",
  "wavesprig-transport",
@@ -4030,7 +4030,7 @@ dependencies = [
 
 [[package]]
 name = "wavesprig-simhost"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "serde",
@@ -4047,7 +4047,7 @@ dependencies = [
 
 [[package]]
 name = "wavesprig-transport"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "loom",
  "wavesprig-core",
@@ -4056,7 +4056,7 @@ dependencies = [
 
 [[package]]
 name = "wavesprig-win"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
