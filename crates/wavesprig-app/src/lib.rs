@@ -2,7 +2,7 @@
 
 mod app;
 mod locale;
-mod logo;
+pub mod logo;
 pub mod view;
 
 pub use app::App;

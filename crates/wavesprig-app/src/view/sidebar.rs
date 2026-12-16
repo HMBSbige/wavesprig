@@ -1,4 +1,6 @@
-use eframe::egui::{self, Align2, ComboBox, FontId, RichText, ScrollArea, Stroke, Ui, pos2, vec2};
+use eframe::egui::{
+    self, Align2, ComboBox, FontId, Image, RichText, ScrollArea, Stroke, Ui, Vec2, pos2, vec2,
+};
 use wavesprig_control::{Command, EndpointState, Snapshot};
 
 use super::theme::Palette;
@@ -17,8 +19,7 @@ pub(super) fn show(
     let p = Palette::of(ui);
     let l = &*locale;
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(30.0, 30.0), egui::Sense::hover());
-        logo::paint(ui.painter(), rect, p.accent, p.on_accent);
+        ui.add(Image::from_texture(&logo::texture(ui.ctx())).fit_to_exact_size(Vec2::splat(30.0)));
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.label(RichText::new("WaveSprig").strong().size(17.0));

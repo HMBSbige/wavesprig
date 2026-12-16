@@ -1,0 +1,154 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="32 14 960 960">
+  <title>WaveSprig</title>
+  <defs>
+    <linearGradient id="flow-in" gradientUnits="userSpaceOnUse" x1="66" y1="284" x2="254" y2="844">
+      <stop offset="0%" stop-color="#26c6ff"/>
+      <stop offset="26%" stop-color="#1770ff"/>
+      <stop offset="55%" stop-color="#5446ff"/>
+      <stop offset="77%" stop-color="#4517c9"/>
+      <stop offset="100%" stop-color="#260777"/>
+    </linearGradient>
+    <radialGradient id="intakeShade" gradientUnits="userSpaceOnUse" cx="300" cy="614" r="203">
+      <stop offset="0%" stop-color="#1c0088" stop-opacity="0.90"/>
+      <stop offset="34%" stop-color="#270398" stop-opacity="0.60"/>
+      <stop offset="74%" stop-color="#3b03bb" stop-opacity="0.17"/>
+      <stop offset="100%" stop-color="#5102ed" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="intakeLight" gradientUnits="userSpaceOnUse" cx="6" cy="362" r="220">
+      <stop offset="0%" stop-color="#a4fdff" stop-opacity="0.67"/>
+      <stop offset="42%" stop-color="#75e8ff" stop-opacity="0.4"/>
+      <stop offset="100%" stop-color="#51acff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="leftEdge" gradientUnits="userSpaceOnUse" x1="84" y1="277" x2="160" y2="690">
+      <stop offset="0%" stop-color="#dfffff" stop-opacity="0.45"/>
+      <stop offset="40%" stop-color="#8cefff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#9677ff" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="flow-up" gradientUnits="userSpaceOnUse" x1="282" y1="887" x2="416" y2="265">
+      <stop offset="0%" stop-color="#9142ff"/>
+      <stop offset="29%" stop-color="#574aff"/>
+      <stop offset="54%" stop-color="#2553ff"/>
+      <stop offset="80%" stop-color="#0038e3"/>
+      <stop offset="100%" stop-color="#200b7d"/>
+    </linearGradient>
+    <radialGradient id="liftShade" gradientUnits="userSpaceOnUse" cx="486" cy="465" r="219">
+      <stop offset="0%" stop-color="#19025a" stop-opacity="0.88"/>
+      <stop offset="37%" stop-color="#160492" stop-opacity="0.76"/>
+      <stop offset="70%" stop-color="#1f03a4" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#3100dd" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="liftLight" gradientUnits="userSpaceOnUse" x1="269" y1="689" x2="450" y2="727">
+      <stop offset="0%" stop-color="#41dfff" stop-opacity="0.18"/>
+      <stop offset="27%" stop-color="#2284ff" stop-opacity="0.09"/>
+      <stop offset="55%" stop-color="#5775ff" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#c396ff" stop-opacity="0.14"/>
+    </linearGradient>
+    <linearGradient id="arc" gradientUnits="userSpaceOnUse" x1="187" y1="848" x2="435" y2="353">
+      <stop offset="0%" stop-color="#e7b3ff" stop-opacity="0.45"/>
+      <stop offset="33%" stop-color="#80bbff" stop-opacity="0.28"/>
+      <stop offset="68%" stop-color="#68ddff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#22e4ff" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="flow-crest" gradientUnits="userSpaceOnUse" x1="421" y1="198" x2="596" y2="730">
+      <stop offset="0%" stop-color="#16d3f9"/>
+      <stop offset="26%" stop-color="#0099ff"/>
+      <stop offset="57%" stop-color="#1467fa"/>
+      <stop offset="79%" stop-color="#193ada"/>
+      <stop offset="100%" stop-color="#170f8d"/>
+    </linearGradient>
+    <radialGradient id="crestShade" gradientUnits="userSpaceOnUse" cx="661" cy="552" r="223">
+      <stop offset="0%" stop-color="#0d067e" stop-opacity="0.83"/>
+      <stop offset="45%" stop-color="#1712ad" stop-opacity="0.56"/>
+      <stop offset="100%" stop-color="#2847fe" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="crestLight" gradientUnits="userSpaceOnUse" cx="366" cy="199" r="210">
+      <stop offset="0%" stop-color="#72f5ff" stop-opacity="0.92"/>
+      <stop offset="53%" stop-color="#1be9ff" stop-opacity="0.52"/>
+      <stop offset="100%" stop-color="#51cdff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="crown" gradientUnits="userSpaceOnUse" x1="371" y1="275" x2="571" y2="514">
+      <stop offset="0%" stop-color="#e3ffff" stop-opacity="0.45"/>
+      <stop offset="54%" stop-color="#8bffff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#24c7ff" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="flow-stem" gradientUnits="userSpaceOnUse" x1="576" y1="783" x2="780" y2="111">
+      <stop offset="0%" stop-color="#054ed5"/>
+      <stop offset="24%" stop-color="#008fc9"/>
+      <stop offset="55%" stop-color="#00bcaf"/>
+      <stop offset="82%" stop-color="#08d280"/>
+      <stop offset="100%" stop-color="#82f247"/>
+    </linearGradient>
+    <radialGradient id="stemShade" gradientUnits="userSpaceOnUse" cx="757" cy="508" r="238">
+      <stop offset="0%" stop-color="#00117f" stop-opacity="0.93"/>
+      <stop offset="38%" stop-color="#015196" stop-opacity="0.62"/>
+      <stop offset="70%" stop-color="#0687a0" stop-opacity="0.31"/>
+      <stop offset="100%" stop-color="#06a58f" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="stemLight" gradientUnits="userSpaceOnUse" x1="676" y1="311" x2="844" y2="345">
+      <stop offset="0%" stop-color="#5cfce9" stop-opacity="0.16"/>
+      <stop offset="45%" stop-color="#20f9b6" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#07838f" stop-opacity="0.18"/>
+    </linearGradient>
+    <linearGradient id="greenEdge" gradientUnits="userSpaceOnUse" x1="595" y1="711" x2="793" y2="110">
+      <stop offset="0%" stop-color="#43deff" stop-opacity="0.09"/>
+      <stop offset="47%" stop-color="#56ffec" stop-opacity="0.31"/>
+      <stop offset="100%" stop-color="#c8ff94" stop-opacity="0.44"/>
+    </linearGradient>
+
+    <linearGradient id="flow-leaf" gradientUnits="userSpaceOnUse" x1="656" y1="842" x2="956" y2="365">
+      <stop offset="0%" stop-color="#005af5"/>
+      <stop offset="30%" stop-color="#00b9ea"/>
+      <stop offset="56%" stop-color="#00dba0"/>
+      <stop offset="81%" stop-color="#4bef53"/>
+      <stop offset="100%" stop-color="#c1f52a"/>
+    </linearGradient>
+    <radialGradient id="leafLight" gradientUnits="userSpaceOnUse" cx="702" cy="509" r="173">
+      <stop offset="0%" stop-color="#b5ffee" stop-opacity="0.43"/>
+      <stop offset="59%" stop-color="#13ffeb" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#22ffc6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="leafSide" gradientUnits="userSpaceOnUse" x1="771" y1="470" x2="898" y2="572">
+      <stop offset="0%" stop-color="#a5fffc" stop-opacity="0.07"/>
+      <stop offset="35%" stop-color="#6affe4" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#00a67c" stop-opacity="0.11"/>
+    </linearGradient>
+    <linearGradient id="vein" gradientUnits="userSpaceOnUse" x1="616" y1="838" x2="960" y2="379">
+      <stop offset="0%" stop-color="#87e7ff" stop-opacity="0.12"/>
+      <stop offset="41%" stop-color="#70fff7" stop-opacity="0.40"/>
+      <stop offset="100%" stop-color="#f6ff98" stop-opacity="0.48"/>
+    </linearGradient>
+  </defs>
+  <g id="intake-ribbon" fill="url(#flow-in)">
+    <path id="intake" d="M164 768C100 591 27 492 46 297Q49 265 79 279C202 336 242 470 293 606L329 700C310 811 267 843 230 843C199 843 180 812 164 768Z"/>
+    <use xlink:href="#intake" fill="url(#intakeShade)"/>
+    <use xlink:href="#intake" fill="url(#intakeLight)"/>
+    <path fill="url(#leftEdge)" d="M164 768C100 591 27 492 46 297Q47.5 281 55.75 276.5C121 398 157 460 183 595Q201 723 164 768Z"/>
+  </g>
+  <g id="lift-ribbon" fill="url(#flow-up)">
+    <path id="lift" d="M164 768C204 878 250 793 270 704L350 353Q367 279 422 257L541 294L434 730C408 836 365 888 302 888C238 888 194 851 164 768Z"/>
+    <use xlink:href="#lift" fill="url(#liftShade)"/>
+    <use xlink:href="#lift" fill="url(#liftLight)"/>
+    <path fill="url(#arc)" d="M164 768C204 878 250 793 270 704L350 353Q367 279 422 257C397 360 400 430 371 557C337 705 300 847 225 847C204 847 179 809.5 164 768Z"/>
+  </g>
+  <g id="crest-ribbon" fill="url(#flow-crest)">
+    <path id="crest" d="M350 353C373 252 414 203 476 203C540 203 582 256 609 360L692 694C606 835 551 762 511 614L440 351C417 267 366 282 350 353Z"/>
+    <use xlink:href="#crest" fill="url(#crestShade)"/>
+    <use xlink:href="#crest" fill="url(#crestLight)"/>
+    <path fill="url(#crown)" d="M350 353C373 252 414 203 476 203C540 203 582 256 609 360L642 494C561 283 400 136 350 353Z"/>
+  </g>
+  <g id="stem-ribbon" fill="url(#flow-stem)">
+    <path id="stem" d="M511 614C554 773 599 714 620 603L668 345C691 221 730 159 782 111Q808 87 816 118C856 273 788 393 765 645L737 778C669 828 641 859 599 828C565 803 544 736 511 614Z"/>
+    <use xlink:href="#stem" fill="url(#stemShade)"/>
+    <use xlink:href="#stem" fill="url(#stemLight)"/>
+    <path fill="url(#greenEdge)" d="M511 614C554 773 599 714 620 603L668 345C691 221 730 159 782 111Q795 99 803.5 100.75C746 217 732 403 675 578C604 796 551 762 511 614Z"/>
+  </g>
+  <g id="leaf-ribbon" fill="url(#flow-leaf)">
+    <path id="leaf" d="M599 828C669 879 670 709 706 562C730 464 809 389 949 365Q985 359 980 393C955 563 830 568 786 714C763 790 720 844 649 844C628 844 614 839 599 828Z"/>
+    <use xlink:href="#leaf" fill="url(#leafLight)"/>
+    <use xlink:href="#leaf" fill="url(#leafSide)"/>
+    <path fill="url(#vein)" d="M599 828C669 879 670 709 706 562C730 464 809 389 949 365Q967 362 974.75 369C851 427 795 619 725 749C669 853 625 847.2 599 828Z"/>
+  </g>
+</svg>
