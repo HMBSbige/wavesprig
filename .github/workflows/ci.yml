@@ -17,6 +17,9 @@ concurrency:
 jobs:
   check:
     runs-on: windows-latest
+    env:
+      # 界面渲染和信号处理测试在未优化的构建里太慢。
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
     steps:
       - uses: actions/checkout@v7
       # 会设置 CARGO_BUILD_WARNINGS=deny：rustc 与 clippy 的警告都算失败。
@@ -26,6 +29,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked
       - run: cargo test --workspace --locked
+
+  loom:
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: --cfg loom
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
       - run: cargo test --package wavesprig-transport --test loom --release --locked
-        env:
-          RUSTFLAGS: --cfg loom
