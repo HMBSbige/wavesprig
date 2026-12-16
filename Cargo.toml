@@ -1,0 +1,67 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+wavesprig-apo = { path = "crates/wavesprig-apo" }
+wavesprig-capture = { path = "crates/wavesprig-capture" }
+wavesprig-control = { path = "crates/wavesprig-control" }
+wavesprig-core = { path = "crates/wavesprig-core" }
+wavesprig-deploy = { path = "crates/wavesprig-deploy" }
+wavesprig-dsp = { path = "crates/wavesprig-dsp" }
+wavesprig-i18n = { path = "crates/wavesprig-i18n" }
+wavesprig-identify = { path = "crates/wavesprig-identify" }
+wavesprig-messages = { path = "crates/wavesprig-messages" }
+wavesprig-registration = { path = "crates/wavesprig-registration" }
+wavesprig-session = { path = "crates/wavesprig-session" }
+wavesprig-settings = { path = "crates/wavesprig-settings" }
+wavesprig-shm = { path = "crates/wavesprig-shm" }
+wavesprig-simhost = { path = "crates/wavesprig-simhost" }
+wavesprig-transport = { path = "crates/wavesprig-transport" }
+wavesprig-win = { path = "crates/wavesprig-win" }
+
+clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu"] }
+egui_kittest = { version = "0.38", features = ["eframe", "wgpu"] }
+egui_system_font_provider = "0.38"
+fluent-syntax = "0.12"
+fontique = "0.14"
+i18n-embed = { version = "0.16", features = ["fluent-system"] }
+i18n-embed-fl = "0.10"
+loom = "0.7"
+object = { version = "0.41", default-features = false, features = ["read_core", "pe"] }
+proptest = { version = "1", default-features = false, features = ["std"] }
+rust-embed = { version = "8", features = ["debug-embed"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.11", default-features = false }
+thiserror = "2"
+uuid = "1"
+windows = "0.101"
+windows-core = "0.101"
+windows-registry = "0.101"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+unnecessary_safety_comment = "warn"
+unnecessary_safety_doc = "warn"
+
+# APO 与 OBS 插件是宿主进程加载的 DLL：保留默认的 panic = "unwind"，
+# 由 FFI 边界捕获，而不是让 abort 拖垮 audiodg 或 OBS。
+[profile.release]
+codegen-units = 1
+lto = true

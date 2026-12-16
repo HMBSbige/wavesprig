@@ -1,0 +1,17 @@
+[package]
+name = "wavesprig-settings"
+description = "每端点分流设置与流来源确认的持久化"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+wavesprig-core.workspace = true
+
+[lints]
+workspace = true

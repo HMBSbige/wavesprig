@@ -1,0 +1,29 @@
+[package]
+name = "wavesprig-setup"
+description = "提权助手：执行一次部署操作后退出"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+i18n-embed-fl.workspace = true
+object.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+wavesprig-core.workspace = true
+wavesprig-deploy.workspace = true
+wavesprig-i18n.workspace = true
+wavesprig-messages.workspace = true
+wavesprig-win.workspace = true
+
+[dev-dependencies]
+wavesprig-i18n = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

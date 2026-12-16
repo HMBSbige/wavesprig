@@ -1,0 +1,36 @@
+name: Release
+
+on:
+  push:
+    tags: [v*]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: ci
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache: false
+      - name: Check version
+        run: |
+          $version = (cargo pkgid --package wavesprig-app).Split('#')[-1]
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Tag $env:GITHUB_REF_NAME does not match version $version" }
+          "ARCHIVE=WaveSprig-$version-win-x64.zip" >> $env:GITHUB_ENV
+      - run: cargo build --release --locked --package wavesprig-app --package wavesprig-setup --package wavesprig-apo --package wavesprig-obs
+      - name: Package
+        run: |
+          $files = 'wavesprig.exe', 'wavesprig-setup.exe', 'wavesprig_apo.dll', 'wavesprig_obs.dll' | ForEach-Object { "target/release/$_" }
+          Compress-Archive -LiteralPath ($files + 'LICENSE') -DestinationPath $env:ARCHIVE
+      - run: gh release create $env:GITHUB_REF_NAME $env:ARCHIVE --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

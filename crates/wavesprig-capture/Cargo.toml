@@ -1,0 +1,19 @@
+[package]
+name = "wavesprig-capture"
+description = "接收引擎：附着、流选择、时钟恢复、多流时间线、输出块"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wavesprig-core.workspace = true
+wavesprig-dsp.workspace = true
+wavesprig-transport.workspace = true
+
+[dev-dependencies]
+wavesprig-transport = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

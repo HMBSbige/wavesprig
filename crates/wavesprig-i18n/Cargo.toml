@@ -1,0 +1,23 @@
+[package]
+name = "wavesprig-i18n"
+description = "多语言机制：支持的语言、语言协商与文案加载"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+fluent-syntax = { workspace = true, optional = true }
+i18n-embed.workspace = true
+i18n-embed-fl.workspace = true
+rust-embed.workspace = true
+
+[features]
+testing = ["dep:fluent-syntax"]
+
+[dev-dependencies]
+wavesprig-i18n = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

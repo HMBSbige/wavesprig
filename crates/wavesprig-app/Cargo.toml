@@ -1,0 +1,31 @@
+[package]
+name = "wavesprig-app"
+description = "WaveSprig 管理界面（egui 原生窗口）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "wavesprig"
+path = "src/main.rs"
+
+[dependencies]
+eframe.workspace = true
+egui_system_font_provider.workspace = true
+fontique.workspace = true
+i18n-embed-fl.workspace = true
+rust-embed.workspace = true
+wavesprig-control.workspace = true
+wavesprig-i18n.workspace = true
+wavesprig-messages.workspace = true
+
+[dev-dependencies]
+egui_kittest.workspace = true
+wavesprig-core.workspace = true
+wavesprig-deploy.workspace = true
+wavesprig-i18n = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

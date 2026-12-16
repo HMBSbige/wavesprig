@@ -1,0 +1,36 @@
+[package]
+name = "wavesprig-obs"
+description = "OBS 音源插件：obs.dll FFI、源属性、数据投递"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# OBS 以文件名作模块名：部署时复制为 wavesprig.dll。
+# rlib 只为让 `cargo test` 同时构建 cdylib，供真实 libobs 测试加载。
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+i18n-embed-fl.workspace = true
+rust-embed.workspace = true
+wavesprig-core.workspace = true
+wavesprig-i18n.workspace = true
+wavesprig-identify.workspace = true
+wavesprig-messages.workspace = true
+wavesprig-session.workspace = true
+wavesprig-settings.workspace = true
+wavesprig-shm.workspace = true
+wavesprig-win.workspace = true
+
+[dev-dependencies]
+wavesprig-i18n = { workspace = true, features = ["testing"] }
+wavesprig-transport.workspace = true
+
+[dev-dependencies.windows]
+workspace = true
+features = ["Win32_System_LibraryLoader"]
+
+[lints]
+workspace = true

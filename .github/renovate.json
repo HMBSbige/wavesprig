@@ -1,0 +1,48 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "assignees": [
+    "HMBSbige"
+  ],
+  "extends": [
+    "config:recommended",
+    ":configMigration",
+    ":automergeBranch",
+    ":maintainLockFilesMonthly"
+  ],
+  "schedule": [
+    "* 0-3 8-14 * 3"
+  ],
+  "labels": [
+    "dependencies"
+  ],
+  "lockFileMaintenance": {
+    "automerge": true
+  },
+  "packageRules": [
+    {
+      "matchIsBreaking": false,
+      "automerge": true
+    },
+    {
+      "matchSourceUrls": [
+        "https://github.com/microsoft/windows-rs"
+      ],
+      "groupName": "windows-rs"
+    },
+    {
+      "matchSourceUrls": [
+        "https://github.com/emilk/egui"
+      ],
+      "groupName": "egui"
+    },
+    {
+      "matchPackageNames": [
+        "i18n-embed",
+        "i18n-embed-fl",
+        "rust-embed"
+      ],
+      "groupName": "i18n-embed",
+      "separateMajorMinor": false
+    }
+  ]
+}

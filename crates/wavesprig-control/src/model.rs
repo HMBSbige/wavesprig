@@ -1,0 +1,604 @@
+//! 界面读取的不可变快照与界面发送的命令。
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Serialize;
+pub use wavesprig_capture::StreamCounters as Counters;
+use wavesprig_core::{App, EndpointId, EndpointState, OutputLayout, StreamFormat, StreamKey};
+use wavesprig_deploy::helper::{Exit, Output};
+use wavesprig_deploy::ports::PortError;
+use wavesprig_deploy::{Operation, ProtectionBlock, Reason, SignatureStatus};
+pub use wavesprig_dsp::ChannelLevel as Level;
+use wavesprig_identify::CaptureRule;
+use wavesprig_session::{
+    AttributionStatus, ConfirmedBy, IdentifyError, RunningApp, SessionError, SourceError,
+    StreamState,
+};
+use wavesprig_settings::{RouteSettings, Settings};
+pub use wavesprig_transport::Failure as ApoFailure;
+
+use crate::health::Health;
+
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub endpoints: Arc<[Endpoint]>,
+    pub loading: bool,
+    pub inventory_errors: Vec<PortError>,
+    pub system: SystemStatus,
+    pub task: Option<Task>,
+    pub monitor: Option<Monitor>,
+    pub recording: Option<Recording>,
+    pub recordings_dir: PathBuf,
+    pub settings: Arc<SettingsView>,
+    pub obs: Arc<ObsView>,
+    pub report: Option<Result<ReportView, PortError>>,
+    pub language: Option<String>,
+    pub capture: CaptureView,
+}
+
+impl Snapshot {
+    pub fn endpoint(&self, id: EndpointId) -> Option<&Endpoint> {
+        self.endpoints.iter().find(|e| e.id == id)
+    }
+
+    pub fn busy(&self) -> bool {
+        self.task
+            .as_ref()
+            .is_some_and(|t| matches!(t.state, TaskState::Running { .. }))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SystemStatus {
+    /// 音频保护开启时，音频引擎只加载微软签名链的 DLL。
+    pub audio_process_protected: bool,
+    pub protection_blocks: Vec<ProtectionBlock>,
+    pub apo_dll_present: bool,
+    /// 签名无法判定时为 `None`，评估按未签名处理。
+    pub apo_signature: Option<SignatureStatus>,
+    pub helper: PathBuf,
+    pub helper_present: bool,
+    pub registered: Vec<String>,
+    pub component: ComponentStatus,
+    pub install_refused: Vec<Reason>,
+    /// 未完成事务的操作；下一次部署操作会先回滚它。
+    pub pending: Option<Operation>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComponentStatus {
+    #[default]
+    Unregistered,
+    Current,
+    Outdated,
+    Missing,
+    Unknown,
+}
+
+impl ComponentStatus {
+    pub fn needs_update(self) -> bool {
+        matches!(self, Self::Outdated | Self::Missing)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Endpoint {
+    pub id: EndpointId,
+    pub name: String,
+    pub device: String,
+    /// 系统未列出时为 `None`。
+    pub state: Option<EndpointState>,
+    pub is_default: bool,
+    pub format: Option<StreamFormat>,
+    pub chain: EffectChain,
+    pub deployment: Deployment,
+    pub health: Health,
+    pub hub: Option<HubView>,
+}
+
+/// 系统只要发现 SFX、MFX 或 EFX 就会忽略 LFX/GFX，界面只展示实际生效的链。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EffectChain {
+    pub store_present: bool,
+    pub effects_disabled: bool,
+    pub stream: Vec<Effect>,
+    pub mode: Vec<Effect>,
+    pub endpoint: Vec<Effect>,
+    pub lfx: Option<Effect>,
+    pub gfx: Option<Effect>,
+}
+
+impl EffectChain {
+    pub fn modern(&self) -> bool {
+        !(self.stream.is_empty() && self.mode.is_empty() && self.endpoint.is_empty())
+    }
+
+    pub fn pre_mix(&self) -> &[Effect] {
+        if self.modern() {
+            &self.stream
+        } else {
+            self.lfx.as_slice()
+        }
+    }
+
+    pub fn post_mix(&self) -> Vec<&Effect> {
+        if self.modern() {
+            self.mode.iter().chain(&self.endpoint).collect()
+        } else {
+            self.gfx.iter().collect()
+        }
+    }
+
+    pub fn our_position(&self) -> Option<usize> {
+        self.pre_mix().iter().position(Effect::is_ours)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Effect {
+    pub clsid: String,
+    pub name: Option<String>,
+    pub role: EffectRole,
+}
+
+impl Effect {
+    pub fn display_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.clsid)
+    }
+
+    pub fn is_ours(&self) -> bool {
+        self.role != EffectRole::Foreign
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EffectRole {
+    Foreign,
+    Tap,
+    Host { hosted: Box<Effect> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Deployment {
+    Ready,
+    Unsupported {
+        reasons: Vec<Reason>,
+    },
+    Enabled,
+    /// 有部署记录，但效果链里已没有 WaveSprig（多为驱动更新）。
+    Overridden,
+    Modified {
+        changes: usize,
+    },
+    /// 效果链中有 WaveSprig 条目，但没有部署记录。
+    Unrecorded,
+    Unknown {
+        error: PortError,
+    },
+}
+
+impl Deployment {
+    pub fn entry_present(&self) -> bool {
+        matches!(
+            self,
+            Self::Enabled | Self::Modified { .. } | Self::Unrecorded
+        )
+    }
+
+    pub(crate) fn deployed(&self) -> bool {
+        self.entry_present() || matches!(self, Self::Overridden)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubView {
+    pub host_pid: Option<u32>,
+    pub streams: usize,
+    /// 其中最近有数据到达的流（见 [`wavesprig_session::receiving`]）。播放器暂停后可能保持流打开。
+    pub receiving: usize,
+    pub streams_opened: u64,
+    pub streams_rejected: u64,
+    pub failures: u64,
+    pub last_failure: Option<ApoFailure>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Enable,
+    Repair,
+    Disable,
+    Recover,
+    RestartAudio,
+    Uninstall,
+    FinishUninstall,
+    UpdateComponent,
+    ProtectAudio,
+    UnprotectAudio,
+}
+
+impl Action {
+    pub fn targets_endpoint(self) -> bool {
+        matches!(self, Self::Enable | Self::Repair | Self::Disable)
+    }
+
+    /// 执行前须在界面中说明影响并二次确认。
+    pub fn needs_confirmation(self) -> bool {
+        matches!(
+            self,
+            Self::RestartAudio | Self::Uninstall | Self::FinishUninstall | Self::UnprotectAudio
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Task {
+    pub action: Action,
+    pub endpoint: Option<EndpointId>,
+    pub state: TaskState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TaskState {
+    Running {
+        step: TaskStep,
+    },
+    /// 用户在 UAC 提示中取消，不算错误。
+    Cancelled,
+    Finished(TaskResult),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStep {
+    Preparing,
+    WaitingForApproval,
+    RestartingAudio,
+    FinishingUninstall,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TaskResult {
+    pub success: bool,
+    pub outcome: TaskOutcome,
+    pub next: Option<Action>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TaskOutcome {
+    Report(Box<Output>),
+    Exited {
+        exit: Exit,
+        read_error: Option<PortError>,
+    },
+    Crashed {
+        code: u32,
+    },
+    HelperMissing {
+        path: PathBuf,
+    },
+    LaunchFailed {
+        error: PortError,
+    },
+    NoUserSid {
+        error: PortError,
+    },
+    NoEndpoint,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaptureView {
+    pub rule: CaptureRule,
+    /// 逐流选择模式下勾选的流；只对当前这一代流有效，不保存，流结束即移除。
+    pub streams: BTreeSet<StreamKey>,
+    /// 最近一次保存偏好失败的原因；改动在本次运行中仍然生效。
+    pub save_error: Option<PortError>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Monitor {
+    pub endpoint: EndpointId,
+    pub error: Option<MonitorError>,
+    pub preview_support: PreviewSupport,
+    pub preview: Option<Preview>,
+    pub confirm_error: Option<ConfirmFailure>,
+}
+
+/// 只允许 RAW 播放，避免试听信号再次进入分流点。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PreviewSupport {
+    #[default]
+    Unchecked,
+    Supported,
+    Unsupported,
+    /// 无法检查；下次开始监测时重试。
+    Failed(PortError),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    pub stream: StreamKey,
+    pub state: PreviewState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewState {
+    Playing,
+    Failed(PortError),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfirmFailure {
+    Ended,
+    /// 已在本程序生效，但没能写入共用的确认文件，OBS 暂时看不到；内容是英文细节。
+    NotSaved(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MonitorError {
+    Start(PortError),
+    Session(SessionError),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recording {
+    pub endpoint: EndpointId,
+    pub state: RecordingState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordingState {
+    Recording,
+    /// 已停止并收尾；`error` 非空表示因错误提前停止，已写入的部分仍可用。
+    Stopped {
+        files: Vec<PathBuf>,
+        progress: RecordingProgress,
+        error: Option<RecordingError>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordingError {
+    NoMonitor,
+    DiskFull { path: PathBuf },
+    Failed(PortError),
+}
+
+/// 高频变化的实时数据：只在界面需要时读取，不触发重绘通知。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Live {
+    pub link: LinkState,
+    /// 打开的流，按显示顺序：先出现的在前，长时间没有数据的排在最后，不随电平变化。
+    pub streams: Vec<StreamRow>,
+    pub apps: Vec<RunningApp>,
+    /// 当前范围需要识别、来源未定而未录入的出过声的流数。
+    pub undecided: usize,
+    pub identify_errors: Vec<IdentifyError>,
+    pub layout: OutputLayout,
+    pub levels: Vec<Level>,
+    pub totals: Counters,
+    pub recording: Option<RecordingProgress>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum LinkState {
+    #[default]
+    Stopped,
+    Starting,
+    WaitingForHub {
+        reason: SourceError,
+    },
+    Idle,
+    /// 有声音在播放，但没有一条在采集范围内（或来源尚未判定）。
+    OutOfScope,
+    Receiving,
+    Failed {
+        reason: SourceError,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreamRow {
+    pub key: StreamKey,
+    pub format: StreamFormat,
+    /// 最近约 1 秒内有数据到达。
+    pub receiving: bool,
+    pub dormant: bool,
+    pub level: f32,
+    pub source: Source,
+    pub candidates: Vec<App>,
+    pub capture: StreamCapture,
+    /// 录入的流的接收统计；未录入的流不经过引擎，没有统计。
+    pub stats: Option<StreamStats>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    Confirmed { app: App, by: ConfirmedBy },
+    Guessed(App),
+    Unknown,
+}
+
+impl Source {
+    pub fn status(&self) -> AttributionStatus<'_> {
+        match self {
+            Self::Confirmed { app, by } => AttributionStatus::Confirmed { app, by: *by },
+            Self::Guessed(app) => AttributionStatus::Guessed(app),
+            Self::Unknown => AttributionStatus::Unknown,
+        }
+    }
+
+    pub fn user_confirmed(&self) -> Option<&App> {
+        match self {
+            Self::Confirmed {
+                app,
+                by: ConfirmedBy::User,
+            } => Some(app),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamCapture {
+    Recorded,
+    OutOfScope,
+    /// 当前范围需要它的来源，但来源未定，未录入。
+    Undecided,
+    /// 当前范围需要它的来源，而它打开以来还没出过声，无从识别，未录入。不计入来源未定。
+    Silent,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreamStats {
+    pub state: StreamState,
+    pub drift_ppm: f64,
+    /// 已缓冲的数据（秒）。
+    pub buffered: f64,
+    pub counters: Counters,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecordingProgress {
+    pub duration: Duration,
+    pub bytes: u64,
+    pub gaps: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SettingsView {
+    pub path: PathBuf,
+    pub current: Settings,
+    pub dirty: bool,
+    pub problem: Option<SettingsProblem>,
+    pub changed_on_disk: bool,
+}
+
+impl SettingsView {
+    pub fn route(&self, endpoint: EndpointId) -> RouteSettings {
+        self.current.route(endpoint)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+pub enum SettingsProblem {
+    Corrupt(String),
+    Unreadable(String),
+    SaveFailed(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObsView {
+    pub installs: Vec<ObsInstall>,
+    pub detection_errors: Vec<PortError>,
+    pub plugins_dir: PathBuf,
+    pub source: PathBuf,
+    pub source_present: bool,
+    pub plugin: PluginState,
+    pub last_result: Option<ObsResult>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObsResult {
+    Installed { path: PathBuf },
+    Updated { path: PathBuf },
+    AlreadyCurrent,
+    Removed,
+    NotInstalled,
+    Failed(ObsError),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObsError {
+    SourceMissing { path: PathBuf, error: PortError },
+    InUse { path: PathBuf },
+    Write { path: PathBuf, error: PortError },
+}
+
+impl ObsResult {
+    pub fn succeeded(&self) -> bool {
+        !matches!(self, Self::Failed(_))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObsInstall {
+    pub source: ObsSource,
+    pub path: PathBuf,
+    pub version: Option<[u16; 4]>,
+    pub running: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObsSource {
+    Installer,
+    Steam,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginState {
+    #[default]
+    NotInstalled,
+    Outdated,
+    Current,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportView {
+    pub text_path: PathBuf,
+    pub json_path: PathBuf,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    Refresh,
+    Run {
+        action: Action,
+        endpoint: Option<EndpointId>,
+    },
+    DismissTask,
+    StartMonitor(EndpointId),
+    StopMonitor,
+    StartRecording {
+        endpoint: EndpointId,
+        mix: bool,
+        raw: bool,
+    },
+    StopRecording,
+    SetRecordingsDir(PathBuf),
+    EditRoute {
+        endpoint: EndpointId,
+        route: RouteSettings,
+    },
+    SaveSettings,
+    RevertSettings,
+    /// 备份损坏的设置文件后以默认值重建。
+    ResetSettings,
+    RefreshObs,
+    InstallObsPlugin,
+    RemoveObsPlugin,
+    ExportDiagnostics,
+    Reveal(PathBuf),
+    SetLanguage(Option<String>),
+    SetCaptureRule(CaptureRule),
+    SelectStream {
+        stream: StreamKey,
+        selected: bool,
+    },
+    ConfirmSource {
+        stream: StreamKey,
+        app: Option<App>,
+    },
+    Preview(Option<StreamKey>),
+}

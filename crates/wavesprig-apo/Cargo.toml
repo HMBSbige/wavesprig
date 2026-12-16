@@ -1,0 +1,38 @@
+[package]
+name = "wavesprig-apo"
+description = "音频引擎加载的 COM DLL：透明分流流效果的输入，可托管端点原有的 SFX"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wavesprig-core.workspace = true
+wavesprig-registration.workspace = true
+wavesprig-shm.workspace = true
+wavesprig-transport.workspace = true
+windows-registry.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Media_Audio_Apo",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+]
+
+[dev-dependencies]
+object.workspace = true
+wavesprig-simhost.workspace = true
+
+[lints]
+workspace = true
