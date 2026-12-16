@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/images/icon.png" width="96" alt="">
+<img src="assets/icon.png" width="96" alt="">
 
 # WaveSprig
 

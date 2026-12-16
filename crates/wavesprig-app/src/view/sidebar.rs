@@ -4,8 +4,8 @@ use wavesprig_control::{Command, EndpointState, Snapshot};
 use super::theme::Palette;
 use super::widgets::{elided, nav_row};
 use super::{Page, Tab, UiState};
-use crate::icon::paint_logo;
 use crate::locale::{Language, Locale, t};
+use crate::logo;
 
 pub(super) fn show(
     ui: &mut Ui,
@@ -18,7 +18,7 @@ pub(super) fn show(
     let l = &*locale;
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(30.0, 30.0), egui::Sense::hover());
-        paint_logo(ui.painter(), rect, p.accent, p.on_accent);
+        logo::paint(ui.painter(), rect, p.accent, p.on_accent);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.label(RichText::new("WaveSprig").strong().size(17.0));

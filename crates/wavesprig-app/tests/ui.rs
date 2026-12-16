@@ -1735,18 +1735,6 @@ fn readme_images() {
             }
         }
     }
-    // 借一次渲染得到的图像缓冲写 PNG，免得为此直接依赖图像库。
-    let mut h = sized_harness(
-        Snapshot::default(),
-        UiState::default(),
-        Theme::Light,
-        locale(Language::English),
-        egui::vec2(256.0, 256.0),
-        1.0,
-    );
-    let mut image = h.render().expect("渲染失败");
-    image.copy_from_slice(&wavesprig_app::icon::rgba(256));
-    image.save(dir.join("icon.png")).unwrap();
 }
 
 #[test]

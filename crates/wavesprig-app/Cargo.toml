@@ -21,6 +21,9 @@ wavesprig-control.workspace = true
 wavesprig-i18n.workspace = true
 wavesprig-messages.workspace = true
 
+[build-dependencies]
+winresource.workspace = true
+
 [dev-dependencies]
 egui_kittest.workspace = true
 wavesprig-core.workspace = true

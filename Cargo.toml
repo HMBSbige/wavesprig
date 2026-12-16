@@ -47,6 +47,7 @@ uuid = "1"
 windows = "0.101"
 windows-core = "0.101"
 windows-registry = "0.101"
+winresource = { version = "0.1", default-features = false }
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }

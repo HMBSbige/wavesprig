@@ -22,6 +22,9 @@ wavesprig-i18n.workspace = true
 wavesprig-messages.workspace = true
 wavesprig-win.workspace = true
 
+[build-dependencies]
+winresource.workspace = true
+
 [dev-dependencies]
 wavesprig-i18n = { workspace = true, features = ["testing"] }
 

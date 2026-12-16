@@ -1,8 +1,8 @@
 //! 界面只读控制器快照，通过命令请求操作。
 
 mod app;
-pub mod icon;
 mod locale;
+mod logo;
 pub mod view;
 
 pub use app::App;
