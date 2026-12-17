@@ -61,7 +61,6 @@ mod tests {
     use wavesprig_core::App;
 
     use super::*;
-    use crate::testing::TempDir;
 
     fn app(name: &str) -> App {
         name.parse().unwrap()
@@ -69,7 +68,7 @@ mod tests {
 
     #[test]
     fn only_missing_preferences_use_the_default_scope() {
-        let temp = TempDir::new("preferences");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join(FILE_NAME);
         assert_eq!(load(&path), Preferences::default());
         std::fs::write(&path, br#"{"language":7}"#).unwrap();
@@ -97,7 +96,7 @@ mod tests {
 
     #[test]
     fn each_item_falls_back_on_its_own() {
-        let temp = TempDir::new("preferences-items");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join(FILE_NAME);
         std::fs::write(
             &path,
@@ -127,7 +126,7 @@ mod tests {
 
     #[test]
     fn saved_preferences_match_json_contract() {
-        let temp = TempDir::new("preferences-save");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("nested").join(FILE_NAME);
         let preferences = Preferences {
             language: Some("zh-CN".into()),

@@ -3,8 +3,7 @@ use eframe::egui::{
     Ui, pos2, vec2,
 };
 use wavesprig_control::{
-    Action, Command, Deployment, Effect, EffectRole, Endpoint, HELPER_NAME, Health, Reason,
-    Snapshot,
+    Action, Command, Deployment, Effect, EffectRole, Endpoint, Health, Reason, Snapshot,
 };
 
 use super::theme::{Palette, card, card_frame};
@@ -23,7 +22,7 @@ pub(super) fn show(
     l: &Locale,
     out: &mut Vec<Command>,
 ) {
-    status(ui, snapshot, endpoint, state, l, out);
+    status(ui, !snapshot.busy(), endpoint, state, l, out);
     ui.add_space(12.0);
     section_card(ui, &t!(l, "signal-path"), |ui| {
         ui.add_space(4.0);
@@ -37,7 +36,7 @@ pub(super) fn show(
 
 fn status(
     ui: &mut Ui,
-    snapshot: &Snapshot,
+    enabled: bool,
     endpoint: &Endpoint,
     state: &mut UiState,
     l: &Locale,
@@ -64,9 +63,8 @@ fn status(
             ui.add_space(6.0);
             let actions = health.actions(&endpoint.deployment);
             if !actions.is_empty() {
-                let enabled = !snapshot.busy() && snapshot.system.helper_present;
                 ui.horizontal_wrapped(|ui| {
-                    for (i, action) in actions.into_iter().enumerate() {
+                    for (i, &action) in actions.iter().enumerate() {
                         let label = match (action, health) {
                             (Action::RestartAudio, _) => t!(l, "button-restart-audio"),
                             (Action::UnprotectAudio, _) => t!(l, "button-unprotect-audio"),
@@ -74,19 +72,8 @@ fn status(
                             (other, _) => l.action(other),
                         };
                         let primary = i == 0 && action != Action::Disable;
-                        let button = admin_button(ui, l, &label, primary, enabled);
-                        let button = if snapshot.system.helper_present {
-                            button
-                        } else {
-                            button.on_disabled_hover_text(t!(
-                                l,
-                                "helper-not-found",
-                                name = HELPER_NAME
-                            ))
-                        };
-                        if button.clicked() {
-                            let target = action.targets_endpoint().then_some(endpoint.id);
-                            request(action, target, state, out);
+                        if admin_button(ui, l, &label, primary, enabled).clicked() {
+                            request(action, Some(endpoint.id), state, out);
                         }
                     }
                 });

@@ -49,12 +49,13 @@ pub(super) fn show(
                     dismiss(ui, l, out);
                 });
             }),
-            TaskState::Finished(result) => {
-                let color = if result.success { p.good } else { p.error };
-                let (summary, notes) = l.outcome(&result.outcome);
+            TaskState::Finished(outcome) => {
+                let success = outcome.succeeded();
+                let color = if success { p.good } else { p.error };
+                let (summary, notes) = l.outcome(outcome);
                 frame(ui, color, |ui| {
                     ui.horizontal(|ui| {
-                        let head = if result.success {
+                        let head = if success {
                             t!(l, "task-done", title = title.as_str())
                         } else {
                             t!(l, "task-failed", title = title.as_str())
@@ -67,9 +68,9 @@ pub(super) fn show(
                         ui.label(RichText::new(format!("· {note}")).small().color(p.weak));
                     }
                     // 卸载后只提示恢复音频保护，不代用户开启。
-                    if result.success
+                    if success
                         && matches!(task.action, Action::Uninstall | Action::FinishUninstall)
-                        && !snapshot.system.audio_process_protected
+                        && snapshot.system.audio_process_protected == Some(false)
                     {
                         ui.label(t!(
                             l,
@@ -77,12 +78,10 @@ pub(super) fn show(
                             page = t!(l, "nav-recovery")
                         ));
                     }
-                    if let Some(next) = result.next {
+                    if let Some(next) = outcome.next_action() {
                         ui.add_space(2.0);
                         if admin_button(ui, l, &l.action(next), true, !busy).clicked() {
-                            let endpoint =
-                                next.targets_endpoint().then_some(task.endpoint).flatten();
-                            request(next, endpoint, state, out);
+                            request(next, task.endpoint, state, out);
                         }
                     }
                 });
@@ -147,13 +146,9 @@ fn component(
             let text = t!(l, "update-refused", reason = l.messages.reason(reason));
             ui.label(RichText::new(format!("· {text}")).color(p.warning));
         }
-        let allowed = !snapshot.busy()
-            && system.helper_present
-            && system.apo_dll_present
-            && system.install_refused.is_empty();
         ui.add_space(2.0);
         let label = l.action(Action::UpdateComponent);
-        if admin_button(ui, l, &label, true, allowed).clicked() {
+        if admin_button(ui, l, &label, true, snapshot.can_update_component()).clicked() {
             request(Action::UpdateComponent, None, state, out);
         }
     });

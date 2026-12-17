@@ -353,7 +353,7 @@ mod tests {
     use wavesprig_transport::{BlockInfo, Samples, StreamWriter};
 
     use super::*;
-    use crate::testing::{TempDir, read_wav};
+    use crate::testing::read_wav;
 
     fn finish(recorder: Recorder) -> (Vec<PathBuf>, RecordingProgress) {
         let RecordingState::Stopped {
@@ -370,7 +370,7 @@ mod tests {
 
     #[test]
     fn mix_fills_gaps_splits_on_format_change_and_finalizes() {
-        let temp = TempDir::new("mix");
+        let temp = tempfile::tempdir().unwrap();
         let stereo = StreamFormat::new(48_000, 2, ChannelMask::STEREO).unwrap();
         let mono = StreamFormat::new(48_000, 1, ChannelMask::MONO).unwrap();
         let (tx, rx) = mpsc::sync_channel(8);
@@ -420,7 +420,7 @@ mod tests {
 
     #[test]
     fn raw_recording_ignores_residue_present_at_start() {
-        let temp = TempDir::new("raw-residue");
+        let temp = tempfile::tempdir().unwrap();
         let endpoint = test_endpoint(0);
         let (_hub, writer) = open_writer(endpoint, [""; 0]).unwrap();
         let format = StreamFormat::new(48_000, 2, ChannelMask::STEREO).unwrap();
@@ -463,7 +463,7 @@ mod tests {
 
     #[test]
     fn raw_recording_follows_the_selection() {
-        let temp = TempDir::new("raw-selection");
+        let temp = tempfile::tempdir().unwrap();
         let endpoint = test_endpoint(1);
         let (_hub, writer) = open_writer(endpoint, [""; 0]).unwrap();
         let format = StreamFormat::new(48_000, 2, ChannelMask::STEREO).unwrap();
@@ -514,7 +514,7 @@ mod tests {
 
     #[test]
     fn unwritable_folder_is_reported() {
-        let temp = TempDir::new("mix-bad");
+        let temp = tempfile::tempdir().unwrap();
         let blocker = temp.path().join("file");
         std::fs::write(&blocker, b"x").unwrap();
         let error = Recorder::start(

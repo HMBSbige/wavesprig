@@ -15,32 +15,17 @@ pub(super) fn show(
 ) {
     let p = Palette::of(ui);
     let system = &snapshot.system;
-    let busy = snapshot.busy();
+    let enabled = !snapshot.busy();
     ui.label(RichText::new(t!(l, "nav-recovery")).heading().strong());
     ui.add_space(8.0);
 
     section_card(ui, &t!(l, "environment"), |ui| {
         fields("system").show(ui, |ui| {
-            let dll = match (system.apo_dll_present, system.apo_signature) {
-                (false, _) => RichText::new(t!(l, "missing")).color(p.error),
-                (true, Some(signature)) => RichText::new(t!(
-                    l,
-                    "apo-present",
-                    signature = l.messages.signature(signature)
-                )),
-                (true, None) => RichText::new(t!(l, "apo-unknown-signature")),
+            let signature = match system.apo_signature {
+                Some(signature) => l.messages.signature(signature),
+                None => t!(l, "apo-unknown-signature"),
             };
-            field(ui, "APO DLL".into(), dll);
-            field(
-                ui,
-                t!(l, "helper"),
-                if system.helper_present {
-                    RichText::new(t!(l, "present"))
-                } else {
-                    let path = system.helper.display().to_string();
-                    RichText::new(t!(l, "helper-missing", path = path)).color(p.error)
-                },
-            );
+            field(ui, t!(l, "embedded-apo"), signature);
             let status = l.component(system.component);
             let component = RichText::new(match system.registered.as_slice() {
                 [] => status,
@@ -71,9 +56,17 @@ pub(super) fn show(
     ui.add_space(12.0);
 
     section_card(ui, &t!(l, "recovery-actions"), |ui| {
-        let enabled = !busy && system.helper_present;
         fields("recovery").show(ui, |ui| {
-            protection(ui, system, enabled, state, l, out);
+            protection(
+                ui,
+                system,
+                enabled
+                    && (system.audio_process_protected == Some(true)
+                        || snapshot.inventory_errors.is_empty()),
+                state,
+                l,
+                out,
+            );
             for (action, label, text) in [
                 (
                     Action::Recover,
@@ -96,16 +89,11 @@ pub(super) fn show(
                     t!(l, "uninstall-text"),
                 ),
             ] {
-                let allowed = enabled
-                    && match action {
-                        Action::Recover => system.pending.is_some(),
-                        Action::UpdateComponent => {
-                            system.component.needs_update()
-                                && system.apo_dll_present
-                                && system.install_refused.is_empty()
-                        }
-                        _ => true,
-                    };
+                let allowed = match action {
+                    Action::Recover => enabled && system.pending.is_some(),
+                    Action::UpdateComponent => snapshot.can_update_component(),
+                    _ => enabled,
+                };
                 action_button(ui, l, &label, allowed, action, state, out);
                 ui.label(RichText::new(text).color(p.weak));
                 ui.end_row();
@@ -189,7 +177,12 @@ fn protection(
     out: &mut Vec<Command>,
 ) {
     let p = Palette::of(ui);
-    let (action, label, status, text) = if system.audio_process_protected {
+    let Some(protected) = system.audio_process_protected else {
+        ui.label(t!(l, "protection-unknown"));
+        ui.end_row();
+        return;
+    };
+    let (action, label, status, text) = if protected {
         (
             Action::UnprotectAudio,
             t!(l, "button-unprotect-audio"),

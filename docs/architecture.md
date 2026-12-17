@@ -32,7 +32,7 @@ flowchart LR
 | 播放与分流 | [apo](../crates/wavesprig-apo) 运行在音频引擎内。收发双方通过 [shm](../crates/wavesprig-shm) 映射共享内存，遵循 [transport](../crates/wavesprig-transport) 定义的广播协议。 |
 | 采集与混音 | [obs](../crates/wavesprig-obs) 和桌面应用的服务层 [control](../crates/wavesprig-control) 共用 [session](../crates/wavesprig-session)，但各自创建采集会话。 |
 | 接收逻辑 | `session` 连接 Windows 音频会话与接收引擎。[identify](../crates/wavesprig-identify) 判定哪些流可以录入，[capture](../crates/wavesprig-capture) 对齐各流并调用 [dsp](../crates/wavesprig-dsp) 处理音频。 |
-| 部署与恢复 | `control` 调用提权助手 [setup](../crates/wavesprig-setup)。[deploy](../crates/wavesprig-deploy) 决定如何修改和恢复效果链，[win](../crates/wavesprig-win) 负责读写系统状态。`win` 和 `apo` 共用 [registration](../crates/wavesprig-registration) 查询原效果的注册。 |
+| 部署与恢复 | `control` 以管理员权限启动 `wavesprig.exe --setup`，由 [setup](../crates/wavesprig-setup) 执行部署。[deploy](../crates/wavesprig-deploy) 决定如何修改和恢复效果链，[win](../crates/wavesprig-win) 负责读写系统状态。`win` 和 `apo` 共用 [registration](../crates/wavesprig-registration) 查询原效果的注册。 |
 
 ## 关键设计决策
 

@@ -1,107 +1,14 @@
-//! APO DLL 的静态检查、按内容安装与旧版本清理。
-
-use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
-use object::LittleEndian as LE;
-use object::pe;
-use object::read::pe::{ImageNtHeaders, PeFile64, ResourceNameOrId};
+use crate::Failure;
 use sha2::{Digest, Sha256};
 use wavesprig_core::apo::APO_DLL_NAME;
-use wavesprig_deploy::helper::Note;
-use wavesprig_deploy::ports::PortError;
-
-#[derive(Debug, thiserror::Error)]
-pub(super) enum DllError {
-    #[error("access {}", path.display())]
-    Io { path: PathBuf, source: io::Error },
-    #[error("not a valid 64-bit PE file: {0}")]
-    NotPe(#[from] object::Error),
-    #[error("machine type 0x{found:04x} doesn't match this computer (0x{expected:04x})")]
-    Machine { found: u16, expected: u16 },
-    #[error("not a DLL")]
-    NotDll,
-    #[error("DllGetClassObject is not exported by name")]
-    MissingExport,
-    #[error("depends on the VC++ runtime {0}, which isn't part of Windows")]
-    VcRuntime(String),
-    #[error("embeds a manifest resource; the protected audio process refuses to load it")]
-    EmbeddedManifest,
-}
-
-impl From<DllError> for PortError {
-    fn from(error: DllError) -> Self {
-        match &error {
-            DllError::Io { source, .. } => wavesprig_win::io_error(&error, source),
-            _ => Self::other(error.to_string()),
-        }
-    }
-}
-
-fn io_error(path: &Path) -> impl FnOnce(io::Error) -> DllError + '_ {
-    move |source| DllError::Io {
-        path: path.to_owned(),
-        source,
-    }
-}
-
-const HOST_MACHINE: u16 = if cfg!(target_arch = "aarch64") {
-    pe::IMAGE_FILE_MACHINE_ARM64.0
-} else {
-    pe::IMAGE_FILE_MACHINE_AMD64.0
-};
-
-pub(super) fn check(data: &[u8]) -> Result<(), DllError> {
-    let file = PeFile64::parse(data)?;
-    let header = file.nt_headers().file_header();
-    let machine = header.machine.get(LE).0;
-    if machine != HOST_MACHINE {
-        return Err(DllError::Machine {
-            found: machine,
-            expected: HOST_MACHINE,
-        });
-    }
-    if header.characteristics.get(LE).0 & pe::IMAGE_FILE_DLL.0 == 0 {
-        return Err(DllError::NotDll);
-    }
-
-    let exports = file.export_table()?.ok_or(DllError::MissingExport)?;
-    if !exports
-        .exports()?
-        .iter()
-        .any(|e| e.name == Some(b"DllGetClassObject"))
-    {
-        return Err(DllError::MissingExport);
-    }
-    if let Some(imports) = file.import_table()? {
-        let mut descriptors = imports.descriptors()?;
-        while let Some(descriptor) = descriptors.next()? {
-            let name = imports.name(descriptor.name.get(LE))?;
-            let name = String::from_utf8_lossy(name).to_ascii_lowercase();
-            if ["vcruntime", "msvcp"].iter().any(|p| name.starts_with(p)) {
-                return Err(DllError::VcRuntime(name));
-            }
-        }
-    }
-
-    if let Some(resources) = file
-        .data_directories()
-        .resource_directory(data, &file.section_table())?
-    {
-        let root = resources.root()?;
-        if root
-            .entries
-            .iter()
-            .any(|e| matches!(e.name_or_id(), ResourceNameOrId::Id(pe::RT_MANIFEST)))
-        {
-            return Err(DllError::EmbeddedManifest);
-        }
-    }
-    Ok(())
-}
+use wavesprig_deploy::helper::{Exit, Note};
+use wavesprig_deploy::{DeployError, Deployer};
+use wavesprig_win::{check_apo, io_error, replace_dll};
 
 fn content_hash(data: &[u8]) -> String {
     let mut hash = String::with_capacity(32);
@@ -125,39 +32,76 @@ pub(super) struct Installed {
 }
 
 /// 按内容分目录，避免覆盖音频引擎仍在使用的 DLL。
-pub(super) fn install(source: &Path, root: &Path) -> Result<Installed, DllError> {
-    let data = fs::read(source).map_err(io_error(source))?;
-    check(&data)?;
-    let hash = content_hash(&data);
-    let dir = root.join(&hash);
-    let path = dir.join(APO_DLL_NAME);
+pub(super) fn install(data: &[u8], root: &Path) -> Result<Installed, Failure> {
+    check_apo(data).map_err(|e| Failure(Exit::InvalidDll, e))?;
+    let hash = content_hash(data);
+    let path = root.join(&hash).join(APO_DLL_NAME);
     let reused = fs::read(&path).is_ok_and(|existing| existing == data);
     if !reused {
-        fs::create_dir_all(&dir).map_err(io_error(&dir))?;
-        let temp = path.with_added_extension(format!("{}.tmp", std::process::id()));
-        fs::write(&temp, &data).map_err(io_error(&temp))?;
-        fs::rename(&temp, &path).map_err(|e| {
-            _ = fs::remove_file(&temp);
-            io_error(&path)(e)
-        })?;
+        replace_dll(&path, data).map_err(|e| Failure(Exit::Failed, e))?;
     }
     Ok(Installed { path, hash, reused })
 }
 
-pub(super) fn sweep(root: &Path, keep: &BTreeSet<&Path>) -> Vec<Note> {
-    let Ok(entries) = fs::read_dir(root) else {
-        return Vec::new();
+pub(super) fn cleanup(deployer: &Deployer<'_>, root: &Path, uninstall: bool) -> Vec<Note> {
+    let failed = |error: DeployError| {
+        vec![Note::CleanupFailed {
+            error: error.into(),
+        }]
+    };
+    let state = match deployer.state() {
+        Ok(state) if state.journal.is_some() => return vec![Note::CleanupDeferred],
+        Ok(state) => state,
+        Err(error) => return failed(error),
+    };
+    let registrations = match deployer.registrations(&state) {
+        Ok(registrations) => registrations,
+        Err(error) => return failed(error),
+    };
+    let keep: Vec<_> = registrations
+        .values()
+        .filter_map(|r| Path::new(&r.server_path).parent()?.file_name())
+        .collect();
+    let notes = sweep(root, &keep);
+    if uninstall && registrations.is_empty() {
+        _ = fs::remove_dir(root);
+        if let Some(parent) = root.parent() {
+            _ = fs::remove_dir(parent);
+        }
+    }
+    notes
+}
+
+fn sweep(root: &Path, keep: &[&OsStr]) -> Vec<Note> {
+    let failed = |e| Note::CleanupFailed {
+        error: io_error(format_args!("enumerate {}", root.display()), &e),
+    };
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => return vec![failed(e)],
     };
     let mut notes = Vec::new();
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        let ours = entry.file_name().to_str().is_some_and(is_hash_dir);
-        if !ours || !dir.is_dir() || keep.contains(dir.as_path()) {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                notes.push(failed(e));
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(is_hash_dir)
+            || keep.iter().any(|hash| hash.eq_ignore_ascii_case(&name))
+        {
             continue;
         }
-        if let Err(e) = fs::remove_dir_all(&dir) {
+        let dir = entry.path();
+        if dir.is_dir()
+            && let Err(e) = fs::remove_dir_all(&dir)
+        {
             notes.push(Note::StaleVersionKept {
-                error: wavesprig_win::io_error(format_args!("remove {}", dir.display()), &e),
+                error: io_error(format_args!("remove {}", dir.display()), &e),
                 path: dir.to_string_lossy().into_owned(),
             });
         }
@@ -170,50 +114,84 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_non_dll_images() {
-        let exe = fs::read(std::env::current_exe().unwrap()).unwrap();
-        assert!(matches!(check(&exe), Err(DllError::NotDll)));
-        assert!(matches!(check(b"MZ not really"), Err(DllError::NotPe(_))));
-    }
+    fn install_validates_bytes_and_reuses_only_identical_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("apo");
+        assert!(install(b"invalid", &root).is_err());
+        assert!(!root.exists());
 
-    #[test]
-    fn system_dlls_are_classified() {
         let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
-        let kernel32 = fs::read(system.join("kernel32.dll")).unwrap();
-        assert!(matches!(check(&kernel32), Err(DllError::MissingExport)));
         let apo = fs::read(system.join("WMALFXGFXDSP.dll")).unwrap();
-        check(&apo).unwrap();
+        let first = install(&apo, &root).unwrap();
+        assert!(!first.reused);
+        assert_eq!(first.path, root.join(content_hash(&apo)).join(APO_DLL_NAME));
+        assert_eq!(fs::read(&first.path).unwrap(), apo);
+        assert!(install(&apo, &root).unwrap().reused);
+
+        fs::write(&first.path, b"damaged").unwrap();
+        assert!(!install(&apo, &root).unwrap().reused);
+        assert_eq!(fs::read(first.path).unwrap(), apo);
     }
 
     #[test]
-    fn hash_names_only_match_our_directories() {
-        let hash = content_hash(b"abc");
-        assert_eq!(hash, "ba7816bf8f01cfea414140de5dae2223");
-        assert!(is_hash_dir(&hash));
-        assert!(!is_hash_dir("BA7816BF8F01CFEA414140DE5DAE2223"));
-        assert!(!is_hash_dir("logs"));
+    fn sweep_retries_after_dll_is_released() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let stale = root.path().join(content_hash(b"stale"));
+        fs::create_dir(&stale).unwrap();
+        let locked = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(stale.join(APO_DLL_NAME))
+            .unwrap();
+        assert!(matches!(
+            sweep(root.path(), &[]).as_slice(),
+            [Note::StaleVersionKept { .. }]
+        ));
+        drop(locked);
+        assert!(sweep(root.path(), &[]).is_empty());
+        assert!(!stale.exists());
     }
 
     #[test]
-    fn sweep_keeps_registered_and_foreign_entries() {
-        let root =
-            std::env::temp_dir().join(format!("wavesprig-sweep-test-{}", std::process::id()));
-        let keep = root.join(content_hash(b"keep"));
+    fn cleanup_preserves_pending_registered_and_foreign_versions() {
+        use wavesprig_deploy::memory::MemorySystem;
+        use wavesprig_deploy::{ComponentRegistration, DeploymentState, Journal, Operation};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         let older = root.join(content_hash(b"older"));
         let stale = root.join(content_hash(b"stale"));
         let foreign = root.join("notes");
-        for dir in [&keep, &older, &stale, &foreign] {
+        for dir in [&older, &stale, &foreign] {
             fs::create_dir_all(dir).unwrap();
         }
-        let notes = sweep(&root, &BTreeSet::from([keep.as_path(), older.as_path()]));
-        let survived = (
-            keep.is_dir(),
-            older.is_dir(),
-            foreign.is_dir(),
-            stale.exists(),
-        );
-        fs::remove_dir_all(&root).unwrap();
+        let system = MemorySystem::default();
+        let deployer = Deployer::new(&system, &system, &system, &system);
+        let pending = DeploymentState {
+            journal: Some(Journal {
+                operation: Operation::Update,
+                steps: vec![],
+            }),
+            ..Default::default()
+        };
+        system.external(|w| w.state = Some(serde_json::to_string(&pending).unwrap()));
+        assert_eq!(cleanup(&deployer, root, false), [Note::CleanupDeferred]);
+        assert!(stale.exists());
+
+        let alias = root
+            .join(content_hash(b"older").to_ascii_uppercase())
+            .join(APO_DLL_NAME);
+        let registered = ComponentRegistration::wavesprig(alias.to_string_lossy());
+        system.external(|w| {
+            w.state = None;
+            w.components.insert(registered.clsid, registered);
+        });
+        let notes = cleanup(&deployer, root, false);
         assert!(notes.is_empty(), "{notes:?}");
-        assert_eq!(survived, (true, true, true, false));
+        assert!(older.is_dir() && foreign.is_dir());
+        assert!(!stale.exists());
     }
 }

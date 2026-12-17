@@ -238,7 +238,16 @@ fn every_text(m: &Messages) -> Vec<String> {
     ] {
         outputs.push(succeeded(Action::Enable, outcome, changed));
     }
-    outputs.push(output(Action::Uninstall, Exit::RestartRequired, None));
+    let mut leftover = succeeded(
+        Action::Uninstall,
+        Outcome::Uninstalled {
+            endpoints: Vec::new(),
+            retained: None,
+        },
+        true,
+    );
+    leftover.exit = Exit::Failed;
+    outputs.push(leftover);
     outputs.extend(errors.into_iter().map(|e| failed(Exit::Store, e)));
     let mut full = succeeded(Action::Enable, Outcome::Enabled, true);
     full.report.as_mut().unwrap().recovered = Some(Recovery {

@@ -8,7 +8,7 @@ use wavesprig_shm::{is_process_alive, open_writer, qpc_now};
 use wavesprig_transport::{BlockInfo, Samples};
 
 use super::{fake_endpoint, test_config};
-use crate::testing::{TempDir, read_wav};
+use crate::testing::read_wav;
 use crate::{Command, Controller, LinkState, RecordingState};
 
 const RATE: u32 = 48_000;
@@ -69,7 +69,7 @@ fn wait_for(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
 
 #[test]
 fn monitor_levels_and_both_recordings_from_a_fake_host() {
-    let temp = TempDir::new("hub");
+    let temp = tempfile::tempdir().unwrap();
     let endpoint = fake_endpoint(9);
     let stop = Arc::new(AtomicBool::new(false));
     let host = fake_host(endpoint, Arc::clone(&stop));

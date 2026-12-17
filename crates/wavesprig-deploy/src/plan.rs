@@ -44,6 +44,16 @@ pub struct Environment {
     pub signature: SignatureStatus,
 }
 
+impl Environment {
+    /// 只读评估时将未验证的签名视为未签名；部署时须使用实际验签结果。
+    pub fn preview(audio_process_protected: bool, signature: Option<SignatureStatus>) -> Self {
+        Self {
+            audio_process_protected,
+            signature: signature.unwrap_or(SignatureStatus::Unsigned),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectChange {
     pub key: PropertyKey,

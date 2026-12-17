@@ -7,6 +7,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 use wavesprig_core::{EndpointId, OutputLayout};
 
 mod streams;
@@ -221,22 +222,19 @@ fn io_detail(error: &io::Error) -> String {
     }
 }
 
+fn ensure_parent(path: &Path) -> io::Result<&Path> {
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    fs::create_dir_all(dir)?;
+    Ok(dir)
+}
+
 pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        fs::create_dir_all(dir)?;
-    }
-    let temp = path.with_added_extension(format!("{}.tmp", std::process::id()));
-    let written = (|| {
-        let mut file = fs::File::create(&temp)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    written
+    let dir = ensure_parent(path)?;
+    let mut temp = NamedTempFile::new_in(dir)?;
+    temp.write_all(data)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -245,21 +243,15 @@ mod tests {
 
     const ID: EndpointId = EndpointId::from_u128(0x64634a52_d17a_46b5_8915_4c2ee5695a3f);
 
-    pub(super) struct TempDir(pub(super) PathBuf);
-
-    impl TempDir {
-        pub(super) fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("wavesprig-settings-{name}-{}", std::process::id()));
-            fs::create_dir(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    #[test]
+    fn atomic_write_leaves_an_existing_pid_temp_file_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let other = path.with_added_extension(format!("{}.tmp", std::process::id()));
+        fs::write(&other, b"keep").unwrap();
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"new");
+        assert_eq!(fs::read(other).unwrap(), b"keep");
     }
 
     #[test]
@@ -295,8 +287,8 @@ mod tests {
 
     #[test]
     fn tolerates_unknown_and_missing_fields_and_normalizes() {
-        let dir = TempDir::new("normalize");
-        let path = dir.0.join("settings.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
         let json = serde_json::json!({
             "version": 1,
             "futureField": [1, 2],
@@ -323,8 +315,8 @@ mod tests {
 
     #[test]
     fn corrupt_file_is_kept_and_reported() {
-        let dir = TempDir::new("corrupt");
-        let path = dir.0.join("settings.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
         for data in [
             r#"{ "version": 1, "endpoints": { "not-a-guid": {} } }"#,
             "{ truncated",
@@ -349,8 +341,8 @@ mod tests {
 
     #[test]
     fn watcher_reports_changes_only() {
-        let dir = TempDir::new("watch");
-        let path = dir.0.join("nested/settings.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/settings.json");
         let mut watcher = SettingsWatcher::new(&path);
         assert!(watcher.poll().is_none());
         let mut settings = Settings::default();

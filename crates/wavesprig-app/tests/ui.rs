@@ -184,12 +184,9 @@ fn snapshot() -> Snapshot {
         loading: false,
         inventory_errors: Vec::new(),
         system: SystemStatus {
-            audio_process_protected: true,
+            audio_process_protected: Some(true),
             protection_blocks: Vec::new(),
-            apo_dll_present: true,
             apo_signature: Some(SignatureStatus::Microsoft),
-            helper: r"C:\Program Files\WaveSprig\wavesprig-setup.exe".into(),
-            helper_present: true,
             registered: vec![r"C:\Program Files\WaveSprig\apo\3f9a1c\wavesprig_apo.dll".into()],
             component: ComponentStatus::Current,
             install_refused: Vec::new(),
@@ -222,9 +219,7 @@ fn snapshot() -> Snapshot {
                 },
             ],
             detection_errors: Vec::new(),
-            plugins_dir: r"C:\ProgramData\obs-studio\plugins".into(),
-            source: r"C:\Program Files\WaveSprig\wavesprig_obs.dll".into(),
-            source_present: true,
+            plugin_dir: r"C:\ProgramData\obs-studio\plugins\wavesprig".into(),
             plugin: PluginState::Outdated,
             last_result: None,
         }),
@@ -234,20 +229,11 @@ fn snapshot() -> Snapshot {
     }
 }
 
-fn finished(
-    action: Action,
-    endpoint: Option<EndpointId>,
-    output: Output,
-    next: Option<Action>,
-) -> Task {
+fn finished(action: Action, endpoint: Option<EndpointId>, output: Output) -> Task {
     Task {
         action,
         endpoint,
-        state: TaskState::Finished(TaskResult {
-            success: output.exit == Exit::Success,
-            outcome: TaskOutcome::Report(Box::new(output)),
-            next,
-        }),
+        state: TaskState::Finished(TaskOutcome::Report(Box::new(output))),
     }
 }
 
@@ -289,12 +275,7 @@ fn uninstall(retained: bool) -> Task {
         Exit::Success
     };
     let output = output(HelperAction::Uninstall, exit, report);
-    finished(
-        Action::Uninstall,
-        None,
-        output,
-        retained.then_some(Action::FinishUninstall),
-    )
+    finished(Action::Uninstall, None, output)
 }
 
 fn enabled() -> Task {
@@ -315,17 +296,12 @@ fn enabled() -> Task {
         signature: SignatureStatus::Microsoft,
         audio_process_protected: true,
     });
-    finished(
-        Action::Enable,
-        Some(HEADSET),
-        output,
-        Some(Action::RestartAudio),
-    )
+    finished(Action::Enable, Some(HEADSET), output)
 }
 
 fn unprotected(blocks: Vec<ProtectionBlock>) -> Snapshot {
     let mut snapshot = snapshot();
-    snapshot.system.audio_process_protected = false;
+    snapshot.system.audio_process_protected = Some(false);
     snapshot.system.protection_blocks = blocks;
     snapshot
 }
@@ -814,6 +790,8 @@ fn obs_and_recovery_pages() {
     assert_eq!(take(&mut h), [Command::InstallObsPlugin]);
 
     click(&mut h, "诊断与恢复");
+    assert!(h.query_by_label("内嵌 APO").is_some());
+    assert!(h.query_by_label("微软签名").is_some());
     h.get_by_label("卸载 WaveSprig…").click();
     h.run_steps(3);
     assert!(
@@ -852,6 +830,14 @@ fn settings_edits_and_corrupt_file() {
 
 #[test]
 fn audio_protection_toggle_on_the_maintenance_page() {
+    let mut unknown = snapshot();
+    unknown.system.audio_process_protected = None;
+    let mut h = harness(unknown, ui_state(SPEAKERS, Page::Recovery));
+    h.run_steps(3);
+    assert!(h.query_by_label("音频保护：未知").is_some());
+    assert!(h.query_by_label("开启音频保护").is_none());
+    assert!(h.query_by_label("关闭音频保护…").is_none());
+
     let mut h = harness(snapshot(), ui_state(SPEAKERS, Page::Recovery));
     h.run_steps(3);
     assert!(
@@ -954,7 +940,7 @@ fn finished_uninstall_mentions_audio_protection() {
     h.run_steps(3);
     assert!(h.query_by_label(hint).is_some());
 
-    done.system.audio_process_protected = true;
+    done.system.audio_process_protected = Some(true);
     let mut h = harness(done, ui_state(SPEAKERS, Page::Recovery));
     h.run_steps(3);
     assert!(h.query_by_label(hint).is_none());
@@ -1626,7 +1612,7 @@ fn readme_snapshot(language: Language) -> Snapshot {
         &["Game.exe", "Discord.exe"],
     );
     snapshot.endpoints = Arc::from([speakers, headset, display]);
-    snapshot.system.audio_process_protected = false;
+    snapshot.system.audio_process_protected = Some(false);
     snapshot.monitor = Some(Monitor {
         endpoint: README_HEADSET,
         ..monitor_info()

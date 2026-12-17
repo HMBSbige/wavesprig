@@ -292,6 +292,9 @@ impl Messages {
                     _ => fl!(self.loader, "output-failed", error = error()),
                 }
             }
+            Exit::Failed if output.command == Action::Uninstall && output.report.is_some() => {
+                fl!(self.loader, "output-uninstall-leftover")
+            }
             Exit::InvalidArgument | Exit::Failed => {
                 fl!(self.loader, "output-failed", error = error())
             }
@@ -339,9 +342,6 @@ impl Messages {
             )) => {
                 let reasons = self.list(retained.reasons.iter().map(|r| self.retain_reason(r)));
                 fl!(self.loader, "output-uninstall-retained", reasons = reasons)
-            }
-            _ if output.command == Action::Uninstall && output.exit == Exit::RestartRequired => {
-                fl!(self.loader, "output-uninstall-leftover")
             }
             Some((Outcome::Updated { registered: false }, _)) => {
                 fl!(self.loader, "output-update-unregistered")

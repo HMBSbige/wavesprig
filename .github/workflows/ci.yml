@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    outputs:
+      artifact:
+        value: ${{ jobs.package.outputs.artifact }}
 
 permissions:
   contents: read
@@ -15,6 +18,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  package:
+    runs-on: windows-latest
+    outputs:
+      artifact: ${{ steps.package.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - run: cargo xtask build --release
+      - id: package
+        run: |
+          $version = (cargo pkgid --package wavesprig-app).Split('#')[-1]
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match version $version"
+          }
+          Copy-Item LICENSE target/release/
+          "artifact=WaveSprig-$version-win-x64" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.artifact }}
+          path: |
+            target/release/wavesprig.exe
+            target/release/LICENSE
+          if-no-files-found: error
+
   check:
     runs-on: windows-latest
     env:
@@ -27,8 +54,7 @@ jobs:
         with:
           components: clippy, rustfmt
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked
-      - run: cargo test --workspace --locked
+      - run: cargo xtask check
 
   loom:
     runs-on: windows-latest

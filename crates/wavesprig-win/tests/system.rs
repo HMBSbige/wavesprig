@@ -1,5 +1,4 @@
 use std::fs::{self, OpenOptions};
-use std::hash::{BuildHasher, RandomState};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -99,36 +98,16 @@ fn unsigned_binaries_are_detected() {
     assert!(dll_signature(&exe.with_extension("missing")).is_err());
 }
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        let random = RandomState::new().hash_one(std::time::SystemTime::now());
-        let dir = std::env::temp_dir().join(format!(
-            "wavesprig-probe-{}-{random:016x}",
-            std::process::id()
-        ));
-        fs::create_dir(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
-}
-
 fn is_loaded(path: &Path) -> bool {
     LoadedModules.is_loaded(path.to_str().unwrap()).unwrap()
 }
 
 #[test]
 fn loaded_modules_follow_load_library() {
-    let dir = TempDir::new();
+    let dir = tempfile::tempdir().unwrap();
     let system =
         PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\version.dll");
-    let dll = dir.0.join("wavesprig-probe.dll");
+    let dll = dir.path().join("wavesprig-probe.dll");
     fs::copy(&system, &dll).unwrap();
 
     assert!(!is_loaded(&dll), "复制后尚未加载");
@@ -147,11 +126,12 @@ fn loaded_modules_follow_load_library() {
     assert!(is_loaded(&dll));
     drop(reader);
 
-    assert!(!is_loaded(&dir.0.join("missing.dll")));
+    assert!(!is_loaded(&dir.path().join("missing.dll")));
     let error = LoadedModules
-        .is_loaded(dir.0.to_str().unwrap())
+        .is_loaded(dir.path().to_str().unwrap())
         .unwrap_err();
     assert_eq!(error.kind, PortErrorKind::AccessDenied, "{error}");
+    dir.close().unwrap();
 }
 
 #[test]

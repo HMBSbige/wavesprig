@@ -1,13 +1,14 @@
 //! GUI 与 OBS 共用流来源确认。写入方用独立锁文件串行读改写，读取方依靠原子替换免锁。
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use wavesprig_core::{App, EndpointId, ProcessIdentity, Qpc, StreamKey};
 
 use crate::watch::FileWatch;
-use crate::{Document, SettingsError, data_dir, read};
+use crate::{Document, SettingsError, data_dir, ensure_parent, read};
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Confirmations {
     version: u32,
@@ -93,9 +94,7 @@ fn lock(path: &Path) -> Result<File, SettingsError> {
         path: lock_path.clone(),
         source,
     };
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        fs::create_dir_all(dir).map_err(fail)?;
-    }
+    ensure_parent(&lock_path).map_err(fail)?;
     let file = File::options()
         .write(true)
         .create(true)

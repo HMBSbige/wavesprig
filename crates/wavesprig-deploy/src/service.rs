@@ -1,12 +1,13 @@
 //! 部署用例：启用、停用、恢复、卸载、更新组件、开关音频保护与只读评估。
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wavesprig_core::EndpointId;
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, chain_clsids};
 use crate::component::{APO_CLSID, ComponentRegistration};
 use crate::plan::{self, Assessment, EffectChange, Environment, Merge, Reason};
 use crate::ports::{
@@ -21,6 +22,15 @@ use crate::txn::{self, Conflict, Direction, Failure, Ports, Rollback};
 pub struct Deployer<'a> {
     ports: Ports<'a>,
     audio: &'a dyn AudioService,
+}
+
+/// 只读诊断保留逐端点的读取结果。涉及全部效果链的操作必须使用完整扫描。
+pub struct DeploymentScan {
+    pub snapshots: BTreeMap<EndpointId, Result<FxSnapshot, PortError>>,
+    pub catalog: Result<Catalog, PortError>,
+    pub errors: Vec<PortError>,
+    pub registrations: Vec<ComponentRegistration>,
+    pub protection_blocks: Vec<ProtectionBlock>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,28 +205,118 @@ impl<'a> Deployer<'a> {
         Catalog::read(state.components.values(), snapshots, self.ports.components)
     }
 
-    fn snapshots(
+    fn scan(
         &self,
         state: &DeploymentState,
-    ) -> Result<Vec<(EndpointId, FxSnapshot)>, PortError> {
-        let endpoints: BTreeSet<EndpointId> = self
-            .ports
-            .effects
-            .endpoints()?
-            .into_iter()
-            .chain(state.endpoints.keys().copied())
-            .collect();
-        endpoints
-            .into_iter()
-            .map(|endpoint| Ok((endpoint, self.ports.effects.snapshot(endpoint)?)))
-            .collect()
+        requested: impl IntoIterator<Item = EndpointId>,
+        errors: &mut Vec<PortError>,
+    ) -> (
+        BTreeMap<EndpointId, Result<FxSnapshot, PortError>>,
+        Result<Catalog, PortError>,
+    ) {
+        let mut snapshots = BTreeMap::new();
+        for id in state.endpoints.keys().copied().chain(requested) {
+            snapshots
+                .entry(id)
+                .or_insert_with(|| self.ports.effects.snapshot(id));
+        }
+        // 先解析展示端点；隐藏端点的错误不应遮蔽已读到的效果链。
+        let mut catalog = self.catalog(state, snapshots.values().flatten());
+        let others = self.ports.effects.endpoints().unwrap_or_else(|error| {
+            errors.push(error);
+            Vec::new()
+        });
+        for id in others {
+            if let Entry::Vacant(entry) = snapshots.entry(id) {
+                let snapshot = entry.insert(self.ports.effects.snapshot(id));
+                if let (Ok(catalog), Ok(snapshot)) = (&mut catalog, snapshot)
+                    && let Err(error) =
+                        catalog.look_up(chain_clsids(snapshot), self.ports.components)
+                {
+                    errors.push(error);
+                }
+            }
+        }
+        (snapshots, catalog)
     }
 
-    pub fn registrations(&self) -> Result<BTreeMap<Uuid, ComponentRegistration>, DeployError> {
-        let state = self.state()?;
-        let snapshots = self.snapshots(&state)?;
-        let catalog = self.catalog(&state, snapshots.iter().map(|(_, s)| s))?;
-        Ok(registrations(&state, &catalog, self.ports.components)?)
+    fn complete_scan(
+        &self,
+        state: &DeploymentState,
+        requested: impl IntoIterator<Item = EndpointId>,
+    ) -> Result<(Vec<(EndpointId, FxSnapshot)>, Catalog), PortError> {
+        let mut errors = Vec::new();
+        let (snapshots, catalog) = self.scan(state, requested, &mut errors);
+        if let Some(error) = errors.into_iter().next() {
+            return Err(error);
+        }
+        let snapshots = snapshots
+            .into_iter()
+            .map(|(id, result)| Ok((id, result?)))
+            .collect::<Result<_, PortError>>()?;
+        Ok((snapshots, catalog?))
+    }
+
+    pub fn inspect(
+        &self,
+        state: &DeploymentState,
+        requested: impl IntoIterator<Item = EndpointId>,
+        env: &Environment,
+    ) -> DeploymentScan {
+        let mut errors = Vec::new();
+        let (snapshots, catalog) = self.scan(state, requested, &mut errors);
+        let mut components = Vec::new();
+        let mut blocks = Vec::new();
+        errors.extend(snapshots.values().filter_map(|s| s.as_ref().err().cloned()));
+        match &catalog {
+            Err(error) => errors.push(error.clone()),
+            Ok(catalog) => {
+                if !env.audio_process_protected && errors.is_empty() {
+                    let entries = snapshots
+                        .iter()
+                        .filter_map(|(&id, s)| Some((id, s.as_ref().ok()?)));
+                    blocks = protection_blocks(state, entries, catalog, self.audio);
+                }
+                match registrations(state, catalog, self.ports.components) {
+                    Ok(registered) => components = registered.into_values().collect(),
+                    Err(error) => errors.push(error),
+                }
+            }
+        }
+        DeploymentScan {
+            snapshots,
+            catalog,
+            errors,
+            registrations: components,
+            protection_blocks: blocks,
+        }
+    }
+
+    pub fn registrations(
+        &self,
+        state: &DeploymentState,
+    ) -> Result<BTreeMap<Uuid, ComponentRegistration>, DeployError> {
+        let (_, catalog) = self.complete_scan(state, [])?;
+        Ok(registrations(state, &catalog, self.ports.components)?)
+    }
+
+    /// 评估活动端点与有部署记录的端点；查找组件注册还须覆盖其他效果链。
+    pub fn assess_all(
+        &self,
+        state: &DeploymentState,
+        active: &BTreeSet<EndpointId>,
+        env: &Environment,
+    ) -> Result<(BTreeMap<EndpointId, Assessment>, Vec<ComponentRegistration>), DeployError> {
+        let (snapshots, catalog) = self.complete_scan(state, active.iter().copied())?;
+        let mut assessments = BTreeMap::new();
+        for (id, snapshot) in snapshots {
+            let record = state.endpoints.get(&id);
+            if record.is_some() || active.contains(&id) {
+                assessments.insert(id, plan::assess(&snapshot, record, env, &catalog));
+            }
+        }
+        let components = registrations(state, &catalog, self.ports.components)?;
+        Ok((assessments, components.into_values().collect()))
     }
 
     /// 只读评估单个端点；有未完成的事务时按事务前的记录评估。
@@ -276,15 +376,12 @@ impl<'a> Deployer<'a> {
     pub fn update(&self, env: &Environment, server_path: &str) -> Report {
         self.run(Command::Update, None, |state| {
             check_environment(env)?;
-            let mut catalog = Catalog::default();
+            let (_, mut catalog) = self.complete_scan(state, [])?;
+            let components = registrations(state, &catalog, self.ports.components)?;
+            let registered = !components.is_empty();
             let mut next = state.clone();
             let mut steps = Vec::new();
-            let mut registered = false;
-            for clsid in known_components(state) {
-                let Some(current) = self.ports.components.read(clsid)? else {
-                    continue;
-                };
-                registered = true;
+            for (clsid, current) in components {
                 catalog.look_up(current.hosts, self.ports.components)?;
                 let desired = registration(current.hosts, server_path, &catalog, Some(&current))?;
                 replace_component(&mut steps, &mut next, clsid, Some(current), desired);
@@ -300,9 +397,13 @@ impl<'a> Deployer<'a> {
 
     pub fn protection_blocks(&self) -> Result<Vec<ProtectionBlock>, DeployError> {
         let state = self.state()?;
-        let snapshots = self.snapshots(&state)?;
-        let catalog = self.catalog(&state, snapshots.iter().map(|(_, s)| s))?;
-        Ok(protection_blocks(&state, &snapshots, &catalog, self.audio))
+        let (snapshots, catalog) = self.complete_scan(&state, [])?;
+        Ok(protection_blocks(
+            &state,
+            snapshots.iter().map(|(id, s)| (*id, s)),
+            &catalog,
+            self.audio,
+        ))
     }
 
     /// 保护开关独立于部署事务，不能借此回滚部署；仅开启时检查前提。
@@ -561,6 +662,14 @@ impl<'a> Deployer<'a> {
         }
         let mut next = state.clone();
         next.endpoints.remove(&endpoint);
+        // 链可能是无记录代理的最后一处引用，移除前先留存注册供清理和卸载查找。
+        for clsid in chain_clsids(&snapshot).filter(|&id| catalog.is_ours(id)) {
+            if let Entry::Vacant(entry) = next.components.entry(clsid)
+                && let Some(current) = self.ports.components.read(clsid)?
+            {
+                entry.insert(current);
+            }
+        }
         Ok(Change {
             ours: catalog.ours(),
             ..Change::new(
@@ -577,8 +686,7 @@ impl<'a> Deployer<'a> {
         state: &DeploymentState,
         modules: &dyn ModuleProbe,
     ) -> Result<Change, DeployError> {
-        let snapshots = self.snapshots(state)?;
-        let catalog = self.catalog(state, snapshots.iter().map(|(_, s)| s))?;
+        let (snapshots, catalog) = self.complete_scan(state, [])?;
         let mut steps = Vec::new();
         let mut touched = Vec::new();
         for (endpoint, snapshot) in &snapshots {
@@ -682,30 +790,20 @@ pub(crate) fn restarted_since_removal(
     }
 }
 
-pub fn registrations(
+fn registrations(
     state: &DeploymentState,
     catalog: &Catalog,
     registry: &dyn ComponentRegistry,
 ) -> Result<BTreeMap<Uuid, ComponentRegistration>, PortError> {
+    let mut clsids = catalog.ours();
+    clsids.extend(state.components.keys().copied());
     let mut registered = BTreeMap::new();
-    for clsid in known_components(state).chain(catalog.ours()) {
-        if !registered.contains_key(&clsid)
-            && let Some(current) = registry.read(clsid)?
-        {
+    for clsid in clsids {
+        if let Some(current) = registry.read(clsid)? {
             registered.insert(clsid, current);
         }
     }
     Ok(registered)
-}
-
-fn known_components(state: &DeploymentState) -> impl Iterator<Item = Uuid> + '_ {
-    std::iter::once(APO_CLSID).chain(
-        state
-            .components
-            .keys()
-            .copied()
-            .filter(|clsid| *clsid != APO_CLSID),
-    )
 }
 
 fn our_clsids<'s>(

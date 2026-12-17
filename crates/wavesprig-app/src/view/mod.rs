@@ -101,6 +101,9 @@ pub fn show(
                 .inner_margin(Margin::symmetric(28, 20)),
         )
         .show(ui, |ui| {
+            if snapshot.loading {
+                return empty(ui, snapshot, l);
+            }
             banner::show(ui, snapshot, state, l, out);
             match state.page {
                 Page::Endpoint(_) => match state.selected.and_then(|id| snapshot.endpoint(id)) {
@@ -207,6 +210,7 @@ fn request(
     state: &mut UiState,
     out: &mut Vec<Command>,
 ) {
+    let endpoint = endpoint.filter(|_| action.targets_endpoint());
     if action.needs_confirmation() {
         debug_assert!(endpoint.is_none());
         state.confirm = Some(action);

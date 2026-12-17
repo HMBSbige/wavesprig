@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,99 +15,93 @@ use wavesprig_win::{
 use crate::model::{ObsError, ObsInstall, ObsResult, ObsSource, ObsView, PluginState};
 
 /// 插件模块名：OBS 按 DLL 文件名识别模块。
-pub const MODULE: &str = "wavesprig";
-pub(crate) const SOURCE_NAME: &str = "wavesprig_obs.dll";
+const MODULE: &str = "wavesprig";
 const STEAM_APP: &str = "1905180";
 
-pub(crate) fn default_plugins_dir() -> Option<PathBuf> {
-    let data = std::env::var_os("ProgramData").filter(|v| !v.is_empty())?;
-    Some(PathBuf::from(data).join(r"obs-studio\plugins"))
+pub(crate) struct Plugin {
+    path: PathBuf,
+    data: &'static [u8],
 }
 
-fn plugin_path(root: &Path) -> PathBuf {
-    root.join(MODULE).join(format!("{MODULE}.dll"))
-}
-
-fn plugin_state(root: &Path, source: &Path) -> PluginState {
-    let path = plugin_path(root);
-    if !path.is_file() {
-        return PluginState::NotInstalled;
+impl Plugin {
+    pub(crate) fn system(data: &'static [u8]) -> Option<Self> {
+        let root = std::env::var_os("ProgramData").filter(|v| !v.is_empty())?;
+        Some(Self::new(
+            &Path::new(&root).join(r"obs-studio\plugins"),
+            data,
+        ))
     }
-    match (fs::read(source), fs::read(&path)) {
-        (Ok(wanted), Ok(actual)) if wanted == actual => PluginState::Current,
-        _ => PluginState::Outdated,
-    }
-}
 
-pub(crate) fn install(root: &Path, source: &Path) -> ObsResult {
-    install_inner(root, source).unwrap_or_else(ObsResult::Failed)
-}
-
-fn install_inner(root: &Path, source: &Path) -> Result<ObsResult, ObsError> {
-    let data = fs::read(source).map_err(|e| ObsError::SourceMissing {
-        path: source.to_owned(),
-        error: io_error(format!("read {}", source.display()), &e),
-    })?;
-    let target = plugin_path(root);
-    let existed = target.is_file();
-    if existed && fs::read(&target).is_ok_and(|bytes| bytes == data) {
-        return Ok(ObsResult::AlreadyCurrent);
-    }
-    let dir = target.parent().expect("plugin paths have a parent");
-    fs::create_dir_all(dir).map_err(|e| write_error(dir, &e))?;
-    replace(&target, &data)?;
-    Ok(if existed {
-        ObsResult::Updated { path: target }
-    } else {
-        ObsResult::Installed { path: target }
-    })
-}
-
-pub(crate) fn remove(root: &Path) -> ObsResult {
-    let path = plugin_path(root);
-    let result = match fs::remove_file(&path) {
-        Ok(()) => ObsResult::Removed,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => ObsResult::NotInstalled,
-        Err(e) => return ObsResult::Failed(in_use_or(&path, &e)),
-    };
-    prune(&root.join(MODULE));
-    result
-}
-
-fn replace(target: &Path, data: &[u8]) -> Result<(), ObsError> {
-    let temp = target.with_added_extension(format!("{}.tmp", std::process::id()));
-    let written = (|| {
-        let mut file = fs::File::create(&temp)?;
-        file.write_all(data)?;
-        file.sync_all()
-    })();
-    if let Err(e) = written {
-        _ = fs::remove_file(&temp);
-        return Err(write_error(&temp, &e));
-    }
-    fs::rename(&temp, target).map_err(|e| {
-        _ = fs::remove_file(&temp);
-        in_use_or(target, &e)
-    })
-}
-
-fn in_use_or(path: &Path, error: &io::Error) -> ObsError {
-    if LoadedModules
-        .is_loaded(&path.to_string_lossy())
-        .unwrap_or(false)
-    {
-        ObsError::InUse {
-            path: path.to_owned(),
+    pub(crate) fn new(root: &Path, data: &'static [u8]) -> Self {
+        Self {
+            path: root.join(MODULE).join(format!("{MODULE}.dll")),
+            data,
         }
-    } else {
-        write_error(path, error)
     }
-}
 
-fn write_error(path: &Path, error: &io::Error) -> ObsError {
-    ObsError::Write {
-        path: path.to_owned(),
-        error: io_error(format!("write {}", path.display()), error),
+    fn dir(&self) -> &Path {
+        self.path.parent().expect("plugin has a module directory")
+    }
+
+    fn state(&self) -> PluginState {
+        match fs::read(&self.path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => PluginState::NotInstalled,
+            Ok(actual) if actual == self.data => PluginState::Current,
+            _ => PluginState::Outdated,
+        }
+    }
+
+    pub(crate) fn view(&self, last_result: Option<ObsResult>) -> ObsView {
+        let (installs, detection_errors) = detect();
+        ObsView {
+            installs,
+            detection_errors,
+            plugin_dir: self.dir().to_owned(),
+            plugin: self.state(),
+            last_result,
+        }
+    }
+
+    pub(crate) fn install(&self) -> ObsResult {
+        let state = self.state();
+        if state == PluginState::Current {
+            return ObsResult::AlreadyCurrent;
+        }
+        if let Err(e) = wavesprig_win::replace_dll(&self.path, self.data) {
+            return self.failed(e);
+        }
+        let path = self.path.clone();
+        if state == PluginState::Outdated {
+            ObsResult::Updated { path }
+        } else {
+            ObsResult::Installed { path }
+        }
+    }
+
+    pub(crate) fn remove(&self) -> ObsResult {
+        let result = match fs::remove_file(&self.path) {
+            Ok(()) => ObsResult::Removed,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => ObsResult::NotInstalled,
+            Err(e) => {
+                return self.failed(io_error(format_args!("remove {}", self.path.display()), &e));
+            }
+        };
+        prune(self.dir());
+        result
+    }
+
+    fn failed(&self, error: PortError) -> ObsResult {
+        let path = self.path.clone();
+        ObsResult::Failed(
+            if LoadedModules
+                .is_loaded(&path.to_string_lossy())
+                .unwrap_or(false)
+            {
+                ObsError::InUse { path }
+            } else {
+                ObsError::Write { path, error }
+            },
+        )
     }
 }
 
@@ -248,119 +242,84 @@ fn steam_libraries(roots: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
     libraries
 }
 
-pub(crate) fn view(root: &Path, source: &Path, last_result: Option<ObsResult>) -> ObsView {
-    let (installs, detection_errors) = detect();
-    ObsView {
-        installs,
-        detection_errors,
-        plugins_dir: root.to_owned(),
-        source: source.to_owned(),
-        source_present: source.is_file(),
-        plugin: plugin_state(root, source),
-        last_result,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs::OpenOptions;
     use std::os::windows::fs::OpenOptionsExt;
 
     use super::*;
-    use crate::testing::TempDir;
 
     #[test]
     fn install_update_and_remove() {
-        let temp = TempDir::new("obs");
+        let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("plugins");
-        let source = temp.path().join(SOURCE_NAME);
-        fs::write(&source, b"v1").unwrap();
-        let state = || plugin_state(&root, &source);
-        assert_eq!(state(), PluginState::NotInstalled);
-
+        let v1 = Plugin::new(&root, b"v1");
+        let v2 = Plugin::new(&root, b"v2");
         let target = root.join(r"wavesprig\wavesprig.dll");
+        assert_eq!(v1.state(), PluginState::NotInstalled);
         assert_eq!(
-            install(&root, &source),
+            v1.install(),
             ObsResult::Installed {
                 path: target.clone()
             }
         );
         assert_eq!(fs::read(&target).unwrap(), b"v1");
-        assert_eq!(state(), PluginState::Current);
-        assert_eq!(install(&root, &source), ObsResult::AlreadyCurrent);
+        assert_eq!(v1.install(), ObsResult::AlreadyCurrent);
 
-        fs::write(&source, b"v2").unwrap();
-        assert_eq!(state(), PluginState::Outdated);
+        assert_eq!(v2.state(), PluginState::Outdated);
         assert_eq!(
-            install(&root, &source),
+            v2.install(),
             ObsResult::Updated {
                 path: target.clone()
             }
         );
         assert_eq!(fs::read(&target).unwrap(), b"v2");
 
-        assert_eq!(remove(&root), ObsResult::Removed);
+        assert_eq!(v2.remove(), ObsResult::Removed);
         assert!(!root.join(MODULE).exists());
-        assert_eq!(remove(&root), ObsResult::NotInstalled);
+        assert_eq!(v2.remove(), ObsResult::NotInstalled);
         assert!(root.is_dir());
     }
 
     #[test]
     fn remove_waits_for_transient_files() {
-        let temp = TempDir::new("obs-transient");
-        let root = temp.path().join("plugins");
-        let source = temp.path().join(SOURCE_NAME);
-        fs::write(&source, b"v1").unwrap();
-        assert!(install(&root, &source).succeeded());
-        let foreign = plugin_path(&root).with_extension("DLL.tmp");
+        let temp = tempfile::tempdir().unwrap();
+        let plugin = Plugin::new(temp.path(), b"v1");
+        assert!(plugin.install().succeeded());
+        let foreign = plugin.path.with_extension("DLL.tmp");
         fs::write(&foreign, b"copy").unwrap();
         let scanner = thread::spawn(move || {
             thread::sleep(Duration::from_millis(50));
             fs::remove_file(foreign).unwrap();
         });
-        assert_eq!(remove(&root), ObsResult::Removed);
+        assert_eq!(plugin.remove(), ObsResult::Removed);
         scanner.join().unwrap();
-        assert!(!root.join(MODULE).exists());
+        assert!(!plugin.dir().exists());
     }
 
     #[test]
     fn file_in_use_is_reported_and_left_intact() {
-        let temp = TempDir::new("obs-busy");
-        let root = temp.path().join("plugins");
-        let source = temp.path().join(SOURCE_NAME);
-        fs::write(&source, b"v1").unwrap();
-        assert!(install(&root, &source).succeeded());
-        let target = plugin_path(&root);
+        let temp = tempfile::tempdir().unwrap();
+        assert!(Plugin::new(temp.path(), b"v1").install().succeeded());
+        let plugin = Plugin::new(temp.path(), b"v2");
         // 只允许读共享（FILE_SHARE_READ），像已加载的映像一样拒绝写入与删除。
         let held = OpenOptions::new()
             .read(true)
             .share_mode(1)
-            .open(&target)
+            .open(&plugin.path)
             .unwrap();
-        fs::write(&source, b"v2").unwrap();
         let in_use = ObsResult::Failed(ObsError::InUse {
-            path: target.clone(),
+            path: plugin.path.clone(),
         });
-        assert_eq!(install(&root, &source), in_use);
-        assert_eq!(remove(&root), in_use);
+        assert_eq!(plugin.install(), in_use);
+        assert_eq!(plugin.remove(), in_use);
         drop(held);
-        assert_eq!(fs::read(&target).unwrap(), b"v1");
-        let names: Vec<_> = fs::read_dir(target.parent().unwrap())
+        assert_eq!(fs::read(&plugin.path).unwrap(), b"v1");
+        let names: Vec<_> = fs::read_dir(plugin.dir())
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, [std::ffi::OsString::from("wavesprig.dll")]);
-    }
-
-    #[test]
-    fn missing_source_is_explained() {
-        let temp = TempDir::new("obs-missing");
-        let result = install(&temp.path().join("plugins"), &temp.path().join(SOURCE_NAME));
-        assert!(
-            matches!(&result, ObsResult::Failed(ObsError::SourceMissing { error, .. })
-                if error.code == Some(0x8007_0002)),
-            "{result:?}"
-        );
     }
 
     #[test]

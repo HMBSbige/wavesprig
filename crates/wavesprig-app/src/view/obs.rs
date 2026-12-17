@@ -1,5 +1,5 @@
 use eframe::egui::{RichText, Ui};
-use wavesprig_control::{Command, OBS_MODULE, PluginState, Snapshot};
+use wavesprig_control::{Command, PluginState, Snapshot};
 
 use super::theme::Palette;
 use super::widgets::{badge, button, field, fields, note, section_card};
@@ -59,13 +59,9 @@ pub(super) fn show(ui: &mut Ui, snapshot: &Snapshot, l: &Locale, out: &mut Vec<C
             field(
                 ui,
                 t!(l, "plugin-location"),
-                obs.plugins_dir.join(OBS_MODULE).display().to_string(),
+                obs.plugin_dir.display().to_string(),
             );
         });
-        if !obs.source_present {
-            let path = obs.source.display().to_string();
-            ui.label(RichText::new(t!(l, "plugin-source-missing", path = path)).color(p.error));
-        }
         if obs.installs.iter().any(|i| i.running) {
             ui.label(RichText::new(t!(l, "obs-running-note")).color(p.warning));
         }
@@ -77,8 +73,7 @@ pub(super) fn show(ui: &mut Ui, snapshot: &Snapshot, l: &Locale, out: &mut Vec<C
             } else {
                 t!(l, "install-plugin")
             };
-            let can_install = obs.source_present && obs.plugin != PluginState::Current;
-            if button(ui, &label, true, can_install).clicked() {
+            if button(ui, &label, true, obs.plugin != PluginState::Current).clicked() {
                 out.push(Command::InstallObsPlugin);
             }
             if button(ui, &t!(l, "remove-plugin"), false, installed).clicked() {

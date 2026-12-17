@@ -1,8 +1,7 @@
 protection-on = Audio protection: on (Windows default; loads only Microsoft-signed components)
 protection-off = Audio protection: off (DisableProtectedAudioDG = 1)
-dll = APO DLL: { $path } ({ $signature })
-dll-unknown-signature = APO DLL: { $path } (signature unknown)
-dll-missing = APO DLL: { $path } (not found; assessed as unsigned)
+dll = Embedded APO DLL: { $signature }
+dll-unknown-signature = Embedded APO DLL: signature unknown (assessed as unsigned)
 with-problem = { $line }; { $problem }
 registration = Component registration: { $clsid } → { $path }
 registration-proxy = Component registration: { $clsid } hosting { $hosted } → { $path }

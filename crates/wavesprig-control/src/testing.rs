@@ -1,31 +1,6 @@
-use std::hash::{BuildHasher, RandomState};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use wavesprig_capture::WAV_HEADER_LEN;
-
-pub(crate) struct TempDir(PathBuf);
-
-impl TempDir {
-    pub(crate) fn new(name: &str) -> Self {
-        let random = RandomState::new().hash_one(std::time::SystemTime::now());
-        let dir = std::env::temp_dir().join(format!(
-            "wavesprig-control-{name}-{}-{random:016x}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        Self(dir)
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 pub(crate) fn read_wav(path: &Path) -> (u16, u32, Vec<f32>) {
     let header = WAV_HEADER_LEN as usize;

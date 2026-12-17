@@ -265,9 +265,10 @@ fn changing_the_scope_never_applies_an_older_observation() {
 #[test]
 fn include_mode_never_outputs_undecided_streams() {
     let endpoint = random_endpoint();
-    let dir = TempDir::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.json");
     let world = Arc::new(World::default());
-    let registry = world.registry(Some(dir.file()));
+    let registry = world.registry(Some(path.clone()));
     world.set(&[(1, Some("a.exe"), Inactive), (2, Some("b.exe"), Active)]);
     let host = Host::start(endpoint);
     let s0 = host.open(0);
@@ -345,7 +346,7 @@ fn include_mode_never_outputs_undecided_streams() {
     observer.confirm(s1, Some(app("a.exe"))).unwrap();
     let at = Instant::now();
     recorder.wait_for_channel_after(1, at, 2 * SECOND);
-    let saved = wavesprig_settings::Confirmations::load(&dir.file()).unwrap();
+    let saved = wavesprig_settings::Confirmations::load(&path).unwrap();
     assert_eq!(
         saved.streams,
         [wavesprig_settings::Confirmation {
@@ -624,9 +625,9 @@ fn child_host() {
 #[test]
 fn hub_rebuild_starts_identification_afresh() {
     let endpoint = random_endpoint();
-    let dir = TempDir::new();
+    let dir = tempfile::tempdir().unwrap();
     let world = Arc::new(World::default());
-    let registry = world.registry(Some(dir.file()));
+    let registry = world.registry(Some(dir.path().join("streams.json")));
     world.set(&[(1, Some("a.exe"), Active), (2, Some("b.exe"), Active)]);
     let recorder = Recorder::start(&registry, endpoint, rule(CaptureMode::Include, &["a.exe"]));
     let observer = registry.acquire(endpoint);

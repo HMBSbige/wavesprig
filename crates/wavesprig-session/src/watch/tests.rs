@@ -80,19 +80,20 @@ fn first_step_publishes_even_when_nothing_is_observed() {
 #[test]
 fn confirmations_are_shared_through_the_file() {
     let endpoint = random_endpoint();
-    let dir = TempDir::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.json");
     let world = Arc::new(World::default());
     world.set(&[(1, Some("a.exe"), Active), (2, Some("b.exe"), Active)]);
     let host = Host::start(endpoint);
     let key = host.play(0);
-    let gui = world.registry(Some(dir.file())).acquire(endpoint);
+    let gui = world.registry(Some(path.clone())).acquire(endpoint);
     wait_until("观察到流", 3 * SECOND, || observed(&gui, key));
     gui.confirm(key, Some(app("a.exe"))).unwrap();
     wait_until("本进程生效", Duration::from_millis(100), || {
         let stream = observed(&gui, key)?;
         (stream.attribution.user_confirmed() == Some(&app("a.exe"))).then_some(())
     });
-    let obs = world.registry(Some(dir.file())).acquire(endpoint);
+    let obs = world.registry(Some(path.clone())).acquire(endpoint);
     let confirmed_in = |observer: &Observer, wanted: Option<&str>| {
         wait_until("确认同步", 2 * SECOND, || {
             let stream = observed(observer, key)?;
@@ -104,7 +105,7 @@ fn confirmations_are_shared_through_the_file() {
     confirmed_in(&gui, Some("b.exe"));
 
     let unreadable = |contents: &[u8]| {
-        fs::write(dir.file(), contents).unwrap();
+        fs::write(&path, contents).unwrap();
         for observer in [&gui, &obs] {
             confirmed_in(observer, None);
             assert!(matches!(

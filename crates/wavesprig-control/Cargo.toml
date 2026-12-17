@@ -22,6 +22,7 @@ wavesprig-transport.workspace = true
 wavesprig-win.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 uuid.workspace = true
 wavesprig-deploy = { workspace = true, features = ["testing"] }
 wavesprig-transport = { workspace = true, features = ["testing"] }

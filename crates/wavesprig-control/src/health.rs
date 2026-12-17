@@ -170,33 +170,30 @@ impl Health {
         }
     }
 
-    pub fn actions(&self, deployment: &Deployment) -> Vec<Action> {
+    pub fn actions(&self, deployment: &Deployment) -> &'static [Action] {
         use Action::{Disable, Enable, Recover, Repair, RestartAudio, UnprotectAudio};
-        let drifted = matches!(deployment, Deployment::Modified { .. });
         match self {
-            Self::Pending => vec![Recover],
-            Self::Unavailable { deployed: true, .. } => vec![Disable],
+            Self::Pending => &[Recover],
+            Self::Unavailable { deployed: true, .. } | Self::EffectsDisabled => &[Disable],
             Self::Unavailable {
                 deployed: false, ..
             }
             | Self::Unknown { .. }
             | Self::NotEnabled {
                 deployment: Deployment::Unsupported { .. },
-            } => Vec::new(),
-            Self::NotEnabled { .. } => vec![Enable],
-            Self::Unrecorded => vec![Enable, Disable],
-            Self::ProtectionRestored => vec![UnprotectAudio, Disable],
-            Self::Overridden | Self::ApoFailure { .. } => vec![Repair, Disable],
-            Self::Bypassed { hub_present: false } => vec![RestartAudio, Repair, Disable],
-            Self::Waiting | Self::Receiving { .. } | Self::Bypassed { hub_present: true }
-                if drifted =>
-            {
-                vec![Repair, Disable]
+            } => &[],
+            Self::NotEnabled { .. } => &[Enable],
+            Self::Unrecorded => &[Enable, Disable],
+            Self::ProtectionRestored => &[UnprotectAudio, Disable],
+            Self::Overridden | Self::ApoFailure { .. } => &[Repair, Disable],
+            Self::Bypassed { hub_present: false } => &[RestartAudio, Repair, Disable],
+            Self::Waiting | Self::Receiving { .. } | Self::Bypassed { hub_present: true } => {
+                if matches!(deployment, Deployment::Modified { .. }) {
+                    &[Repair, Disable]
+                } else {
+                    &[Disable]
+                }
             }
-            Self::Waiting
-            | Self::Receiving { .. }
-            | Self::Bypassed { hub_present: true }
-            | Self::EffectsDisabled => vec![Disable],
         }
     }
 }

@@ -9,6 +9,8 @@ use crate::ports::{PortError, ServiceReport, StateStore};
 use crate::service::{DeployError, Outcome, Report, Status};
 use crate::state::Operation;
 
+pub const SETUP_ARG: &str = "--setup";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
@@ -93,11 +95,11 @@ impl Exit {
 pub struct Output {
     pub command: Action,
     pub exit: Exit,
-    /// 助手进程 ID，调用方据此确认读到的是自己启动的那一次。
+    /// 用于匹配本次部署的结果。
     pub pid: u32,
     /// 完成时刻，Unix 秒。
     pub finished_at: u64,
-    /// 没有部署报告的失败（如系统调用失败、DLL 无效）的技术细节；失败类别由 `exit` 给出。
+    /// 没有部署报告时的错误详情。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<PortError>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -117,7 +119,7 @@ pub enum Note {
         path: String,
         error: PortError,
     },
-    /// 仍有未完成的事务，其旧值可能引用别的版本，没有清理旧版本。
+    /// 未完成的事务可能仍引用旧版本。
     CleanupDeferred,
     CleanupFailed {
         error: PortError,
@@ -160,8 +162,6 @@ pub struct InstallInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DllView {
-    pub path: String,
-    pub present: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature: Option<SignatureStatus>,
     /// 静态检查或签名校验发现的问题。

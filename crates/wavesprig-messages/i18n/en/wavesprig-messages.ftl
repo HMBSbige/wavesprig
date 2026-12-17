@@ -77,7 +77,7 @@ output-disabled = { $merge ->
 output-recovered = The interrupted operation was rolled back.
 output-nothing-to-recover = There was no interrupted operation to recover.
 output-uninstall-retained = All references were removed from effect chains, but the component registrations and DLL were kept for now: { $reasons }. Restart the Windows Audio service and uninstall again to finish.
-output-uninstall-leftover = All references were removed from effect chains, but an older DLL is still loaded and couldn't be deleted. Restart the Windows Audio service and uninstall again to finish.
+output-uninstall-leftover = Component registrations were removed, but cleanup failed. Retry uninstalling.
 output-uninstalled = { $count ->
     [0] Uninstalled. The component registrations and DLL were removed.
     [one] Uninstalled. WaveSprig was removed from one playback device, along with the component registrations and DLL.
@@ -95,11 +95,11 @@ output-protection-unchanged = { $protected ->
    *[no] Audio protection was already off; nothing changed.
 }
 output-done = Done.
-output-not-elevated = The deployment helper didn't get administrator rights.
+output-not-elevated = The deployment process didn't get administrator rights.
 output-busy = Another deployment operation is in progress. Try again later.
 output-invalid-dll = The APO DLL can't be used: { $error }. Reinstall WaveSprig.
 output-service-failed = Couldn't restart the Windows Audio service: { $error }. Try again later or restart the computer.
-output-usage = The deployment helper rejected its command line: { $error }.
+output-usage = The deployment process rejected its command line: { $error }.
 output-failed = The operation failed: { $error }.
 
 service-failure = { $step ->

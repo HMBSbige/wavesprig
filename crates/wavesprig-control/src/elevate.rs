@@ -1,25 +1,32 @@
-//! runas 启动的助手没有可读的标准输出；用 PID 核对 LastOperation，避免误读其他调用的结果。
-
-use std::path::Path;
+//! 无法从 `runas` 获取标准输出，按 PID 匹配 `LastOperation`。
 
 use wavesprig_core::EndpointId;
-use wavesprig_deploy::helper::{Action as HelperAction, Exit, Output};
+use wavesprig_deploy::helper::{Action as HelperAction, Exit, Output, SETUP_ARG};
 use wavesprig_deploy::ports::PortError;
 use wavesprig_deploy::{DeployError, Outcome, Status};
-use wavesprig_win::{ElevatedExit, RegistryLayout, RegistryStateStore, port_error, run_elevated};
+use wavesprig_win::{
+    ElevatedExit, RegistryLayout, RegistryStateStore, current_user_sid, io_error, port_error,
+    run_elevated,
+};
 
-use crate::model::{Action, TaskOutcome, TaskResult, TaskState, TaskStep};
+use crate::model::{Action, TaskOutcome, TaskState, TaskStep};
 
 pub(crate) trait Launcher: Send + Sync {
-    fn run_elevated(&self, program: &Path, args: &[String]) -> Result<ElevatedExit, PortError>;
+    fn reader_sid(&self) -> Result<String, PortError>;
+    fn run_elevated(&self, args: &[String]) -> Result<ElevatedExit, PortError>;
     fn last_operation(&self) -> Result<Option<Output>, PortError>;
 }
 
 pub(crate) struct SystemLauncher;
 
 impl Launcher for SystemLauncher {
-    fn run_elevated(&self, program: &Path, args: &[String]) -> Result<ElevatedExit, PortError> {
-        run_elevated(program, args)
+    fn reader_sid(&self) -> Result<String, PortError> {
+        current_user_sid().map_err(|e| port_error("read the current user SID", e))
+    }
+
+    fn run_elevated(&self, args: &[String]) -> Result<ElevatedExit, PortError> {
+        let program = std::env::current_exe().map_err(|e| io_error("locate the executable", &e))?;
+        run_elevated(&program, args)
             .map_err(|e| port_error(format!("start {}", program.display()), e))
     }
 
@@ -28,121 +35,123 @@ impl Launcher for SystemLauncher {
     }
 }
 
-pub(crate) struct Request<'a> {
-    pub(crate) action: Action,
-    pub(crate) endpoint: Option<EndpointId>,
-    pub(crate) reader_sid: &'a str,
-}
-
 pub(crate) fn run(
     launcher: &dyn Launcher,
-    helper: &Path,
-    request: &Request<'_>,
+    action: Action,
+    endpoint: Option<EndpointId>,
     mut progress: impl FnMut(TaskStep),
 ) -> TaskState {
-    if !helper.is_file() {
-        return TaskState::Finished(failure(TaskOutcome::HelperMissing {
-            path: helper.to_owned(),
-        }));
-    }
-    if request.action == Action::FinishUninstall {
-        progress(TaskStep::RestartingAudio);
-        let restart = Request {
-            action: Action::RestartAudio,
-            ..*request
-        };
-        match run_once(launcher, helper, &restart) {
-            TaskState::Finished(result) if result.success => {}
-            other => return other,
+    let mut run_step = |action, step| match arguments(launcher, action, endpoint) {
+        Ok(args) => {
+            progress(step);
+            run_once(launcher, &args)
         }
-        progress(TaskStep::FinishingUninstall);
-    } else {
-        progress(TaskStep::WaitingForApproval);
+        Err(outcome) => TaskState::Finished(outcome),
+    };
+    if action != Action::FinishUninstall {
+        return run_step(action, TaskStep::WaitingForApproval);
     }
-    run_once(launcher, helper, request)
+    match run_step(Action::RestartAudio, TaskStep::RestartingAudio) {
+        TaskState::Finished(result) if result.succeeded() => {
+            run_step(action, TaskStep::FinishingUninstall)
+        }
+        other => other,
+    }
 }
 
-fn run_once(launcher: &dyn Launcher, helper: &Path, request: &Request<'_>) -> TaskState {
-    let Some(args) = arguments(request) else {
-        return TaskState::Finished(failure(TaskOutcome::NoEndpoint));
-    };
-    let (pid, code) = match launcher.run_elevated(helper, &args) {
+fn run_once(launcher: &dyn Launcher, args: &[String]) -> TaskState {
+    let (pid, code) = match launcher.run_elevated(args) {
         Ok(ElevatedExit::Cancelled) => return TaskState::Cancelled,
         Ok(ElevatedExit::Exited { pid, code }) => (pid, code),
-        Err(error) => return TaskState::Finished(failure(TaskOutcome::LaunchFailed { error })),
+        Err(error) => return TaskState::Finished(TaskOutcome::LaunchFailed { error }),
+    };
+    let Some(exit) = Exit::from_code(code) else {
+        return TaskState::Finished(TaskOutcome::Crashed { code });
     };
     TaskState::Finished(match launcher.last_operation() {
-        Ok(Some(output)) if output.pid == pid => assess(output),
-        saved => match Exit::from_code(code) {
-            Some(exit) => TaskResult {
-                success: exit == Exit::Success,
-                outcome: TaskOutcome::Exited {
-                    exit,
-                    read_error: saved.err(),
-                },
-                next: None,
-            },
-            None => failure(TaskOutcome::Crashed { code }),
+        Ok(Some(output)) if output.pid == pid && output.exit == exit => {
+            TaskOutcome::Report(Box::new(output))
+        }
+        saved => TaskOutcome::Exited {
+            exit,
+            read_error: saved.err(),
         },
     })
 }
 
 // 提权参数只允许固定命令、端点 ID 和当前用户 SID，禁止透传路径或任意命令行。
-fn arguments(request: &Request<'_>) -> Option<Vec<String>> {
-    let endpoint = || request.endpoint.map(|e| e.to_string());
-    Some(match request.action {
-        Action::Enable | Action::Repair => vec![
+fn arguments(
+    launcher: &dyn Launcher,
+    action: Action,
+    endpoint: Option<EndpointId>,
+) -> Result<Vec<String>, TaskOutcome> {
+    let endpoint = || {
+        endpoint
+            .map(|e| e.to_string())
+            .ok_or(TaskOutcome::NoEndpoint)
+    };
+    let mut args = vec![SETUP_ARG.to_owned()];
+    match action {
+        Action::Enable | Action::Repair => args.extend([
             "enable".to_owned(),
             "--endpoint".to_owned(),
             endpoint()?,
             "--reader-sid".to_owned(),
-            request.reader_sid.to_owned(),
-        ],
-        Action::Disable => vec!["disable".to_owned(), "--endpoint".to_owned(), endpoint()?],
-        Action::Recover => vec!["recover".to_owned()],
-        Action::RestartAudio => vec!["restart-audio".to_owned()],
-        Action::Uninstall | Action::FinishUninstall => vec!["uninstall".to_owned()],
-        Action::UpdateComponent => vec!["update".to_owned()],
-        Action::ProtectAudio => vec!["protection".to_owned(), "on".to_owned()],
-        Action::UnprotectAudio => vec!["protection".to_owned(), "off".to_owned()],
-    })
-}
-
-pub(crate) fn failure(outcome: TaskOutcome) -> TaskResult {
-    TaskResult {
-        success: false,
-        outcome,
-        next: None,
+            launcher
+                .reader_sid()
+                .map_err(|error| TaskOutcome::NoUserSid { error })?,
+        ]),
+        Action::Disable => {
+            args.extend(["disable".to_owned(), "--endpoint".to_owned(), endpoint()?])
+        }
+        Action::Recover => args.push("recover".to_owned()),
+        Action::RestartAudio => args.push("restart-audio".to_owned()),
+        Action::Uninstall | Action::FinishUninstall => args.push("uninstall".to_owned()),
+        Action::UpdateComponent => args.push("update".to_owned()),
+        Action::ProtectAudio => args.extend(["protection".to_owned(), "on".to_owned()]),
+        Action::UnprotectAudio => args.extend(["protection".to_owned(), "off".to_owned()]),
     }
+    Ok(args)
 }
 
-fn assess(output: Output) -> TaskResult {
-    let next = match (&output.exit, output.report.as_ref().map(|r| &r.result)) {
-        (Exit::ServiceFailed, _) => Some(Action::RestartAudio),
-        (Exit::RestartRequired, _) => Some(Action::FinishUninstall),
-        (
-            _,
-            Some(Status::Failed {
+impl TaskOutcome {
+    fn exit(&self) -> Option<Exit> {
+        match self {
+            Self::Report(output) => Some(output.exit),
+            Self::Exited { exit, .. } => Some(*exit),
+            _ => None,
+        }
+    }
+
+    pub fn succeeded(&self) -> bool {
+        self.exit() == Some(Exit::Success)
+    }
+
+    pub fn next_action(&self) -> Option<Action> {
+        match self.exit()? {
+            Exit::ServiceFailed => return Some(Action::RestartAudio),
+            Exit::RestartRequired => return Some(Action::FinishUninstall),
+            _ => {}
+        }
+        let Self::Report(output) = self else {
+            return None;
+        };
+        match &output.report.as_ref()?.result {
+            Status::Failed {
                 error: DeployError::RecoveryIncomplete { .. },
-            }),
-        ) => Some(Action::Recover),
-        (
-            Exit::Success,
-            Some(Status::Succeeded {
+            } => Some(Action::Recover),
+            Status::Succeeded {
                 changed: true,
                 outcome:
                     Outcome::Enabled
                     | Outcome::Disabled { .. }
                     | Outcome::Updated { registered: true }
                     | Outcome::AudioProtection { .. },
-            }),
-        ) if output.command != HelperAction::RestartAudio => Some(Action::RestartAudio),
-        _ => None,
-    };
-    TaskResult {
-        success: output.exit == Exit::Success,
-        next,
-        outcome: TaskOutcome::Report(Box::new(output)),
+            } if self.succeeded() && output.command != HelperAction::RestartAudio => {
+                Some(Action::RestartAudio)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -160,6 +169,7 @@ mod tests {
     type Step = (Result<ElevatedExit, PortError>, Option<Output>);
 
     struct FakeLauncher {
+        sid: Result<String, PortError>,
         script: Mutex<Vec<Step>>,
         saved: Mutex<Option<Output>>,
         calls: Mutex<Vec<Vec<String>>>,
@@ -168,6 +178,7 @@ mod tests {
     impl FakeLauncher {
         fn new(script: Vec<Step>) -> Self {
             Self {
+                sid: Ok(SID.to_owned()),
                 script: Mutex::new(script),
                 saved: Mutex::new(None),
                 calls: Mutex::new(Vec::new()),
@@ -180,7 +191,11 @@ mod tests {
     }
 
     impl Launcher for FakeLauncher {
-        fn run_elevated(&self, _: &Path, args: &[String]) -> Result<ElevatedExit, PortError> {
+        fn reader_sid(&self) -> Result<String, PortError> {
+            self.sid.clone()
+        }
+
+        fn run_elevated(&self, args: &[String]) -> Result<ElevatedExit, PortError> {
             self.calls.lock().unwrap().push(args.to_vec());
             let (launch, output) = self.script.lock().unwrap().remove(0);
             if output.is_some() {
@@ -231,27 +246,13 @@ mod tests {
         )
     }
 
-    fn helper() -> std::path::PathBuf {
-        // 只检查存在性，用测试程序自身代替。
-        std::env::current_exe().unwrap()
-    }
-
     fn run_action(launcher: &FakeLauncher, action: Action) -> (TaskState, Vec<TaskStep>) {
         let mut steps = Vec::new();
-        let completion = run(
-            launcher,
-            &helper(),
-            &Request {
-                action,
-                endpoint: Some(EP),
-                reader_sid: SID,
-            },
-            |s| steps.push(s),
-        );
+        let completion = run(launcher, action, Some(EP), |s| steps.push(s));
         (completion, steps)
     }
 
-    fn finished(completion: TaskState) -> TaskResult {
+    fn finished(completion: TaskState) -> TaskOutcome {
         match completion {
             TaskState::Finished(result) => result,
             other => panic!("{other:?}"),
@@ -260,11 +261,7 @@ mod tests {
 
     #[test]
     fn arguments_match_helper_cli() {
-        let request = |action| Request {
-            action,
-            endpoint: Some(EP),
-            reader_sid: SID,
-        };
+        let launcher = FakeLauncher::new(Vec::new());
         let ep = EP.to_string();
         for (action, args) in [
             (
@@ -283,15 +280,33 @@ mod tests {
             (Action::ProtectAudio, vec!["protection", "on"]),
             (Action::UnprotectAudio, vec!["protection", "off"]),
         ] {
-            assert_eq!(arguments(&request(action)).unwrap(), args);
+            let actual = arguments(&launcher, action, Some(EP)).unwrap();
+            assert_eq!(actual[0], "--setup");
+            assert_eq!(actual[1..], args);
         }
         assert_eq!(
-            arguments(&Request {
-                endpoint: None,
-                ..request(Action::Disable)
-            }),
-            None
+            arguments(&launcher, Action::Disable, None),
+            Err(TaskOutcome::NoEndpoint)
         );
+    }
+
+    #[test]
+    fn only_enabling_requires_a_reader_sid() {
+        let error = PortError::other("read SID");
+        let mut launcher = FakeLauncher::new(vec![exited(HelperAction::Disable, Exit::Success)]);
+        launcher.sid = Err(error.clone());
+        for action in [Action::Enable, Action::Repair] {
+            let (state, steps) = run_action(&launcher, action);
+            assert!(steps.is_empty());
+            assert_eq!(
+                finished(state),
+                TaskOutcome::NoUserSid {
+                    error: error.clone()
+                }
+            );
+        }
+        assert!(launcher.calls().is_empty());
+        assert!(finished(run_action(&launcher, Action::Disable).0).succeeded());
     }
 
     #[test]
@@ -313,29 +328,33 @@ mod tests {
         )]);
         let (completion, steps) = run_action(&launcher, Action::Enable);
         let result = finished(completion);
-        assert!(result.success, "{result:?}");
-        assert_eq!(result.outcome, TaskOutcome::Report(Box::new(saved)));
-        assert_eq!(result.next, Some(Action::RestartAudio));
+        assert!(result.succeeded(), "{result:?}");
+        assert_eq!(result, TaskOutcome::Report(Box::new(saved)));
+        assert_eq!(result.next_action(), Some(Action::RestartAudio));
         assert_eq!(steps, [TaskStep::WaitingForApproval]);
-        assert_eq!(launcher.calls()[0][0], "enable");
     }
 
     #[test]
     fn stale_last_operation_falls_back_to_exit_code() {
-        let stale = output(HelperAction::Disable, Exit::Success, 1, None);
-        let launcher = FakeLauncher::new(vec![(
-            Ok(ElevatedExit::Exited { pid: 99, code: 8 }),
-            Some(stale),
-        )]);
-        let result = finished(run_action(&launcher, Action::Enable).0);
-        assert!(!result.success);
-        assert_eq!(
-            result.outcome,
-            TaskOutcome::Exited {
-                exit: Exit::Busy,
-                read_error: None
-            }
-        );
+        let exit = Exit::RestartRequired;
+        for (pid, saved_exit) in [(1, exit), (99, Exit::Success)] {
+            let launcher = FakeLauncher::new(vec![(
+                Ok(ElevatedExit::Exited {
+                    pid: 99,
+                    code: exit.code().into(),
+                }),
+                Some(output(HelperAction::Uninstall, saved_exit, pid, None)),
+            )]);
+            let result = finished(run_action(&launcher, Action::Uninstall).0);
+            assert_eq!(
+                result,
+                TaskOutcome::Exited {
+                    exit,
+                    read_error: None
+                }
+            );
+            assert_eq!(result.next_action(), Some(Action::FinishUninstall));
+        }
 
         let crashed = FakeLauncher::new(vec![(
             Ok(ElevatedExit::Exited {
@@ -345,7 +364,7 @@ mod tests {
             None,
         )]);
         let result = finished(run_action(&crashed, Action::Disable).0);
-        assert_eq!(result.outcome, TaskOutcome::Crashed { code: 0xC000_0005 });
+        assert_eq!(result, TaskOutcome::Crashed { code: 0xC000_0005 });
     }
 
     #[test]
@@ -353,8 +372,8 @@ mod tests {
         let error = PortError::new(PortErrorKind::AccessDenied, "start helper");
         let launcher = FakeLauncher::new(vec![(Err(error.clone()), None)]);
         let result = finished(run_action(&launcher, Action::Recover).0);
-        assert_eq!(result.outcome, TaskOutcome::LaunchFailed { error });
-        assert!(!result.success && result.next.is_none());
+        assert_eq!(result, TaskOutcome::LaunchFailed { error });
+        assert!(!result.succeeded() && result.next_action().is_none());
     }
 
     #[test]
@@ -367,18 +386,14 @@ mod tests {
                 },
             },
         );
-        let launcher = FakeLauncher::new(vec![(
-            Ok(ElevatedExit::Exited { pid: 3, code: 4 }),
-            Some(output(
-                HelperAction::Enable,
-                Exit::Refused,
-                3,
-                Some(refused),
-            )),
-        )]);
-        let result = finished(run_action(&launcher, Action::Repair).0);
-        assert!(!result.success);
-        assert_eq!(result.next, None);
+        let result = TaskOutcome::Report(Box::new(output(
+            HelperAction::Enable,
+            Exit::Refused,
+            3,
+            Some(refused),
+        )));
+        assert!(!result.succeeded());
+        assert_eq!(result.next_action(), None);
     }
 
     #[test]
@@ -386,8 +401,8 @@ mod tests {
         let launcher =
             FakeLauncher::new(vec![exited(HelperAction::Uninstall, Exit::RestartRequired)]);
         let result = finished(run_action(&launcher, Action::Uninstall).0);
-        assert!(!result.success);
-        assert_eq!(result.next, Some(Action::FinishUninstall));
+        assert!(!result.succeeded());
+        assert_eq!(result.next_action(), Some(Action::FinishUninstall));
 
         let launcher = FakeLauncher::new(vec![
             exited(HelperAction::RestartAudio, Exit::Success),
@@ -395,13 +410,18 @@ mod tests {
         ]);
         let (completion, steps) = run_action(&launcher, Action::FinishUninstall);
         let result = finished(completion);
-        assert!(result.success && result.next.is_none(), "{result:?}");
+        assert!(
+            result.succeeded() && result.next_action().is_none(),
+            "{result:?}"
+        );
         assert_eq!(
             steps,
             [TaskStep::RestartingAudio, TaskStep::FinishingUninstall]
         );
-        let commands: Vec<_> = launcher.calls().into_iter().map(|c| c[0].clone()).collect();
-        assert_eq!(commands, ["restart-audio", "uninstall"]);
+        assert_eq!(
+            launcher.calls(),
+            [["--setup", "restart-audio"], ["--setup", "uninstall"]]
+        );
     }
 
     #[test]
@@ -411,8 +431,8 @@ mod tests {
             Exit::ServiceFailed,
         )]);
         let result = finished(run_action(&launcher, Action::FinishUninstall).0);
-        assert!(!result.success);
-        assert_eq!(result.next, Some(Action::RestartAudio));
+        assert!(!result.succeeded());
+        assert_eq!(result.next_action(), Some(Action::RestartAudio));
         assert_eq!(launcher.calls().len(), 1);
     }
 
@@ -432,44 +452,21 @@ mod tests {
                 },
             )),
         );
-        let result = assess(out);
-        assert!(!result.success);
-        assert_eq!(result.next, Some(Action::Recover));
-    }
-
-    #[test]
-    fn missing_helper_is_reported_without_launching() {
-        let launcher = FakeLauncher::new(Vec::new());
-        let path = Path::new(r"C:\does-not-exist\wavesprig-setup.exe");
-        let result = run(
-            &launcher,
-            path,
-            &Request {
-                action: Action::Recover,
-                endpoint: None,
-                reader_sid: SID,
-            },
-            |_| {},
-        );
-        assert_eq!(
-            result,
-            TaskState::Finished(failure(TaskOutcome::HelperMissing {
-                path: path.to_owned()
-            }))
-        );
-        assert!(launcher.calls().is_empty());
+        let result = TaskOutcome::Report(Box::new(out));
+        assert!(!result.succeeded());
+        assert_eq!(result.next_action(), Some(Action::Recover));
     }
 
     #[test]
     fn restart_is_suggested_only_after_effective_changes() {
         let next = |command, outcome, changed| {
-            assess(output(
+            TaskOutcome::Report(Box::new(output(
                 command,
                 Exit::Success,
                 1,
                 Some(succeeded(Command::Enable, outcome, changed)),
-            ))
-            .next
+            )))
+            .next_action()
         };
         for (command, outcome) in [
             (

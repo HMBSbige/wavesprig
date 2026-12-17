@@ -1,8 +1,7 @@
 protection-on = 音频保护：已开启（Windows 默认，只加载带微软签名的组件）
 protection-off = 音频保护：已关闭（DisableProtectedAudioDG = 1）
-dll = APO DLL：{ $path }（{ $signature }）
-dll-unknown-signature = APO DLL：{ $path }（签名未知）
-dll-missing = APO DLL：{ $path }（不存在，按未签名评估）
+dll = 内嵌 APO DLL：{ $signature }
+dll-unknown-signature = 内嵌 APO DLL：签名未知（按未签名评估）
 with-problem = { $line }；{ $problem }
 registration = 组件注册：{ $clsid } → { $path }
 registration-proxy = 组件注册：{ $clsid }（托管 { $hosted }）→ { $path }

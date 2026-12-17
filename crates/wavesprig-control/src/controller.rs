@@ -11,9 +11,9 @@ use wavesprig_core::{App, EndpointId, EndpointState, StreamKey};
 use wavesprig_deploy::ports::PortError;
 use wavesprig_session::{CaptureScope, ConfirmError};
 use wavesprig_shm::{qpc_frequency, qpc_now};
-use wavesprig_win::{EndpointWatcher, PeakMeter, current_user_sid, io_error, port_error};
+use wavesprig_win::{EndpointWatcher, PeakMeter, io_error};
 
-use crate::elevate::{self, Launcher, Request, SystemLauncher};
+use crate::elevate::{self, Launcher, SystemLauncher};
 use crate::health::{self, BypassTracker, FAILURE_RECENT, Inputs};
 use crate::inventory::{self, SystemReader};
 use crate::model::{
@@ -36,13 +36,9 @@ const DEBOUNCE: Duration = Duration::from_millis(400);
 const INVENTORY_INTERVAL: Duration = Duration::from_secs(30);
 const SETTINGS_INTERVAL: Duration = Duration::from_secs(1);
 
-pub const HELPER_NAME: &str = "wavesprig-setup.exe";
-
 pub struct Config {
-    helper: PathBuf,
-    apo_dll: PathBuf,
-    obs_plugin: PathBuf,
-    obs_plugins_dir: PathBuf,
+    apo: &'static [u8],
+    obs: obs::Plugin,
     settings: PathBuf,
     preferences: PathBuf,
     recordings_dir: PathBuf,
@@ -53,20 +49,15 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn system() -> Result<Self, String> {
-        let exe = std::env::current_exe()
-            .map_err(|e| io_error("locate the executable", &e).to_string())?;
-        let dir = exe.parent().unwrap_or(&exe);
+    pub fn system(apo: &'static [u8], obs: &'static [u8]) -> Result<Self, String> {
         let settings = wavesprig_settings::default_path().ok_or("APPDATA is not set")?;
         let data = settings.parent().unwrap_or(&settings);
         let recordings = wavesprig_win::music_folder()
             .map(|music| music.join("WaveSprig"))
             .unwrap_or_else(|_| data.join("Recordings"));
         Ok(Self {
-            helper: dir.join(HELPER_NAME),
-            apo_dll: dir.join(wavesprig_core::apo::APO_DLL_NAME),
-            obs_plugin: dir.join(obs::SOURCE_NAME),
-            obs_plugins_dir: obs::default_plugins_dir().ok_or("ProgramData is not set")?,
+            apo,
+            obs: obs::Plugin::system(obs).ok_or("ProgramData is not set")?,
             preferences: data.join(preferences::FILE_NAME),
             diagnostics_dir: data.join("Diagnostics"),
             settings,
@@ -170,7 +161,6 @@ struct Worker {
     view: Snapshot,
     trackers: HashMap<EndpointId, BypassTracker>,
     meters: HashMap<EndpointId, PeakMeter>,
-    sid: Result<String, PortError>,
     monitor: Option<Monitor>,
     /// 各端点能否试听；检查要激活设备，每个端点只查一次（出错时下次开始监测再查）。
     preview_support: HashMap<EndpointId, PreviewSupport>,
@@ -192,7 +182,7 @@ impl Worker {
         shared: Arc<Shared>,
         tx: Sender<Message>,
     ) -> Self {
-        let reader = SystemReader::new();
+        let reader = SystemReader::new(config.apo);
         let watcher = reader.as_ref().ok().and_then(|r| {
             let tx = tx.clone();
             r.endpoints
@@ -217,7 +207,6 @@ impl Worker {
         Self {
             settings,
             view,
-            sid: current_user_sid().map_err(|e| port_error("read the current user SID", e)),
             config,
             shared,
             tx,
@@ -345,14 +334,8 @@ impl Worker {
                 self.sync_settings();
             }
             Command::RefreshObs => self.refresh_obs(None),
-            Command::InstallObsPlugin => {
-                let result = obs::install(&self.config.obs_plugins_dir, &self.config.obs_plugin);
-                self.refresh_obs(Some(result));
-            }
-            Command::RemoveObsPlugin => {
-                let result = obs::remove(&self.config.obs_plugins_dir);
-                self.refresh_obs(Some(result));
-            }
+            Command::InstallObsPlugin => self.refresh_obs(Some(self.config.obs.install())),
+            Command::RemoveObsPlugin => self.refresh_obs(Some(self.config.obs.remove())),
             Command::ExportDiagnostics => {
                 self.view.report = Some(diagnostics::export(
                     &self.view,
@@ -481,53 +464,29 @@ impl Worker {
         if self.view.busy() {
             return;
         }
-        let state = TaskState::Running {
-            step: TaskStep::Preparing,
+        let launcher = Arc::clone(&self.config.launcher);
+        let tx = self.tx.clone();
+        let spawned = thread::Builder::new()
+            .name("wavesprig-elevate".into())
+            .spawn(move || {
+                let completion = elevate::run(&*launcher, action, endpoint, |step| {
+                    let _ = tx.send(Message::Task(TaskState::Running { step }));
+                });
+                let _ = tx.send(Message::Task(completion));
+            });
+        let state = match spawned {
+            Ok(_) => TaskState::Running {
+                step: TaskStep::Preparing,
+            },
+            Err(e) => TaskState::Finished(TaskOutcome::LaunchFailed {
+                error: io_error("spawn thread", &e),
+            }),
         };
         self.view.task = Some(Task {
             action,
             endpoint,
             state,
         });
-        let fail = |outcome| {
-            let _ = self
-                .tx
-                .send(Message::Task(TaskState::Finished(elevate::failure(
-                    outcome,
-                ))));
-        };
-        let sid = match &self.sid {
-            Ok(sid) => sid.clone(),
-            Err(error) if matches!(action, Action::Enable | Action::Repair) => {
-                return fail(TaskOutcome::NoUserSid {
-                    error: error.clone(),
-                });
-            }
-            Err(_) => String::new(),
-        };
-        let (launcher, helper, tx) = (
-            Arc::clone(&self.config.launcher),
-            self.config.helper.clone(),
-            self.tx.clone(),
-        );
-        let spawned = thread::Builder::new()
-            .name("wavesprig-elevate".into())
-            .spawn(move || {
-                let request = Request {
-                    action,
-                    endpoint,
-                    reader_sid: &sid,
-                };
-                let completion = elevate::run(&*launcher, &helper, &request, |step| {
-                    let _ = tx.send(Message::Task(TaskState::Running { step }));
-                });
-                let _ = tx.send(Message::Task(completion));
-            });
-        if let Err(e) = spawned {
-            fail(TaskOutcome::LaunchFailed {
-                error: io_error("spawn thread", &e),
-            });
-        }
     }
 
     fn start_monitor(&mut self, endpoint: EndpointId) {
@@ -693,7 +652,7 @@ impl Worker {
             .reader
             .as_mut()
             .map_err(|e| e.clone())
-            .and_then(|r| r.read(&self.config.apo_dll, &self.config.helper));
+            .and_then(SystemReader::read);
         match result {
             Ok(inventory) => {
                 self.view.inventory_errors = inventory.errors;
@@ -707,13 +666,22 @@ impl Worker {
                 self.meters.clear();
                 self.next_health = now;
             }
-            Err(e) => self.view.inventory_errors = vec![e],
+            Err(e) => {
+                self.view.system.audio_process_protected = None;
+                for endpoint in Arc::make_mut(&mut self.view.endpoints) {
+                    endpoint.health = health::Health::Unknown { error: e.clone() };
+                }
+                self.view.inventory_errors = vec![e];
+            }
         }
         self.dirty = true;
     }
 
     fn observe(&mut self) {
         let Ok(reader) = &self.reader else { return };
+        let Some(protected) = self.view.system.audio_process_protected else {
+            return;
+        };
         let (now, qpc, frequency) = (Instant::now(), qpc_now(), qpc_frequency());
         for i in 0..self.view.endpoints.len() {
             let endpoint = &self.view.endpoints[i];
@@ -743,7 +711,7 @@ impl Worker {
                 deployment: &endpoint.deployment,
                 effects_disabled: endpoint.chain.effects_disabled,
                 pending: endpoint.health == health::Health::Pending,
-                protected: self.view.system.audio_process_protected,
+                protected,
                 hub: hub.as_ref(),
                 bypassing,
                 recent_failure,
@@ -759,11 +727,7 @@ impl Worker {
 
     fn refresh_obs(&mut self, result: Option<ObsResult>) {
         let last_result = result.or_else(|| self.view.obs.last_result.clone());
-        self.view.obs = Arc::new(obs::view(
-            &self.config.obs_plugins_dir,
-            &self.config.obs_plugin,
-            last_result,
-        ));
+        self.view.obs = Arc::new(self.config.obs.view(last_result));
         self.dirty = true;
     }
 

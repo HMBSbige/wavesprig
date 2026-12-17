@@ -1032,14 +1032,14 @@ fn plugin_in_real_libobs() {
         return;
     };
     if let Some(appdata) = std::env::var_os(CHILD) {
-        run(&PathBuf::from(dir), Path::new(&appdata));
+        run(Path::new(&dir), Path::new(&appdata));
         return;
     }
-    let appdata = TempDir::new("appdata");
+    let appdata = tempfile::tempdir().unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["plugin_in_real_libobs", "--exact", "--nocapture"])
-        .env(CHILD, &appdata.0)
-        .env("APPDATA", &appdata.0)
+        .env(CHILD, appdata.path())
+        .env("APPDATA", appdata.path())
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(240);
@@ -1073,7 +1073,7 @@ fn run(dir: &Path, appdata: &Path) {
     }
     .unwrap();
     let obs = Obs::load(module);
-    let data_dir = TempDir::new("data");
+    let data_dir = tempfile::tempdir().unwrap();
 
     // SAFETY: 以下按 libobs 的使用约定在本线程初始化、使用并关停 libobs；
     // 所有指针参数都有效，字符串以 NUL 结尾。
@@ -1110,8 +1110,9 @@ fn run(dir: &Path, appdata: &Path) {
         let path = plugin_path();
         eprintln!("插件：{}", path.display());
         let path = slashes(&path);
+        let data_path = slashes(data_dir.path());
         assert_eq!(
-            (obs.obs_open_module)(&mut plugin, path.as_ptr(), slashes(&data_dir.0).as_ptr()),
+            (obs.obs_open_module)(&mut plugin, path.as_ptr(), data_path.as_ptr()),
             0
         );
         assert!((obs.obs_init_module)(plugin));
@@ -1291,21 +1292,4 @@ fn run(dir: &Path, appdata: &Path) {
         .filter(|(level, line)| *level <= 200 && line.contains("wavesprig"))
         .collect();
     assert!(warnings.is_empty(), "{warnings:#?}");
-}
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("wavesprig-obs-test-{name}-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }

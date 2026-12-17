@@ -71,7 +71,7 @@ output-disabled = { $merge ->
 output-recovered = 已回滚上次中断的操作。
 output-nothing-to-recover = 没有需要恢复的操作。
 output-uninstall-retained = 效果链中的引用已全部移除，组件注册与 DLL 暂时保留：{ $reasons }。重启音频服务后再次卸载即可完成。
-output-uninstall-leftover = 效果链中的引用已全部移除，但有旧版本 DLL 仍被加载、未能删除。重启音频服务后再次卸载即可完成。
+output-uninstall-leftover = 组件注册已移除，但旧版本清理失败。请重试卸载。
 output-uninstalled = { $count ->
     [0] 已卸载：移除了组件注册与 DLL。
    *[other] 已卸载：移除了 { $count } 个端点上的 WaveSprig，以及组件注册与 DLL。
@@ -88,11 +88,11 @@ output-protection-unchanged = { $protected ->
    *[no] 音频保护本来就已关闭，无需改动。
 }
 output-done = 操作已完成。
-output-not-elevated = 部署助手没有获得管理员权限。
+output-not-elevated = 部署进程没有获得管理员权限。
 output-busy = 另一个部署操作正在进行，请稍后再试。
 output-invalid-dll = APO DLL 无法使用：{ $error }。请重新安装 WaveSprig。
 output-service-failed = 重启音频服务失败：{ $error }。可以稍后重试，或重启电脑。
-output-usage = 部署助手不接受这些参数：{ $error }。
+output-usage = 部署进程不接受这些参数：{ $error }。
 output-failed = 操作失败：{ $error }。
 
 service-failure = { $step ->

@@ -137,6 +137,36 @@ fn repeated_operations_are_idempotent() {
 }
 
 #[test]
+fn batch_assessment_includes_missing_devices_and_finds_proxies_on_inactive_ones() {
+    let system = system(samples());
+    succeeded(&enable(&system, SINGLE_SFX));
+    system.external(|w| w.state = None);
+    succeeded(&enable(&system, SFX_LIST));
+    system.external(|w| {
+        w.endpoints.remove(&SFX_LIST);
+    });
+
+    let deployer = deployer(&system);
+    let state = deployer.state().unwrap();
+    let active = BTreeSet::from([EMPTY_STORE, NO_STORE]);
+    let (assessments, components) = deployer.assess_all(&state, &active, &OPEN).unwrap();
+    let expected =
+        [EMPTY_STORE, NO_STORE, SFX_LIST].map(|id| (id, deployer.assess(id, &OPEN).unwrap()));
+    assert_eq!(assessments, expected.into());
+    assert_eq!(
+        components,
+        system.world().components.into_values().collect::<Vec<_>>()
+    );
+    let scan = deployer.inspect(&state, active, &OPEN);
+    assert!(scan.errors.is_empty());
+    assert_eq!(scan.registrations, components);
+    assert_eq!(
+        scan.protection_blocks,
+        deployer.protection_blocks().unwrap()
+    );
+}
+
+#[test]
 fn missing_and_unsupported_endpoints_are_refused() {
     let unregistered = "{77777777-0000-4000-8000-000000000007}";
     let mut endpoints = samples();
@@ -385,6 +415,14 @@ fn orphan_entries_are_adopted_or_removed_without_duplicates() {
             expected.values.insert(SFX_MODES, multi(&[DEFAULT_MODE]));
         }
         assert_eq!(system.world().endpoints[&endpoint], expected);
+        let state = deployment(&system.world());
+        assert_eq!(
+            deployer(&system).registrations(&state).unwrap(),
+            enabled.components
+        );
+        system.restart_audio(Duration::from_secs(60)).unwrap();
+        succeeded(&uninstall(&system));
+        assert!(system.world().components.is_empty());
     }
 }
 
@@ -888,6 +926,24 @@ fn recovery_keeps_values_changed_after_the_crash() {
     );
     assert!(world.components.is_empty() && world.readers.is_empty());
     assert!(deployment(&world).journal.is_none());
+}
+
+#[test]
+fn update_rediscovers_unrecorded_proxies() {
+    let system = system(samples());
+    succeeded(&enable(&system, SINGLE_SFX));
+    system.external(|w| w.state = None);
+    let newer = r"C:\WaveSprig\new\wavesprig_apo.dll";
+    assert_eq!(
+        succeeded(&deployer(&system).update(&OPEN, newer)),
+        (Outcome::Updated { registered: true }, true)
+    );
+    let world = system.world();
+    assert_eq!(
+        world.components[&proxy_clsid(id(SINGLE_SFX_APO))].server_path,
+        newer
+    );
+    assert_eq!(deployment(&world).components, world.components);
 }
 
 #[test]

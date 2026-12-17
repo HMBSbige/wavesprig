@@ -1,5 +1,3 @@
-//! 端点清单：设备信息、效果链（CLSID 解析为名称与角色）、部署评估与 Hub 观察。只读。
-
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io;
@@ -7,18 +5,18 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use wavesprig_core::{EndpointId, EndpointState, ProcessIdentity, Qpc, QpcFrequency};
-use wavesprig_deploy::ports::{AudioProtection, EffectStore, PortError};
+use wavesprig_deploy::ports::{AudioProtection, PortError};
 use wavesprig_deploy::{
     Assessment, Catalog, DeployError, Deployer, DeploymentState, Environment, FxSnapshot, FxValue,
     Journal, PropertyKey, Role, SignatureStatus, Step, assess, environment_reasons, format_clsid,
-    parse_clsid, pid, registrations,
+    parse_clsid, pid,
 };
 use wavesprig_session::receiving;
 use wavesprig_shm::{is_process_alive, open_reader, qpc_frequency, qpc_now};
 use wavesprig_transport::HubReader;
 use wavesprig_win::{
     AudioServiceControl, Endpoints, RegistryAudioProtection, RegistryComponentRegistry,
-    RegistryEffectStore, RegistryStateStore, dll_signature, port_error,
+    RegistryEffectStore, RegistryStateStore, check_apo, port_error,
 };
 
 use crate::health::{self, Inputs};
@@ -38,73 +36,66 @@ pub(crate) struct SystemReader {
     effects: RegistryEffectStore,
     state: RegistryStateStore,
     components: RegistryComponentRegistry,
-    signature: Option<(FileStamp, Option<SignatureStatus>)>,
+    signature: Result<Option<SignatureStatus>, PortError>,
     component: ComponentCache,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct FileStamp {
-    len: u64,
-    modified: Option<SystemTime>,
+struct ComponentCache {
+    apo: &'static [u8],
+    entries: HashMap<PathBuf, (SystemTime, ComponentStatus)>,
 }
-
-impl FileStamp {
-    fn of(path: &Path) -> io::Result<Self> {
-        let meta = fs::metadata(path)?;
-        Ok(Self {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        })
-    }
-}
-
-#[derive(Default)]
-struct ComponentCache(HashMap<PathBuf, ([FileStamp; 2], ComponentStatus)>);
 
 impl ComponentCache {
-    fn status(&mut self, bundled: &Path, registered: &Path) -> ComponentStatus {
-        let registered_stamp = match FileStamp::of(registered) {
-            Ok(stamp) => stamp,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return ComponentStatus::Missing,
+    fn new(apo: &'static [u8]) -> Self {
+        Self {
+            apo,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn status(&mut self, registered: &Path) -> ComponentStatus {
+        let metadata = match fs::metadata(registered) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.entries.remove(registered);
+                return ComponentStatus::Missing;
+            }
             Err(_) => return ComponentStatus::Unknown,
         };
-        let Ok(bundled_stamp) = FileStamp::of(bundled) else {
-            return ComponentStatus::Unknown;
-        };
-        let stamps = [registered_stamp, bundled_stamp];
-        if let Some((cached, status)) = self.0.get(registered)
-            && *cached == stamps
+        if metadata.len() != self.apo.len() as u64 {
+            self.entries.remove(registered);
+            return ComponentStatus::Outdated;
+        }
+        let modified = metadata.modified().ok();
+        if let Some((cached, status)) = self.entries.get(registered)
+            && Some(*cached) == modified
         {
             return *status;
         }
-        let status = match (fs::read(registered), fs::read(bundled)) {
-            (Ok(a), Ok(b)) if a == b => ComponentStatus::Current,
-            (Ok(_), Ok(_)) => ComponentStatus::Outdated,
-            _ => ComponentStatus::Unknown,
+        let status = match fs::read(registered) {
+            Ok(data) if data == self.apo => ComponentStatus::Current,
+            Ok(_) => ComponentStatus::Outdated,
+            Err(_) => return ComponentStatus::Unknown,
         };
-        self.0.insert(registered.to_owned(), (stamps, status));
+        if let Some(stamp) = modified {
+            self.entries.insert(registered.to_owned(), (stamp, status));
+        }
         status
     }
 
-    fn overall(&mut self, bundled: &Path, registered: &[String]) -> ComponentStatus {
-        self.0
+    fn overall(&mut self, registered: &[String]) -> ComponentStatus {
+        self.entries
             .retain(|path, _| registered.iter().any(|r| Path::new(r) == path));
         registered
             .iter()
-            .map(|path| self.status(bundled, Path::new(path)))
-            .max_by_key(|status| match status {
-                ComponentStatus::Current => 0,
-                ComponentStatus::Unknown => 1,
-                ComponentStatus::Outdated => 2,
-                ComponentStatus::Missing => 3,
-                ComponentStatus::Unregistered => unreachable!("only registered paths are compared"),
-            })
-            .unwrap_or(ComponentStatus::Unregistered)
+            .map(|path| self.status(Path::new(path)))
+            .max()
+            .unwrap_or_default()
     }
 }
 
 impl SystemReader {
-    pub(crate) fn new() -> Result<Self, PortError> {
+    pub(crate) fn new(apo: &'static [u8]) -> Result<Self, PortError> {
         let layout = wavesprig_win::RegistryLayout::system();
         Ok(Self {
             endpoints: Endpoints::new().map_err(|e| port_error("access audio endpoints", e))?,
@@ -112,53 +103,33 @@ impl SystemReader {
             effects: RegistryEffectStore::new(&layout),
             state: RegistryStateStore::new(&layout),
             components: RegistryComponentRegistry::new(&layout),
-            signature: None,
-            component: ComponentCache::default(),
+            signature: check_apo(apo),
+            component: ComponentCache::new(apo),
         })
     }
 
-    fn apo_signature(&mut self, dll: &Path) -> Option<SignatureStatus> {
-        let key = FileStamp::of(dll).ok()?;
-        if let Some((cached, status)) = &self.signature
-            && *cached == key
-        {
-            return *status;
-        }
-        let status = dll_signature(dll).ok();
-        self.signature = Some((key, status));
-        status
-    }
-
-    pub(crate) fn read(&mut self, apo_dll: &Path, helper: &Path) -> Result<Inventory, PortError> {
+    pub(crate) fn read(&mut self) -> Result<Inventory, PortError> {
         let list = self
             .endpoints
             .list()
             .map_err(|e| port_error("enumerate playback endpoints", e))?;
         let mut errors = Vec::new();
-        let protected = self.protection.protected().unwrap_or_else(|e| {
-            errors.push(e);
-            true
-        });
-        let signature = self.apo_signature(apo_dll);
+        let protection = self
+            .protection
+            .protected()
+            .inspect_err(|e| errors.push(e.clone()));
+        let protected = protection.as_ref().copied().unwrap_or(true);
         let deployer = Deployer::new(
             &self.effects,
             &self.state,
             &self.components,
             &AudioServiceControl,
         );
-        // 预检失败时由提权助手重新检查，不能据此开启保护。
-        let protection_blocks = if protected {
-            Vec::new()
-        } else {
-            deployer.protection_blocks().unwrap_or_else(|e| {
-                errors.push(e.into());
-                Vec::new()
-            })
-        };
-        let env = Environment {
-            audio_process_protected: protected,
-            signature: signature.unwrap_or(SignatureStatus::Unsigned),
-        };
+        let signature = self.signature.clone().unwrap_or_else(|e| {
+            errors.push(e);
+            None
+        });
+        let env = Environment::preview(protected, signature);
         let state = deployer.state().unwrap_or_else(|e| {
             errors.push(match e {
                 DeployError::State { message } => PortError::other(message),
@@ -177,25 +148,47 @@ impl SystemReader {
             if recorded.remove(&info.id)
                 || matches!(info.state, EndpointState::Active | EndpointState::Unplugged)
             {
-                let id = info.id;
-                shown.push((id, Some(info), self.effects.snapshot(id)));
+                shown.push((info.id, Some(info)));
             }
         }
-        shown.extend(
-            recorded
-                .into_iter()
-                .map(|id| (id, None, self.effects.snapshot(id))),
-        );
-        let catalog = self.catalog(&state, shown.iter().filter_map(|(_, _, s)| s.as_ref().ok()));
+        shown.extend(recorded.into_iter().map(|id| (id, None)));
+        let mut scan = deployer.inspect(&state, shown.iter().map(|&(id, _)| id), &env);
+        errors.extend(scan.errors);
+        let protection_blocks = scan.protection_blocks;
+        let paths: BTreeSet<_> = scan
+            .registrations
+            .into_iter()
+            .map(|r| r.server_path)
+            .collect();
+        let registered: Vec<_> = paths.into_iter().collect();
+        if let Ok(catalog) = &mut scan.catalog {
+            let extra = shown
+                .iter()
+                .filter_map(|(id, _)| scan.snapshots[id].as_ref().ok())
+                .flat_map(effect_texts)
+                .filter_map(|(_, text)| parse_clsid(text));
+            if let Err(error) = catalog
+                .look_up(extra, &self.components)
+                .and_then(|()| catalog.look_up_hosted(&self.components))
+            {
+                errors.push(error);
+            }
+        }
         let mut endpoints = Vec::with_capacity(shown.len());
-        for (id, info, snapshot) in shown {
-            let evaluated = snapshot.and_then(|snapshot| {
-                let catalog = catalog.as_ref().map_err(PortError::clone)?;
-                let assessment = assess(&snapshot, state.endpoints.get(&id), &env, catalog);
-                Ok((chain(&snapshot, catalog), deployment(assessment)))
+        for (id, info) in shown {
+            let evaluated = scan.snapshots[&id].as_ref().and_then(|snapshot| {
+                let catalog = scan.catalog.as_ref()?;
+                let assessment = assess(snapshot, state.endpoints.get(&id), &env, catalog);
+                Ok((chain(snapshot, catalog), deployment(assessment)))
             });
-            let (chain, deployment) = evaluated
-                .unwrap_or_else(|error| (EffectChain::default(), Deployment::Unknown { error }));
+            let (chain, deployment) = evaluated.unwrap_or_else(|error| {
+                (
+                    EffectChain::default(),
+                    Deployment::Unknown {
+                        error: error.clone(),
+                    },
+                )
+            });
             let (name, device, state, is_default, format) = info
                 .map(|i| {
                     (
@@ -214,16 +207,21 @@ impl SystemReader {
                 state,
                 is_default,
                 format,
-                health: health::classify(&Inputs {
-                    state,
-                    deployment: &deployment,
-                    effects_disabled: chain.effects_disabled,
-                    pending: pending.contains(&id),
-                    protected,
-                    hub: None,
-                    bypassing: false,
-                    recent_failure: None,
-                }),
+                health: match &protection {
+                    Err(error) => health::Health::Unknown {
+                        error: error.clone(),
+                    },
+                    Ok(_) => health::classify(&Inputs {
+                        state,
+                        deployment: &deployment,
+                        effects_disabled: chain.effects_disabled,
+                        pending: pending.contains(&id),
+                        protected,
+                        hub: None,
+                        bypassing: false,
+                        recent_failure: None,
+                    }),
+                },
                 hub: None,
                 chain,
                 deployment,
@@ -240,28 +238,16 @@ impl SystemReader {
             rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name))
         });
 
-        let registered = catalog
-            .as_ref()
-            .map_err(PortError::clone)
-            .and_then(|catalog| registrations(&state, catalog, &self.components))
-            .map(|registered| {
-                let paths: BTreeSet<String> =
-                    registered.into_values().map(|r| r.server_path).collect();
-                paths.into_iter().collect()
-            })
-            .unwrap_or_else(|e| {
-                errors.push(e);
-                Vec::new()
-            });
-        let component = self.component.overall(apo_dll, &registered);
+        let component = if registered.is_empty() && !errors.is_empty() {
+            ComponentStatus::Unknown
+        } else {
+            self.component.overall(&registered)
+        };
         Ok(Inventory {
             system: SystemStatus {
-                audio_process_protected: protected,
+                audio_process_protected: protection.ok(),
                 protection_blocks,
-                apo_dll_present: apo_dll.is_file(),
                 apo_signature: signature,
-                helper: helper.to_owned(),
-                helper_present: helper.is_file(),
                 registered,
                 component,
                 install_refused: environment_reasons(&env),
@@ -270,26 +256,6 @@ impl SystemReader {
             endpoints,
             errors,
         })
-    }
-
-    fn catalog<'s>(
-        &self,
-        state: &'s DeploymentState,
-        snapshots: impl Iterator<Item = &'s FxSnapshot> + Clone,
-    ) -> Result<Catalog, PortError> {
-        let mut catalog = Catalog::read(
-            state.components.values(),
-            snapshots.clone(),
-            &self.components,
-        )?;
-        catalog.look_up_hosted(&self.components)?;
-        catalog.look_up(
-            snapshots
-                .flat_map(effect_texts)
-                .filter_map(|(_, text)| parse_clsid(text)),
-            &self.components,
-        )?;
-        Ok(catalog)
     }
 }
 
@@ -433,7 +399,6 @@ mod tests {
     use wavesprig_deploy::{APO_CLSID, Operation};
 
     use super::*;
-    use crate::testing::TempDir;
 
     #[test]
     fn drift_distinguishes_overrides_edits_and_orphan_entries() {
@@ -452,54 +417,35 @@ mod tests {
 
     #[test]
     fn component_is_compared_by_content() {
-        let temp = TempDir::new("component");
-        let bundled = temp.path().join("bundled.dll");
+        let temp = tempfile::tempdir().unwrap();
         let registered = temp.path().join("installed.dll");
-        let mut cache = ComponentCache::default();
-        fs::write(&bundled, b"v1").unwrap();
-        assert_eq!(
-            cache.status(&bundled, &registered),
-            ComponentStatus::Missing
-        );
+        let mut cache = ComponentCache::new(b"v1");
+        assert_eq!(cache.status(&registered), ComponentStatus::Missing);
         fs::write(&registered, b"v1").unwrap();
-        assert_eq!(
-            cache.status(&bundled, &registered),
-            ComponentStatus::Current
-        );
-        fs::write(&bundled, b"v2-longer").unwrap();
-        assert_eq!(
-            cache.status(&bundled, &registered),
-            ComponentStatus::Outdated
-        );
-        fs::remove_file(&bundled).unwrap();
-        assert_eq!(
-            cache.status(&bundled, &registered),
-            ComponentStatus::Unknown
-        );
+        assert_eq!(cache.status(&registered), ComponentStatus::Current);
+        fs::write(&registered, b"v2-longer").unwrap();
+        assert_eq!(cache.status(&registered), ComponentStatus::Outdated);
+        fs::remove_file(&registered).unwrap();
+        assert_eq!(cache.status(&registered), ComponentStatus::Missing);
     }
 
     #[test]
     fn components_combine_into_the_most_pressing_status() {
-        let temp = TempDir::new("components");
-        let bundled = temp.path().join("bundled.dll");
+        let temp = tempfile::tempdir().unwrap();
         let [current, outdated, gone] =
             ["a.dll", "b.dll", "c.dll"].map(|n| temp.path().join(n).to_string_lossy().into_owned());
-        fs::write(&bundled, b"v2").unwrap();
         fs::write(&current, b"v2").unwrap();
         fs::write(&outdated, b"v1").unwrap();
-        let mut cache = ComponentCache::default();
+        let mut cache = ComponentCache::new(b"v2");
         let mut paths = Vec::new();
-        assert_eq!(
-            cache.overall(&bundled, &paths),
-            ComponentStatus::Unregistered
-        );
+        assert_eq!(cache.overall(&paths), ComponentStatus::Unregistered);
         for (path, status) in [
             (current, ComponentStatus::Current),
             (outdated, ComponentStatus::Outdated),
             (gone, ComponentStatus::Missing),
         ] {
             paths.push(path);
-            assert_eq!(cache.overall(&bundled, &paths), status);
+            assert_eq!(cache.overall(&paths), status);
         }
     }
 

@@ -7,9 +7,17 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+bundled = ["dep:wavesprig-setup"]
+
 [[bin]]
 name = "wavesprig"
 path = "src/main.rs"
+required-features = ["bundled"]
+
+[[test]]
+name = "cli"
+required-features = ["bundled"]
 
 [dependencies]
 eframe.workspace = true
@@ -20,15 +28,19 @@ rust-embed.workspace = true
 wavesprig-control.workspace = true
 wavesprig-i18n.workspace = true
 wavesprig-messages.workspace = true
+wavesprig-setup = { workspace = true, optional = true }
 
 [build-dependencies]
 winresource.workspace = true
 
 [dev-dependencies]
 egui_kittest.workspace = true
+object.workspace = true
+serde_json.workspace = true
 wavesprig-core.workspace = true
 wavesprig-deploy.workspace = true
 wavesprig-i18n = { workspace = true, features = ["testing"] }
+wavesprig-win.workspace = true
 
 [lints]
 workspace = true

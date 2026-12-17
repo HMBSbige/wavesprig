@@ -149,13 +149,12 @@ mod tests {
     use wavesprig_core::OutputLayout;
 
     use super::*;
-    use crate::testing::TempDir;
 
     const EP: EndpointId = EndpointId::from_u128(7);
 
     #[test]
     fn edit_save_and_revert() {
-        let temp = TempDir::new("settings");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("settings.json");
         let mut model = SettingsModel::load(&path);
         assert_eq!(model.view().problem, None);
@@ -186,7 +185,7 @@ mod tests {
 
     #[test]
     fn external_changes_reload_only_when_clean() {
-        let temp = TempDir::new("settings-ext");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("settings.json");
         let mut model = SettingsModel::load(&path);
         let mut outside = Settings::default();
@@ -218,7 +217,7 @@ mod tests {
 
     #[test]
     fn corrupt_file_is_kept_until_reset() {
-        let temp = TempDir::new("settings-bad");
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("settings.json");
         let mut model = SettingsModel::load(&path);
         fs::write(&path, b"{ broken").unwrap();

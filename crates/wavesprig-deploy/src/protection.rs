@@ -27,16 +27,15 @@ pub enum ProtectionBlock {
     RestartUnknown { error: PortError },
 }
 
-pub(crate) fn protection_blocks(
+pub(crate) fn protection_blocks<'a>(
     state: &DeploymentState,
-    snapshots: &[(EndpointId, FxSnapshot)],
+    snapshots: impl Iterator<Item = (EndpointId, &'a FxSnapshot)>,
     catalog: &Catalog,
     audio: &dyn AudioService,
 ) -> Vec<ProtectionBlock> {
     let endpoints: BTreeSet<EndpointId> = snapshots
-        .iter()
         .filter(|(_, snapshot)| contains_entry(snapshot, catalog))
-        .map(|(id, _)| *id)
+        .map(|(id, _)| id)
         .chain(state.endpoints.keys().copied())
         .collect();
     let mut blocks = Vec::new();

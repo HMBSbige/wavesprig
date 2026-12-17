@@ -16,11 +16,10 @@ mod settings;
 #[cfg(test)]
 mod testing;
 
-pub use controller::{Config, Controller, HELPER_NAME};
+pub use controller::{Config, Controller};
 pub use health::{Health, Tone};
 pub use instance::{Instance, WINDOW_TITLE};
 pub use model::*;
-pub use obs::MODULE as OBS_MODULE;
 pub use wavesprig_core::{
     App, AppName, ChannelMask, EndpointId, EndpointState, OutputLayout, StreamFormat, StreamKey,
 };

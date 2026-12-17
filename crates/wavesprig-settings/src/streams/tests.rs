@@ -1,10 +1,9 @@
 use std::process::Command;
-use std::{env, thread};
+use std::{env, fs, thread};
 
 use wavesprig_core::AppName;
 
 use super::*;
-use crate::tests::TempDir;
 
 const EP: EndpointId = EndpointId::from_u128(0x64634a52_d17a_46b5_8915_4c2ee5695a3f);
 const OTHER_EP: EndpointId = EndpointId::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
@@ -35,8 +34,8 @@ const UNOBSERVED: Present<'_> = Present {
 
 #[test]
 fn updates_and_cleans_stale_entries_of_the_same_endpoint() {
-    let dir = TempDir::new("stale");
-    let path = dir.0.join("streams.json");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.json");
     let old_host = StreamKey {
         owner: ProcessIdentity {
             pid: 99,
@@ -93,8 +92,8 @@ fn updates_and_cleans_stale_entries_of_the_same_endpoint() {
 
 #[test]
 fn corrupt_file_is_rebuilt_but_unsupported_versions_are_kept() {
-    let dir = TempDir::new("corrupt-streams");
-    let path = dir.0.join("streams.json");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.json");
     Confirmations::update(&path, EP, &UNOBSERVED, key(0, 1), Some(app("a.exe"))).unwrap();
     let mut watcher = ConfirmationsWatcher::new(&path);
     assert!(watcher.poll().is_none());
@@ -151,8 +150,8 @@ fn child_writer() {
 
 #[test]
 fn concurrent_writers_in_threads_and_processes_keep_every_entry() {
-    let dir = TempDir::new("concurrent");
-    let path = dir.0.join("streams.json");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.json");
     let mut child = Command::new(env::current_exe().unwrap())
         .args(["--exact", "streams::tests::child_writer", "--ignored"])
         .env(CHILD, &path)
@@ -169,7 +168,7 @@ fn concurrent_writers_in_threads_and_processes_keep_every_entry() {
     let mut slots: Vec<_> = loaded.streams.iter().map(|c| c.stream.slot).collect();
     slots.sort_unstable();
     assert!(slots.iter().copied().eq(0..260), "{slots:?}");
-    let mut names: Vec<_> = fs::read_dir(&dir.0)
+    let mut names: Vec<_> = fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();

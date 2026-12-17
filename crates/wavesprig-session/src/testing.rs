@@ -42,26 +42,6 @@ pub fn random_endpoint() -> EndpointId {
     EndpointId::from_u128(u128::from(state.hash_one(1)) << 64 | u128::from(state.hash_one(2)))
 }
 
-pub struct TempDir(PathBuf);
-
-impl TempDir {
-    pub fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("wavesprig-session-{}", random_endpoint()));
-        std::fs::create_dir(&dir).unwrap();
-        Self(dir)
-    }
-
-    pub fn file(&self) -> PathBuf {
-        self.0.join("streams.json")
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 pub fn app(name: &str) -> App {
     App::Process(AppName::new(name).unwrap())
 }

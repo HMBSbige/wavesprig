@@ -1,28 +1,23 @@
-//! 运行真实的 wavesprig-setup 可执行文件；只执行只读命令，改动类命令只在未提权时验证其拒绝行为。
-
 use std::process::Command;
 
 use object::LittleEndian as LE;
 use object::pe;
-use object::read::pe::{PeFile64, ResourceDirectoryEntryData, ResourceNameOrId};
+use object::read::pe::{PeFile64, ResourceDirectoryEntryData};
 use wavesprig_deploy::helper::{Exit, Output, PlanView, StatusView};
 
-const EXE: &str = env!("CARGO_BIN_EXE_wavesprig-setup");
+const EXE: &str = env!("CARGO_BIN_EXE_wavesprig");
 
 fn run(args: &[&str]) -> (i32, String, String) {
-    run_with(Command::new(EXE).args(args))
+    run_in("en-US", args)
 }
 
 fn run_in(language: &str, args: &[&str]) -> (i32, String, String) {
-    run_with(
-        Command::new(EXE)
-            .args(args)
-            .env("WAVESPRIG_LANGUAGE", language),
-    )
-}
-
-fn run_with(command: &mut Command) -> (i32, String, String) {
-    let output = command.output().unwrap();
+    let output = Command::new(EXE)
+        .arg("--setup")
+        .args(args)
+        .env("WAVESPRIG_LANGUAGE", language)
+        .output()
+        .unwrap();
     (
         output.status.code().unwrap(),
         String::from_utf8(output.stdout).unwrap(),
@@ -30,7 +25,7 @@ fn run_with(command: &mut Command) -> (i32, String, String) {
     )
 }
 
-fn embedded_manifest(data: &[u8]) -> Option<String> {
+fn embedded_manifest(data: &[u8]) -> Option<&str> {
     let file = PeFile64::parse(data).unwrap();
     let sections = file.section_table();
     let resources = file
@@ -41,7 +36,7 @@ fn embedded_manifest(data: &[u8]) -> Option<String> {
     let manifest = root
         .entries
         .iter()
-        .find(|e| matches!(e.name_or_id(), ResourceNameOrId::Id(pe::RT_MANIFEST)))?;
+        .find(|e| e.name_or_id().id() == Some(pe::RT_MANIFEST))?;
     let mut entry = manifest.data(resources).unwrap();
     loop {
         match entry {
@@ -51,7 +46,7 @@ fn embedded_manifest(data: &[u8]) -> Option<String> {
             ResourceDirectoryEntryData::Data(data_entry) => {
                 let (offset, size) = (data_entry.offset_to_data.get(LE), data_entry.size.get(LE));
                 let bytes = sections.pe_data_at(data, offset)?.get(..size as usize)?;
-                return Some(String::from_utf8_lossy(bytes).into_owned());
+                return str::from_utf8(bytes).ok();
             }
         }
     }
@@ -112,7 +107,7 @@ fn mutating_commands_refuse_without_elevation() {
         &["protection", "off"],
     ] {
         let (code, stdout, _) = run(args);
-        assert_eq!(code, 3, "{args:?}");
+        assert_eq!(code, i32::from(Exit::NotElevated.code()), "{args:?}");
         let output = Output::from_json(&stdout).unwrap();
         assert_eq!(output.exit, Exit::NotElevated);
         assert!(output.report.is_none() && output.error.is_some());
@@ -124,6 +119,7 @@ fn read_only_commands_work_without_elevation() {
     let (code, stdout, stderr) = run(&["status", "--json"]);
     assert_eq!(code, 0, "{stderr}");
     let status: StatusView = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(status.dll.problem, None);
     let Some(endpoint) = status.endpoints.first() else {
         eprintln!("no playback endpoints; plan skipped");
         return;
@@ -137,7 +133,8 @@ fn read_only_commands_work_without_elevation() {
 
 #[test]
 fn text_follows_the_language_and_json_does_not() {
-    let (_, en_json, _) = run_in("en-US", &["status", "--json"]);
+    let (code, en_json, stderr) = run(&["status", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
     let (_, zh_json, _) = run_in("zh-CN", &["status", "--json"]);
     assert_eq!(en_json, zh_json);
 
@@ -147,6 +144,13 @@ fn text_follows_the_language_and_json_does_not() {
     let (code, zh, stderr) = run_in("zh-Hans-CN", &["status"]);
     assert_eq!(code, 0, "{stderr}");
     assert!(zh.contains("端点："), "{zh}");
+}
+
+#[test]
+fn help_names_the_setup_entry_point() {
+    let (code, stdout, stderr) = run(&["--help"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("wavesprig --setup"), "{stdout}");
 }
 
 #[test]
@@ -166,6 +170,6 @@ fn invalid_arguments_are_usage_errors() {
         &["protection"],
         &["protection", "maybe"],
     ] {
-        assert_eq!(run(args).0, 2, "{args:?}");
+        assert_eq!(run(args).0, i32::from(Exit::Usage.code()), "{args:?}");
     }
 }

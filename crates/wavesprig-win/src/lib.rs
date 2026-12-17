@@ -5,7 +5,9 @@ compile_error!(
     "wavesprig-win only supports 64-bit Windows: registry tree deletion takes no view argument and relies on a 64-bit process"
 );
 
+mod apo;
 mod component;
+mod dll;
 mod effects;
 mod endpoints;
 mod error;
@@ -22,7 +24,9 @@ mod state;
 mod trust;
 mod version;
 
+pub use apo::check_apo;
 pub use component::RegistryComponentRegistry;
+pub use dll::replace_dll;
 pub use effects::RegistryEffectStore;
 pub use endpoints::{
     EndpointEvent, EndpointInfo, EndpointWatcher, Endpoints, PeakMeter, VolumeLevel, VolumeWatcher,

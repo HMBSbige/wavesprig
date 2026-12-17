@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use tempfile::TempDir;
 use wavesprig_core::App;
 use wavesprig_deploy::helper::Output;
 use wavesprig_identify::{CaptureMode, CaptureRule};
@@ -11,14 +12,17 @@ use wavesprig_win::ElevatedExit;
 use super::*;
 use crate::monitor::Observe;
 use crate::monitor::tests::{app, attributions, key, observation, observed};
-use crate::testing::TempDir;
 
 mod hub;
 
 struct NoElevation;
 
 impl Launcher for NoElevation {
-    fn run_elevated(&self, _: &std::path::Path, _: &[String]) -> Result<ElevatedExit, PortError> {
+    fn reader_sid(&self) -> Result<String, PortError> {
+        panic!("测试不得读取用户 SID")
+    }
+
+    fn run_elevated(&self, _: &[String]) -> Result<ElevatedExit, PortError> {
         panic!("测试不得提权")
     }
 
@@ -127,10 +131,8 @@ impl Fakes {
 fn test_config(temp: &TempDir) -> Config {
     let dir = temp.path();
     Config {
-        helper: dir.join(HELPER_NAME),
-        apo_dll: dir.join("wavesprig_apo.dll"),
-        obs_plugin: dir.join("wavesprig_obs.dll"),
-        obs_plugins_dir: dir.join("obs-plugins"),
+        apo: b"apo",
+        obs: obs::Plugin::new(&dir.join("obs-plugins"), b"obs"),
         settings: dir.join("settings.json"),
         preferences: dir.join(preferences::FILE_NAME),
         recordings_dir: dir.join("recordings"),
@@ -186,7 +188,7 @@ fn info(worker: &Worker) -> &MonitorInfo {
 
 #[test]
 fn capture_scope_is_saved_applied_and_per_stream_choices_are_not_kept() {
-    let temp = TempDir::new("controller-scope");
+    let temp = tempfile::tempdir().unwrap();
     let fakes = Fakes::new();
     let mut worker = new_worker(&temp, &fakes);
     let endpoint = fake_endpoint(1);
@@ -249,7 +251,7 @@ fn capture_scope_is_saved_applied_and_per_stream_choices_are_not_kept() {
 
 #[test]
 fn observer_is_held_only_while_monitoring() {
-    let temp = TempDir::new("controller-observer");
+    let temp = tempfile::tempdir().unwrap();
     let fakes = Fakes::new();
     let mut worker = new_worker(&temp, &fakes);
     let endpoint = fake_endpoint(2);
@@ -279,7 +281,7 @@ fn observer_is_held_only_while_monitoring() {
 
 #[test]
 fn confirmations_and_clearing_go_to_the_observer() {
-    let temp = TempDir::new("controller-confirm");
+    let temp = tempfile::tempdir().unwrap();
     let fakes = Fakes::new();
     let mut worker = new_worker(&temp, &fakes);
     worker.command(Command::StartMonitor(fake_endpoint(4)));
@@ -308,7 +310,7 @@ fn confirmations_and_clearing_go_to_the_observer() {
 
 #[test]
 fn preview_plays_one_stream_and_stops_with_it() {
-    let temp = TempDir::new("controller-preview");
+    let temp = tempfile::tempdir().unwrap();
     let fakes = Fakes::new();
     let mut worker = new_worker(&temp, &fakes);
     let endpoint = fake_endpoint(5);
@@ -372,7 +374,7 @@ fn preview_plays_one_stream_and_stops_with_it() {
 
 #[test]
 fn unsupported_or_unknown_raw_support_offers_no_preview() {
-    let temp = TempDir::new("controller-no-raw");
+    let temp = tempfile::tempdir().unwrap();
     let fakes = Fakes::new();
     *fakes.raw.lock().unwrap() = Some(false);
     let mut worker = new_worker(&temp, &fakes);

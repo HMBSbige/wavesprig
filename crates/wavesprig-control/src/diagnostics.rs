@@ -234,9 +234,7 @@ fn json_report(snapshot: &Snapshot, redactor: &Redactor) -> Value {
         "system": {
             "audio_process_protected": system.audio_process_protected,
             "protection_blocks": system.protection_blocks,
-            "apo_dll_present": system.apo_dll_present,
             "apo_signature": system.apo_signature,
-            "helper_present": system.helper_present,
             "registered_dlls": system.registered,
             "component": system.component,
             "install_refused": system.install_refused,
@@ -272,10 +270,10 @@ fn text_report(snapshot: &Snapshot, redactor: &Redactor) -> String {
     _ = writeln!(
         t,
         "Audio protection: {}",
-        if system.audio_process_protected {
-            "on (Windows default; loads only Microsoft-signed DLLs)"
-        } else {
-            "off (DisableProtectedAudioDG = 1)"
+        match system.audio_process_protected {
+            Some(true) => "on (Windows default; loads only Microsoft-signed DLLs)",
+            Some(false) => "off (DisableProtectedAudioDG = 1)",
+            None => "unknown",
         }
     );
     if !system.protection_blocks.is_empty() {
@@ -288,12 +286,7 @@ fn text_report(snapshot: &Snapshot, redactor: &Redactor) -> String {
     }
     _ = writeln!(
         t,
-        "APO DLL: {}, signature: {}",
-        if system.apo_dll_present {
-            "present"
-        } else {
-            "missing"
-        },
+        "Embedded APO signature: {}",
         system
             .apo_signature
             .map_or_else(|| "unknown".into(), describe)
@@ -416,7 +409,10 @@ mod tests {
     use wavesprig_deploy::ProtectionBlock;
 
     use super::*;
-    use crate::model::{Deployment, EffectChain, ObsView, SettingsView, SystemStatus};
+    use crate::model::{
+        Action, Deployment, EffectChain, ObsView, SettingsView, SystemStatus, Task, TaskOutcome,
+        TaskState,
+    };
 
     #[test]
     fn redacts_profile_user_and_account_sids() {
@@ -467,6 +463,13 @@ mod tests {
         };
         let snapshot = Snapshot {
             endpoints: Arc::from([endpoint]),
+            task: Some(Task {
+                action: Action::Recover,
+                endpoint: None,
+                state: TaskState::Finished(TaskOutcome::LaunchFailed {
+                    error: PortError::other(r"start C:\Users\Alice\wavesprig.exe"),
+                }),
+            }),
             settings: Arc::new(SettingsView {
                 path: r"C:\Users\Alice\AppData\Roaming\WaveSprig\settings.json".into(),
                 ..SettingsView::default()
@@ -501,5 +504,6 @@ mod tests {
             "not_restarted"
         );
         assert_eq!(json["obs"]["plugin"], "outdated");
+        assert_eq!(json["last_task"]["state"]["kind"], "launch_failed");
     }
 }

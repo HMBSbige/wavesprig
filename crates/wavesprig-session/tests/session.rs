@@ -3,7 +3,7 @@
 use std::env;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -352,22 +352,6 @@ fn missing_hub_reports_not_enabled_and_outputs_silence() {
     assert!(matches!(engine.hub, HubState::WaitingForHub { .. }));
 }
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        let dir = env::temp_dir().join(format!("wavesprig-session-{}", random_endpoint()));
-        std::fs::create_dir(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn save(path: &Path, endpoint: EndpointId, route: RouteSettings) {
     let mut settings = Settings::default();
     settings.endpoints.insert(endpoint, route);
@@ -377,8 +361,8 @@ fn save(path: &Path, endpoint: EndpointId, route: RouteSettings) {
 #[test]
 fn settings_file_hot_reloads_and_keeps_last_good_on_error() {
     let endpoint = random_endpoint();
-    let dir = TempDir::new();
-    let path = dir.0.join("settings.json");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
     let quiet = RouteSettings {
         output_gain_db: -6.0,
         ..plain_route()

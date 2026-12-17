@@ -1,5 +1,3 @@
-//! 界面读取的不可变快照与界面发送的命令。
-
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -49,18 +47,22 @@ impl Snapshot {
             .as_ref()
             .is_some_and(|t| matches!(t.state, TaskState::Running { .. }))
     }
+
+    pub fn can_update_component(&self) -> bool {
+        !self.busy()
+            && self.system.audio_process_protected.is_some()
+            && self.system.component.needs_update()
+            && self.system.install_refused.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SystemStatus {
     /// 音频保护开启时，音频引擎只加载微软签名链的 DLL。
-    pub audio_process_protected: bool,
+    pub audio_process_protected: Option<bool>,
     pub protection_blocks: Vec<ProtectionBlock>,
-    pub apo_dll_present: bool,
-    /// 签名无法判定时为 `None`，评估按未签名处理。
+    /// 签名未知时按未签名评估。
     pub apo_signature: Option<SignatureStatus>,
-    pub helper: PathBuf,
-    pub helper_present: bool,
     pub registered: Vec<String>,
     pub component: ComponentStatus,
     pub install_refused: Vec<Reason>,
@@ -68,15 +70,16 @@ pub struct SystemStatus {
     pub pending: Option<Operation>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+/// 按处理优先级升序排列，多个注册路径取最高优先级。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComponentStatus {
     #[default]
     Unregistered,
     Current,
+    Unknown,
     Outdated,
     Missing,
-    Unknown,
 }
 
 impl ComponentStatus {
@@ -251,7 +254,7 @@ pub enum TaskState {
     },
     /// 用户在 UAC 提示中取消，不算错误。
     Cancelled,
-    Finished(TaskResult),
+    Finished(TaskOutcome),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -264,13 +267,6 @@ pub enum TaskStep {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct TaskResult {
-    pub success: bool,
-    pub outcome: TaskOutcome,
-    pub next: Option<Action>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TaskOutcome {
     Report(Box<Output>),
@@ -280,9 +276,6 @@ pub enum TaskOutcome {
     },
     Crashed {
         code: u32,
-    },
-    HelperMissing {
-        path: PathBuf,
     },
     LaunchFailed {
         error: PortError,
@@ -499,9 +492,7 @@ pub enum SettingsProblem {
 pub struct ObsView {
     pub installs: Vec<ObsInstall>,
     pub detection_errors: Vec<PortError>,
-    pub plugins_dir: PathBuf,
-    pub source: PathBuf,
-    pub source_present: bool,
+    pub plugin_dir: PathBuf,
     pub plugin: PluginState,
     pub last_result: Option<ObsResult>,
 }
@@ -518,7 +509,6 @@ pub enum ObsResult {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ObsError {
-    SourceMissing { path: PathBuf, error: PortError },
     InUse { path: PathBuf },
     Write { path: PathBuf, error: PortError },
 }

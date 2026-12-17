@@ -284,14 +284,6 @@ impl Locale {
                 t!(self, "outcome-crashed", code = format!("0x{code:08X}")),
                 Vec::new(),
             ),
-            TaskOutcome::HelperMissing { path } => (
-                t!(
-                    self,
-                    "outcome-helper-missing",
-                    path = path.display().to_string()
-                ),
-                Vec::new(),
-            ),
             TaskOutcome::LaunchFailed { error } => (
                 t!(self, "outcome-launch-failed", error = port(error)),
                 Vec::new(),
@@ -329,12 +321,6 @@ impl Locale {
             ObsResult::AlreadyCurrent => t!(self, "obs-already-current"),
             ObsResult::Removed => t!(self, "obs-removed"),
             ObsResult::NotInstalled => t!(self, "obs-not-installed"),
-            ObsResult::Failed(ObsError::SourceMissing { path: p, error }) => t!(
-                self,
-                "obs-source-error",
-                path = path(p),
-                error = self.messages.port_error(error)
-            ),
             ObsResult::Failed(ObsError::InUse { path: p }) => {
                 t!(self, "obs-in-use", path = path(p))
             }

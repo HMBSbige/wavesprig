@@ -31,8 +31,8 @@ pub use plan::{
 };
 pub use protection::ProtectionBlock;
 pub use service::{
-    Command, DeployError, Deployer, Outcome, Recovery, Report, RetainReason, Retained, Status,
-    registrations,
+    Command, DeployError, Deployer, DeploymentScan, Outcome, Recovery, Report, RetainReason,
+    Retained, Status,
 };
 pub use snapshot::FxSnapshot;
 pub use state::{

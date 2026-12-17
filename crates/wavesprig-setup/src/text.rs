@@ -1,5 +1,3 @@
-//! 只读命令的文本输出：跟随 Windows 显示语言，共用的领域文案取自 [`Messages`]。
-
 use std::fmt::Write as _;
 
 use i18n_embed_fl::fl;
@@ -189,16 +187,13 @@ impl Texts {
     }
 
     fn dll(&self, dll: &DllView) -> String {
-        let path = dll.path.as_str();
         let line = match dll.signature {
-            _ if !dll.present => fl!(self.loader, "dll-missing", path = path),
             Some(signature) => fl!(
                 self.loader,
                 "dll",
-                path = path,
                 signature = self.messages.signature(signature)
             ),
-            None => fl!(self.loader, "dll-unknown-signature", path = path),
+            None => fl!(self.loader, "dll-unknown-signature"),
         };
         match &dll.problem {
             Some(problem) => fl!(
@@ -297,9 +292,7 @@ mod tests {
                 signature: SignatureStatus::Unsigned,
             },
             dll: DllView {
-                path: r"C:\WaveSprig\wavesprig_apo.dll".into(),
-                present: true,
-                signature: Some(SignatureStatus::Unsigned),
+                signature: None,
                 problem: Some(PortError::other("not a DLL")),
             },
             assessment: Assessment::Ready {
@@ -324,6 +317,8 @@ mod tests {
         let render = |language| Texts::new(language).plan(&plan);
         let en = render(Language::English);
         let zh = render(Language::SimplifiedChinese);
+        assert!(en.contains("Embedded APO DLL"), "{en}");
+        assert!(zh.contains("内嵌 APO DLL"), "{zh}");
         assert!(en.contains("<1 byte>"), "{en}");
         assert!(zh.contains("<1 字节>"), "{zh}");
         for text in [&en, &zh] {

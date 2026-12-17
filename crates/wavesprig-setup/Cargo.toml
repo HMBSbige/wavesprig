@@ -1,6 +1,6 @@
 [package]
 name = "wavesprig-setup"
-description = "提权助手：执行一次部署操作后退出"
+description = "WaveSprig 部署命令：检查部署状态或执行一次部署操作"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,22 +10,19 @@ publish.workspace = true
 [dependencies]
 clap.workspace = true
 i18n-embed-fl.workspace = true
-object.workspace = true
 rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-thiserror.workspace = true
 wavesprig-core.workspace = true
 wavesprig-deploy.workspace = true
 wavesprig-i18n.workspace = true
 wavesprig-messages.workspace = true
 wavesprig-win.workspace = true
 
-[build-dependencies]
-winresource.workspace = true
-
 [dev-dependencies]
+tempfile.workspace = true
+wavesprig-deploy = { workspace = true, features = ["testing"] }
 wavesprig-i18n = { workspace = true, features = ["testing"] }
 
 [lints]
