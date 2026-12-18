@@ -83,7 +83,7 @@ pub fn class_factory_for(get_class_object: GetClassObject, clsid: GUID) -> Resul
     let mut factory = ptr::null_mut();
     // SAFETY: 参数有效；成功时得到一个引用。
     unsafe {
-        get_class_object(&clsid, &IClassFactory::IID, &mut factory).ok()?;
+        get_class_object(&raw const clsid, &IClassFactory::IID, &raw mut factory).ok()?;
         Ok(IClassFactory::from_raw(factory))
     }
 }

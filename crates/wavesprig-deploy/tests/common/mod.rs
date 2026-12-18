@@ -17,40 +17,46 @@ use wavesprig_deploy::{
 const PID_UI: u32 = 3;
 const PID_OFFLOAD_SFX: u32 = 19;
 const PID_OFFLOAD_MFX: u32 = 20;
-pub const DEFAULT_MODE: &str = "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}";
-pub const READER: &str = "S-1-5-21-1000000001-1000000002-1000000003-1001";
-pub const DLL: &str = r"C:\Program Files\WaveSprig\apo\0123abcd\wavesprig_apo.dll";
+pub(crate) const DEFAULT_MODE: &str = "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}";
+pub(crate) const READER: &str = "S-1-5-21-1000000001-1000000002-1000000003-1001";
+pub(crate) const DLL: &str = r"C:\Program Files\WaveSprig\apo\0123abcd\wavesprig_apo.dll";
 
-pub const SINGLE_SFX: EndpointId = EndpointId::from_u128(0x0a000000_0000_4000_8000_000000000001);
-pub const SFX_LIST: EndpointId = EndpointId::from_u128(0x0c000000_0000_4000_8000_000000000002);
-pub const SFX_AND_MFX: EndpointId = EndpointId::from_u128(0x00f00000_0000_4000_8000_000000000003);
-pub const NO_STORE: EndpointId = EndpointId::from_u128(0x0000057e_0000_4000_8000_000000000004);
-pub const EMPTY_STORE: EndpointId = EndpointId::from_u128(0x000e3970_0000_4000_8000_000000000005);
-pub const MFX_ONLY: EndpointId = EndpointId::from_u128(0x00f60000_0000_4000_8000_000000000006);
-pub const LEGACY: EndpointId = EndpointId::from_u128(0x01f00000_0000_4000_8000_000000000007);
+pub(crate) const SINGLE_SFX: EndpointId =
+    EndpointId::from_u128(0x0a000000_0000_4000_8000_000000000001);
+pub(crate) const SFX_LIST: EndpointId =
+    EndpointId::from_u128(0x0c000000_0000_4000_8000_000000000002);
+pub(crate) const SFX_AND_MFX: EndpointId =
+    EndpointId::from_u128(0x00f00000_0000_4000_8000_000000000003);
+pub(crate) const NO_STORE: EndpointId =
+    EndpointId::from_u128(0x0000057e_0000_4000_8000_000000000004);
+pub(crate) const EMPTY_STORE: EndpointId =
+    EndpointId::from_u128(0x000e3970_0000_4000_8000_000000000005);
+pub(crate) const MFX_ONLY: EndpointId =
+    EndpointId::from_u128(0x00f60000_0000_4000_8000_000000000006);
+pub(crate) const LEGACY: EndpointId = EndpointId::from_u128(0x01f00000_0000_4000_8000_000000000007);
 
-pub const OPEN: Environment = Environment {
+pub(crate) const OPEN: Environment = Environment {
     audio_process_protected: false,
     signature: SignatureStatus::Unsigned,
 };
 
-pub fn sz(text: &str) -> FxValue {
+pub(crate) fn sz(text: &str) -> FxValue {
     FxValue::String(text.into())
 }
 
-pub fn multi(items: &[&str]) -> FxValue {
+pub(crate) fn multi(items: &[&str]) -> FxValue {
     FxValue::MultiString(items.iter().map(|s| (*s).into()).collect())
 }
 
-pub fn id(text: &str) -> Uuid {
+pub(crate) fn id(text: &str) -> Uuid {
     parse_clsid(text).unwrap()
 }
 
-pub fn key(name: &str) -> PropertyKey {
+pub(crate) fn key(name: &str) -> PropertyKey {
     name.parse().unwrap()
 }
 
-pub fn fx(pid: u32) -> PropertyKey {
+pub(crate) fn fx(pid: u32) -> PropertyKey {
     PropertyKey::fx(pid)
 }
 
@@ -58,11 +64,11 @@ fn mode(pid: u32) -> PropertyKey {
     key(&format!("{{d3993a3f-99c2-4402-b5ec-a92a0367664b}},{pid}"))
 }
 
-pub fn tap() -> String {
+pub(crate) fn tap() -> String {
     format_clsid(APO_CLSID)
 }
 
-pub fn proxy_of(hosted: &str) -> String {
+pub(crate) fn proxy_of(hosted: &str) -> String {
     format_clsid(proxy_clsid(parse_clsid(hosted).unwrap()))
 }
 
@@ -74,16 +80,16 @@ fn store(values: impl IntoIterator<Item = (PropertyKey, FxValue)>) -> FxSnapshot
     }
 }
 
-pub const SINGLE_SFX_APO: &str = "{EEEE0001-0000-4000-8000-000000000001}";
-pub const SFX_LIST_APO: &str = "{EEEE0011-0000-4000-8000-000000000011}";
+pub(crate) const SINGLE_SFX_APO: &str = "{EEEE0001-0000-4000-8000-000000000001}";
+pub(crate) const SFX_LIST_APO: &str = "{EEEE0011-0000-4000-8000-000000000011}";
 /// 系统自带的 `CWMAudioCAPXLFXAPO`。
-pub const SFX_AND_MFX_APO: &str = "{C9453E73-8C5C-4463-9984-AF8BAB2F5447}";
-pub const LEGACY_LFX_APO: &str = "{EEEE0021-0000-4000-8000-000000000021}";
-pub const LEGACY_GFX_APO: &str = "{EEEE0022-0000-4000-8000-000000000022}";
+pub(crate) const SFX_AND_MFX_APO: &str = "{C9453E73-8C5C-4463-9984-AF8BAB2F5447}";
+pub(crate) const LEGACY_LFX_APO: &str = "{EEEE0021-0000-4000-8000-000000000021}";
+pub(crate) const LEGACY_GFX_APO: &str = "{EEEE0022-0000-4000-8000-000000000022}";
 /// 系统自带的 `CWMAudioCAPXGFXAPO`。
-pub const MFX_APO: &str = "{13AB3EBD-137E-4903-9D89-60BE8277FD17}";
+pub(crate) const MFX_APO: &str = "{13AB3EBD-137E-4903-9D89-60BE8277FD17}";
 
-pub fn original(name: &str) -> ApoRegistration {
+pub(crate) fn original(name: &str) -> ApoRegistration {
     ApoRegistration {
         server_path: format!(r"C:\Windows\System32\DriverStore\FileRepository\{name}.dll"),
         server_present: true,
@@ -104,7 +110,7 @@ pub fn original(name: &str) -> ApoRegistration {
     }
 }
 
-pub fn originals() -> BTreeMap<Uuid, ApoRegistration> {
+pub(crate) fn originals() -> BTreeMap<Uuid, ApoRegistration> {
     [
         (SINGLE_SFX_APO, "HeadsetSFX"),
         (SFX_LIST_APO, "SpeakerSFX"),
@@ -116,7 +122,7 @@ pub fn originals() -> BTreeMap<Uuid, ApoRegistration> {
     .collect()
 }
 
-pub fn single_sfx() -> FxSnapshot {
+pub(crate) fn single_sfx() -> FxSnapshot {
     store([
         (fx(0), sz("{DFF21CE1-F70F-11D0-B917-00A0C9223196}")),
         (fx(pid::PRE_MIX), sz(SINGLE_SFX_APO)),
@@ -146,7 +152,7 @@ pub fn single_sfx() -> FxSnapshot {
     ])
 }
 
-pub fn sfx_list() -> FxSnapshot {
+pub(crate) fn sfx_list() -> FxSnapshot {
     let mut values = vec![
         (
             key("{eeee1003-0000-4000-8000-000000001003},0"),
@@ -196,7 +202,7 @@ pub fn sfx_list() -> FxSnapshot {
 }
 
 /// 单个 SFX 与 MFX 并存（系统自带的 LFX/GFX APO），UI 与两种处理模式。
-pub fn sfx_and_mfx() -> FxSnapshot {
+pub(crate) fn sfx_and_mfx() -> FxSnapshot {
     store([
         (
             key("{b725f130-47ef-101a-a5f1-02608c9eebac},10"),
@@ -214,7 +220,7 @@ pub fn sfx_and_mfx() -> FxSnapshot {
     ])
 }
 
-pub fn mfx_only() -> FxSnapshot {
+pub(crate) fn mfx_only() -> FxSnapshot {
     store([
         (fx(pid::MFX), sz(MFX_APO)),
         (fx(PID_UI), sz("{5860E1C5-F95C-4a7a-8EC8-8AEF24F379A1}")),
@@ -222,7 +228,7 @@ pub fn mfx_only() -> FxSnapshot {
     ])
 }
 
-pub fn legacy() -> FxSnapshot {
+pub(crate) fn legacy() -> FxSnapshot {
     store([
         (fx(pid::PRE_MIX), sz(LEGACY_LFX_APO)),
         (fx(pid::POST_MIX), sz(LEGACY_GFX_APO)),
@@ -230,11 +236,11 @@ pub fn legacy() -> FxSnapshot {
     ])
 }
 
-pub fn empty_store() -> FxSnapshot {
+pub(crate) fn empty_store() -> FxSnapshot {
     store([])
 }
 
-pub fn samples() -> Vec<(EndpointId, FxSnapshot)> {
+pub(crate) fn samples() -> Vec<(EndpointId, FxSnapshot)> {
     vec![
         (SINGLE_SFX, single_sfx()),
         (SFX_LIST, sfx_list()),
@@ -246,7 +252,9 @@ pub fn samples() -> Vec<(EndpointId, FxSnapshot)> {
     ]
 }
 
-pub fn system(endpoints: impl IntoIterator<Item = (EndpointId, FxSnapshot)>) -> MemorySystem {
+pub(crate) fn system(
+    endpoints: impl IntoIterator<Item = (EndpointId, FxSnapshot)>,
+) -> MemorySystem {
     MemorySystem::new(World {
         endpoints: endpoints.into_iter().collect(),
         apos: originals(),
@@ -254,20 +262,19 @@ pub fn system(endpoints: impl IntoIterator<Item = (EndpointId, FxSnapshot)>) -> 
     })
 }
 
-pub fn deployer(system: &MemorySystem) -> Deployer<'_> {
+pub(crate) fn deployer(system: &MemorySystem) -> Deployer<'_> {
     Deployer::new(system, system, system, system)
 }
 
-pub fn deployment(world: &World) -> DeploymentState {
+pub(crate) fn deployment(world: &World) -> DeploymentState {
     world
         .state
         .as_deref()
-        .map(|json| DeploymentState::from_json(json).unwrap())
-        .unwrap_or_default()
+        .map_or_default(|json| DeploymentState::from_json(json).unwrap())
 }
 
 /// 回滚掉刚加入的条目也算一次引用移除，所以移除引用时的音频服务进程不参与比较，由专门的测试检查。
-pub fn observable(world: &World) -> (World, DeploymentState) {
+pub(crate) fn observable(world: &World) -> (World, DeploymentState) {
     let mut state = deployment(world);
     state.audio_process_at_removal = None;
     (
@@ -281,7 +288,7 @@ pub fn observable(world: &World) -> (World, DeploymentState) {
 }
 
 /// 不含组件注册（及部署状态中的对应记录）的可比较内容：停用按设计保留注册，留待卸载。
-pub fn observable_endpoints(world: &World) -> (World, DeploymentState) {
+pub(crate) fn observable_endpoints(world: &World) -> (World, DeploymentState) {
     let (mut world, mut state) = observable(world);
     world.components.clear();
     state.components.clear();
@@ -294,13 +301,13 @@ fn is_ours(world: &World, id: Uuid) -> bool {
         || world.apos.keys().any(|hosted| proxy_clsid(*hosted) == id)
 }
 
-pub fn entry_count(world: &World, endpoint: EndpointId) -> usize {
+pub(crate) fn entry_count(world: &World, endpoint: EndpointId) -> usize {
     chain_clsids(&world.endpoints[&endpoint])
         .filter(|id| is_ours(world, *id))
         .count()
 }
 
-pub fn expected_registration(world: &World, clsid: Uuid) -> ComponentRegistration {
+pub(crate) fn expected_registration(world: &World, clsid: Uuid) -> ComponentRegistration {
     if clsid == APO_CLSID {
         return ComponentRegistration::wavesprig(DLL);
     }
@@ -320,7 +327,7 @@ fn clsids_at(snapshot: &FxSnapshot, key: PropertyKey) -> Vec<Uuid> {
     }
 }
 
-pub fn assert_enabled(world: &World, endpoint: EndpointId) {
+pub(crate) fn assert_enabled(world: &World, endpoint: EndpointId) {
     let state = deployment(world);
     assert!(state.journal.is_none());
     let record = &state.endpoints[&endpoint];

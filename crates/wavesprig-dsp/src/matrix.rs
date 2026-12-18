@@ -2,7 +2,7 @@ use std::f32::consts::FRAC_1_SQRT_2;
 
 use wavesprig_core::{ChannelMask, OutputLayout, StreamFormat};
 
-use crate::finite_or_zero;
+use crate::{finite_or_zero, planar_capacity};
 
 /// 仅折叠目标中缺失的位置，其余直通。默认系数取 ITU-R BS.775，LFE 不混入。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,6 +42,10 @@ impl ChannelMatrix {
         let outputs = target_mask.count();
         let mut coefs = vec![0.0; outputs * inputs].into_boxed_slice();
         let source_mask = source.mask();
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "行号来自目标掩码，源掩码的位置数不超过输入声道数"
+        )]
         for (input, position) in source_mask.iter().enumerate() {
             route(
                 position,
@@ -49,10 +53,7 @@ impl ChannelMatrix {
                 source_mask,
                 target_mask,
                 gains,
-                &mut |out, gain| {
-                    let row = target_mask
-                        .index_of(out)
-                        .expect("fold target is in the target layout");
+                &mut |row, gain| {
                     coefs[row * inputs + input] += gain;
                 },
             );
@@ -71,8 +72,13 @@ impl ChannelMatrix {
     }
 
     /// 交错输入转为分声道输出，相邻声道起点相距 stride 个采样。
+    #[expect(clippy::indexing_slicing, reason = "声道和帧号均在已检查的输出容量内")]
     pub fn apply(&self, input: &[f32], output: &mut [f32], stride: usize) {
         let frames = input.len() / self.inputs;
+        if frames == 0 {
+            return;
+        }
+        assert!(frames <= planar_capacity(output.len(), self.outputs, stride));
         if self.identity {
             for (j, frame) in input.chunks_exact(self.inputs).enumerate() {
                 for (o, &x) in frame.iter().enumerate() {
@@ -81,8 +87,7 @@ impl ChannelMatrix {
             }
             return;
         }
-        for o in 0..self.outputs {
-            let row = &self.coefs[o * self.inputs..][..self.inputs];
+        for (o, row) in self.coefs.chunks_exact(self.inputs).enumerate() {
             let out = &mut output[o * stride..][..frames];
             for (y, frame) in out.iter_mut().zip(input.chunks_exact(self.inputs)) {
                 *y = row
@@ -108,11 +113,19 @@ impl ChannelMatrix {
             (self.inputs, self.outputs),
             "matrices in a transition must have the same size"
         );
+        let frames = input.len() / self.inputs;
+        assert!(frames <= planar_capacity(output.len(), self.outputs, stride));
+        let rows = from
+            .coefs
+            .chunks_exact(self.inputs)
+            .zip(self.coefs.chunks_exact(self.inputs));
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "每行对应一个输出声道，已核对矩阵维度和输出容量"
+        )]
         for (j, frame) in input.chunks_exact(self.inputs).enumerate() {
             let t = (first + j as f32 * step).clamp(0.0, 1.0);
-            for o in 0..self.outputs {
-                let a = &from.coefs[o * self.inputs..][..self.inputs];
-                let b = &self.coefs[o * self.inputs..][..self.inputs];
+            for (o, (a, b)) in rows.clone().enumerate() {
                 output[o * stride + j] = frame
                     .iter()
                     .zip(a.iter().zip(b))
@@ -130,13 +143,15 @@ fn route(
     source: ChannelMask,
     target: ChannelMask,
     gains: &MixGains,
-    emit: &mut impl FnMut(ChannelMask, f32),
+    emit: &mut impl FnMut(usize, f32),
 ) {
+    type M = ChannelMask;
+
     if gain == 0.0 {
         return;
     }
-    if target.contains(position) {
-        emit(position, gain);
+    if let Some(row) = target.index_of(position) {
+        emit(row, gain);
         return;
     }
     let mut to =
@@ -149,7 +164,6 @@ fn route(
             1.0
         }
     };
-    type M = ChannelMask;
     match position {
         M::FRONT_CENTER => {
             to(M::FRONT_LEFT, gains.center);
@@ -180,15 +194,12 @@ fn route(
             let pair = [(M::BACK_LEFT, M::BACK_RIGHT), (M::SIDE_LEFT, M::SIDE_RIGHT)]
                 .into_iter()
                 .find(|&(l, r)| target.contains(l | r));
-            match pair {
-                Some((l, r)) => {
-                    to(l, FRAC_1_SQRT_2);
-                    to(r, FRAC_1_SQRT_2);
-                }
-                None => {
-                    to(M::FRONT_LEFT, gains.surround * FRAC_1_SQRT_2);
-                    to(M::FRONT_RIGHT, gains.surround * FRAC_1_SQRT_2);
-                }
+            if let Some((l, r)) = pair {
+                to(l, FRAC_1_SQRT_2);
+                to(r, FRAC_1_SQRT_2);
+            } else {
+                to(M::FRONT_LEFT, gains.surround * FRAC_1_SQRT_2);
+                to(M::FRONT_RIGHT, gains.surround * FRAC_1_SQRT_2);
             }
         }
         M::TOP_FRONT_LEFT => to(M::FRONT_LEFT, HEIGHT * gains.front),

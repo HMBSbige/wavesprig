@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! 按偏好协商界面语言，加载各 crate 自带的 Fluent 资源。
 
 use std::sync::OnceLock;
@@ -18,6 +20,34 @@ pub enum Language {
     SimplifiedChinese,
 }
 
+pub struct LanguageCache<T> {
+    english: OnceLock<T>,
+    simplified_chinese: OnceLock<T>,
+}
+
+impl<T> Default for LanguageCache<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> LanguageCache<T> {
+    pub const fn new() -> Self {
+        Self {
+            english: OnceLock::new(),
+            simplified_chinese: OnceLock::new(),
+        }
+    }
+
+    pub fn get_or_init(&self, language: Language, init: impl FnOnce(Language) -> T) -> &T {
+        let slot = match language {
+            Language::English => &self.english,
+            Language::SimplifiedChinese => &self.simplified_chinese,
+        };
+        slot.get_or_init(|| init(language))
+    }
+}
+
 impl Language {
     pub const ALL: [Self; 2] = [Self::English, Self::SimplifiedChinese];
     pub const FALLBACK: Self = Self::English;
@@ -31,11 +61,10 @@ impl Language {
     }
 
     pub fn native_name(self) -> &'static str {
-        static NAMES: [OnceLock<String>; Language::ALL.len()] =
-            [const { OnceLock::new() }; Language::ALL.len()];
-        NAMES[self as usize].get_or_init(|| {
+        static NAMES: LanguageCache<String> = LanguageCache::new();
+        NAMES.get_or_init(self, |language| {
             fl!(
-                loader(&Localizations, env!("CARGO_PKG_NAME"), self),
+                loader(&Localizations, env!("CARGO_PKG_NAME"), language),
                 "language-name"
             )
         })
@@ -64,6 +93,7 @@ impl Language {
             .unwrap_or(Self::FALLBACK)
     }
 
+    #[expect(clippy::expect_used, reason = "标签来自 Language::tag 的固定字面量")]
     fn identifier(self) -> LanguageIdentifier {
         self.tag()
             .parse()
@@ -72,6 +102,10 @@ impl Language {
 }
 
 // 界面字体缺少双向隔离符的字形，插入后会显示成方框。
+#[expect(
+    clippy::expect_used,
+    reason = "各域的测试验证内嵌后备资源；缺失时无法构造界面"
+)]
 pub fn loader(assets: &dyn I18nAssets, domain: &str, language: Language) -> FluentLanguageLoader {
     let loader = FluentLanguageLoader::new(domain, Language::FALLBACK.identifier());
     loader

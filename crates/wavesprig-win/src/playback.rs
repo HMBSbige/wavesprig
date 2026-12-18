@@ -2,13 +2,14 @@
 //! 因此必须同时检查设备属性和 SetClientProperties。
 
 use std::collections::VecDeque;
+use std::mem::MaybeUninit;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use wavesprig_core::EndpointId;
-use windows::Win32::Foundation::{HANDLE, PROPERTYKEY, WAIT_FAILED, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{E_UNEXPECTED, HANDLE, PROPERTYKEY, WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_RAW_MODE_UNSUPPORTED, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_NOPERSIST, AUDCLNT_STREAMOPTIONS_RAW,
@@ -60,7 +61,7 @@ fn raw_client(device: &IMMDevice) -> windows::core::Result<Option<IAudioClient2>
         ..Default::default()
     };
     // SAFETY: 结构大小匹配，客户端尚未初始化。
-    match unsafe { client.SetClientProperties(&properties) } {
+    match unsafe { client.SetClientProperties(&raw const properties) } {
         Ok(()) => Ok(Some(client)),
         Err(e) if e.code() == AUDCLNT_E_RAW_MODE_UNSUPPORTED => Ok(None),
         Err(e) => Err(e),
@@ -186,7 +187,7 @@ impl Mmcss {
     fn join() -> Option<Self> {
         let mut index = 0;
         // SAFETY: 任务名为常量宽字符串，输出指针有效。
-        unsafe { AvSetMmThreadCharacteristicsW(w!("Playback"), &mut index) }
+        unsafe { AvSetMmThreadCharacteristicsW(w!("Playback"), &raw mut index) }
             .ok()
             .map(Self)
     }
@@ -224,7 +225,7 @@ impl DeviceFormat {
                 }
             }
             _ => return None,
-        };
+        }
         (bits == 32 && channels > 0 && rate > 0).then_some(Self {
             rate,
             channels: channels.into(),
@@ -257,26 +258,29 @@ impl Queue {
         }
     }
 
-    fn render(&mut self, out: &mut [f32], channels: usize) {
-        out.fill(0.0);
+    fn render<'a>(&mut self, buffer: &'a mut [MaybeUninit<f32>], channels: usize) -> &'a mut [f32] {
+        buffer.fill(MaybeUninit::new(0.0));
+        // SAFETY: 已用静音初始化整个 WASAPI 缓冲区。
+        let out = unsafe { buffer.assume_init_mut() };
         if !self.primed {
             if self.samples.len() < self.start.max(1) {
-                return;
+                return out;
             }
             self.primed = true;
         }
         for frame in out.chunks_exact_mut(channels) {
             let Some([left, right]) = self.samples.pop_front() else {
                 self.primed = false;
-                return;
+                break;
             };
-            if channels == 1 {
-                frame[0] = (left + right) * 0.5;
-            } else {
+            match frame {
+                [mono] => *mono = f32::midpoint(left, right),
                 // FL、FR 是掩码的最低两位；缺少任一时也按前两个声道播放。
-                frame[..2].copy_from_slice(&[left, right]);
+                [fl, fr, ..] => [*fl, *fr] = [left, right],
+                [] => unreachable!("chunks_exact_mut 不会产生空帧"),
             }
         }
+        out
     }
 }
 
@@ -392,7 +396,12 @@ impl Device {
                 if frames == 0 {
                     continue;
                 }
-                let data = self.render.GetBuffer(frames)?.cast::<f32>();
+                #[expect(clippy::cast_ptr_alignment, reason = "构造 f32 切片前检查缓冲区对齐")]
+                let data = self.render.GetBuffer(frames)?.cast::<MaybeUninit<f32>>();
+                if data.is_null() || !data.is_aligned() {
+                    self.render.ReleaseBuffer(0, 0)?;
+                    return Err(E_UNEXPECTED.into());
+                }
                 let out = std::slice::from_raw_parts_mut(data, frames as usize * channels);
                 queue.render(out, channels);
                 self.render.ReleaseBuffer(frames, 0)?;

@@ -25,7 +25,7 @@ pub(super) fn show(
     card(ui, |ui| settings(ui, snapshot, endpoint, l, out));
     ui.add_space(12.0);
     card(ui, |ui| {
-        recorder(ui, snapshot, live, endpoint, state, l, out)
+        recorder(ui, snapshot, live, endpoint, state, l, out);
     });
 }
 

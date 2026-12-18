@@ -2,7 +2,9 @@ use std::mem::size_of;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    E_UNEXPECTED, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -20,7 +22,7 @@ use windows::core::{GUID, HSTRING, Owned, PCWSTR, PWSTR};
 pub(super) fn process_token() -> windows::core::Result<Owned<HANDLE>> {
     let mut token = Owned::default();
     // SAFETY: 进程伪句柄仅借用；返回的查询令牌由 Owned 关闭。
-    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut *token)? };
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut *token)? };
     Ok(token)
 }
 
@@ -35,7 +37,7 @@ pub fn is_elevated() -> windows::core::Result<bool> {
             TokenElevation,
             Some((&raw mut elevation).cast()),
             size_of::<TOKEN_ELEVATION>() as u32,
-            &mut needed,
+            &raw mut needed,
         )?;
     }
     Ok(elevation.TokenIsElevated != 0)
@@ -91,18 +93,20 @@ pub fn local_time() -> [u16; 6] {
 pub fn ui_languages() -> windows::core::Result<Vec<String>> {
     let (mut count, mut len) = (0, 0);
     // SAFETY: 先以空缓冲区查询所需长度（含结尾的两个 NUL）。
-    unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, None, &mut len)? };
+    unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &raw mut count, None, &raw mut len)? };
     let mut buffer = vec![0u16; len as usize];
     // SAFETY: 缓冲区长度如实给出。
     unsafe {
         GetUserPreferredUILanguages(
             MUI_LANGUAGE_NAME,
-            &mut count,
+            &raw mut count,
             Some(PWSTR(buffer.as_mut_ptr())),
-            &mut len,
+            &raw mut len,
         )?;
     }
-    Ok(buffer[..len as usize]
+    Ok(buffer
+        .get(..len as usize)
+        .ok_or(E_UNEXPECTED)?
         .split(|&c| c == 0)
         .filter(|tag| !tag.is_empty())
         .map(String::from_utf16_lossy)

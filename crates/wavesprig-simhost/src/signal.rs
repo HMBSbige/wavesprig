@@ -21,6 +21,10 @@ pub fn fill_markers(out: &mut [u8], format: SampleFormat, stream: u32, start: u6
     for (f, frame) in out.chunks_exact_mut(format.frame_bytes()).enumerate() {
         for (c, sample) in frame.chunks_exact_mut(width).enumerate() {
             let bits = marker_bits(stream, start + f as u64, c as u32);
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "Encoding 的容器宽度仅为 2、3 或 4 字节"
+            )]
             sample.copy_from_slice(&bits.to_le_bytes()[..width]);
         }
     }

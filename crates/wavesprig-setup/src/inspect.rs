@@ -4,8 +4,7 @@ use wavesprig_deploy::ports::StateStore;
 use wavesprig_deploy::{DeployError, Environment};
 use wavesprig_win::{Endpoints, check_apo, is_elevated, port_error};
 
-use crate::text::Texts;
-use crate::{Failure, Setup, json};
+use crate::{Failure, Setup};
 
 fn store(error: DeployError) -> Failure {
     Failure(Exit::Store, error.into())
@@ -21,12 +20,12 @@ impl Setup<'_> {
         Ok((env, DllView { signature, problem }))
     }
 
-    pub(super) fn status(&self, as_json: bool) -> Result<String, Failure> {
+    pub(super) fn status(&self) -> Result<StatusView, Failure> {
         let (env, dll) = self.preview()?;
         let state = self.deployer.state().map_err(store)?;
         let list = Endpoints::new()
             .and_then(|e| e.list())
-            .map_err(|e| Failure(Exit::Failed, port_error("list playback endpoints", e)))?;
+            .map_err(|e| Failure(Exit::Failed, port_error("list playback endpoints", &e)))?;
         let active = list
             .iter()
             .filter(|info| info.state == EndpointState::Active)
@@ -61,7 +60,7 @@ impl Setup<'_> {
                 assessment,
             });
         }
-        let status = StatusView {
+        Ok(StatusView {
             elevated: is_elevated().unwrap_or(false),
             audio_process_protected: env.audio_process_protected,
             components,
@@ -73,15 +72,10 @@ impl Setup<'_> {
                 .and_then(|json| Output::from_json(&json).ok()),
             dll,
             endpoints,
-        };
-        Ok(if as_json {
-            json(&status)
-        } else {
-            Texts::system().status(&status)
         })
     }
 
-    pub(super) fn plan(&self, endpoint: EndpointId, as_json: bool) -> Result<String, Failure> {
+    pub(super) fn plan(&self, endpoint: EndpointId) -> Result<PlanView, Failure> {
         let (env, dll) = self.preview()?;
         let assessment = self.deployer.assess(endpoint, &env).map_err(store)?;
         let name = Endpoints::new()
@@ -89,17 +83,12 @@ impl Setup<'_> {
             .ok()
             .flatten()
             .map(|i| i.friendly_name);
-        let plan = PlanView {
+        Ok(PlanView {
             endpoint,
             name,
             environment: env,
             dll,
             assessment,
-        };
-        Ok(if as_json {
-            json(&plan)
-        } else {
-            Texts::system().plan(&plan)
         })
     }
 }

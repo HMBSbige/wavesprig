@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::env;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -11,12 +13,14 @@ struct Message {
     filenames: Vec<PathBuf>,
 }
 
-fn cargo(args: &[&str], release: bool) -> Command {
+fn cargo(args: &[&str], release: bool) -> io::Result<Command> {
     let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or_else(|| io::Error::other("missing workspace root"))?;
     cmd.current_dir(root).args(args).arg("--locked");
     if release {
-        let home = env::var("CARGO_HOME").expect("cargo run sets CARGO_HOME");
+        let home = env::var("CARGO_HOME").map_err(io::Error::other)?;
         let mut flags = vec![
             "-Clink-arg=/Brepro".to_owned(),
             "--remap-path-scope=object".to_owned(),
@@ -33,14 +37,14 @@ fn cargo(args: &[&str], release: bool) -> Command {
             &format!("target.'cfg(windows)'.rustflags={flags}"),
         ]);
     }
-    cmd
+    Ok(cmd)
 }
 
 fn build_plugins(release: bool) -> io::Result<(PathBuf, PathBuf)> {
     let output = cargo(
         &["build", "-p", "wavesprig-apo", "-p", "wavesprig-obs"],
         release,
-    )
+    )?
     .arg("--message-format=json-render-diagnostics")
     .stderr(Stdio::inherit())
     .output()?;
@@ -80,7 +84,7 @@ fn main() -> io::Result<()> {
 
     let (apo, obs) = build_plugins(release)?;
     let run = |args: &[&str]| {
-        let status = cargo(args, release)
+        let status = cargo(args, release)?
             .args(["--features", "wavesprig-app/bundled"])
             .env("WAVESPRIG_APO_DLL", &apo)
             .env("WAVESPRIG_OBS_DLL", &obs)
@@ -88,7 +92,10 @@ fn main() -> io::Result<()> {
         if status.success() {
             Ok(())
         } else {
-            Err(io::Error::other(format!("cargo {}: {status}", args[0])))
+            Err(io::Error::other(format!(
+                "cargo {}: {status}",
+                args.join(" ")
+            )))
         }
     };
     if check {

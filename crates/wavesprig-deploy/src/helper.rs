@@ -145,9 +145,9 @@ impl Output {
     }
 
     pub fn save(&self, store: &dyn StateStore) -> Result<(), PortError> {
-        store.save_last_operation(
-            &serde_json::to_string(self).expect("helper output is serializable"),
-        )
+        let json = serde_json::to_string(self)
+            .map_err(|e| PortError::other(format!("cannot serialize the last operation: {e}")))?;
+        store.save_last_operation(&json)
     }
 }
 

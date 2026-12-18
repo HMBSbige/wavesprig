@@ -24,7 +24,7 @@ use crate::{
     AudioBlock, EndpointChoice, Session, SessionConfig, SessionStatus, SettingsSource, lock,
 };
 
-pub const SECOND: Duration = Duration::from_secs(1);
+pub(crate) const SECOND: Duration = Duration::from_secs(1);
 const RATE: u32 = 48_000;
 const POSITIONS: [ChannelMask; 8] = [
     ChannelMask::FRONT_LEFT,
@@ -37,16 +37,16 @@ const POSITIONS: [ChannelMask; 8] = [
     ChannelMask::SIDE_RIGHT,
 ];
 
-pub fn random_endpoint() -> EndpointId {
+pub(crate) fn random_endpoint() -> EndpointId {
     let state = RandomState::new();
     EndpointId::from_u128(u128::from(state.hash_one(1)) << 64 | u128::from(state.hash_one(2)))
 }
 
-pub fn app(name: &str) -> App {
+pub(crate) fn app(name: &str) -> App {
     App::Process(AppName::new(name).unwrap())
 }
 
-pub fn rule(mode: CaptureMode, apps: &[&str]) -> CaptureScope {
+pub(crate) fn rule(mode: CaptureMode, apps: &[&str]) -> CaptureScope {
     CaptureScope {
         rule: CaptureRule {
             mode,
@@ -57,7 +57,11 @@ pub fn rule(mode: CaptureMode, apps: &[&str]) -> CaptureScope {
     }
 }
 
-pub fn wait_until<T>(what: &str, timeout: Duration, mut check: impl FnMut() -> Option<T>) -> T {
+pub(crate) fn wait_until<T>(
+    what: &str,
+    timeout: Duration,
+    mut check: impl FnMut() -> Option<T>,
+) -> T {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(value) = check() {
@@ -70,7 +74,7 @@ pub fn wait_until<T>(what: &str, timeout: Duration, mut check: impl FnMut() -> O
 
 // 和扫描器一样，首次枚举之后才出现且已活动的会话须补报活动通知。
 #[derive(Default)]
-pub struct World {
+pub(crate) struct World {
     state: Mutex<WorldState>,
 }
 
@@ -90,13 +94,13 @@ struct WorldState {
 }
 
 impl World {
-    pub fn without_notifications() -> Self {
+    pub(crate) fn without_notifications() -> Self {
         let world = Self::default();
         lock(&world.state).silent = true;
         world
     }
 
-    pub fn registry(self: &Arc<Self>, confirmations: Option<PathBuf>) -> Arc<Registry> {
+    pub(crate) fn registry(self: &Arc<Self>, confirmations: Option<PathBuf>) -> Arc<Registry> {
         let world = Arc::clone(self);
         Arc::new(Registry::new(
             Arc::new(move |_, waker| {
@@ -113,7 +117,7 @@ impl World {
         ))
     }
 
-    pub fn create(&self, id: u64, name: &str) {
+    pub(crate) fn create(&self, id: u64, name: &str) {
         let mut state = lock(&self.state);
         state.sessions.push(wavesprig_identify::Session {
             id: SessionId::new(id),
@@ -124,7 +128,7 @@ impl World {
         Self::wake(&state);
     }
 
-    pub fn change(&self, id: u64, to: SessionState) {
+    pub(crate) fn change(&self, id: u64, to: SessionState) {
         let mut state = lock(&self.state);
         let id = SessionId::new(id);
         for session in state.sessions.iter_mut().filter(|s| s.id == id) {
@@ -136,7 +140,7 @@ impl World {
         }
     }
 
-    pub fn wake_all(&self) {
+    pub(crate) fn wake_all(&self) {
         Self::wake(&lock(&self.state));
     }
 
@@ -146,7 +150,7 @@ impl World {
         }
     }
 
-    pub fn set(&self, sessions: &[(u64, Option<&str>, SessionState)]) {
+    pub(crate) fn set(&self, sessions: &[(u64, Option<&str>, SessionState)]) {
         lock(&self.state).sessions = sessions
             .iter()
             .map(|&(id, name, state)| wavesprig_identify::Session {
@@ -157,27 +161,27 @@ impl World {
             .collect();
     }
 
-    pub fn scans(&self) -> u64 {
+    pub(crate) fn scans(&self) -> u64 {
         lock(&self.state).scans
     }
 
-    pub fn connects(&self) -> u64 {
+    pub(crate) fn connects(&self) -> u64 {
         lock(&self.state).connects
     }
 
-    pub fn released(&self) -> u64 {
+    pub(crate) fn released(&self) -> u64 {
         lock(&self.state).released
     }
 
-    pub fn fail(&self, invalidated: bool) {
+    pub(crate) fn fail(&self, invalidated: bool) {
         lock(&self.state).fail = Some(invalidated);
     }
 
-    pub fn recover(&self) {
+    pub(crate) fn recover(&self) {
         lock(&self.state).fail = None;
     }
 
-    pub fn panic(&self) {
+    pub(crate) fn panic(&self) {
         lock(&self.state).panic = true;
     }
 }
@@ -245,13 +249,13 @@ enum HostCommand {
     Stop,
 }
 
-pub struct Host {
+pub(crate) struct Host {
     tx: mpsc::Sender<HostCommand>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Host {
-    pub fn start(endpoint: EndpointId) -> Self {
+    pub(crate) fn start(endpoint: EndpointId) -> Self {
         let (tx, rx) = mpsc::channel();
         let thread = thread::spawn(move || feed(endpoint, &rx));
         Self {
@@ -260,25 +264,25 @@ impl Host {
         }
     }
 
-    pub fn open(&self, index: usize) -> StreamKey {
+    pub(crate) fn open(&self, index: usize) -> StreamKey {
         let (tx, rx) = mpsc::channel();
         self.tx.send(HostCommand::Open(index, tx)).unwrap();
         rx.recv_timeout(5 * SECOND).unwrap()
     }
 
-    pub fn play(&self, index: usize) -> StreamKey {
+    pub(crate) fn play(&self, index: usize) -> StreamKey {
         let key = self.open(index);
         self.level(index, 0.5);
         key
     }
 
-    pub fn close(&self, index: usize) {
+    pub(crate) fn close(&self, index: usize) {
         let (tx, rx) = mpsc::channel();
         self.tx.send(HostCommand::Close(index, tx)).unwrap();
         rx.recv_timeout(5 * SECOND).unwrap();
     }
 
-    pub fn level(&self, index: usize, level: f32) {
+    pub(crate) fn level(&self, index: usize, level: f32) {
         self.tx.send(HostCommand::Level(index, level)).unwrap();
     }
 }
@@ -365,13 +369,17 @@ struct Activity {
     last: Option<Instant>,
 }
 
-pub struct Recorder {
+pub(crate) struct Recorder {
     pub session: Session,
     heard: Arc<Mutex<[Activity; 8]>>,
 }
 
 impl Recorder {
-    pub fn start(registry: &Arc<Registry>, endpoint: EndpointId, scope: CaptureScope) -> Self {
+    pub(crate) fn start(
+        registry: &Arc<Registry>,
+        endpoint: EndpointId,
+        scope: CaptureScope,
+    ) -> Self {
         let heard: Arc<Mutex<[Activity; 8]>> = Arc::default();
         let sink = Arc::clone(&heard);
         let session = Session::start_in(
@@ -397,25 +405,25 @@ impl Recorder {
         Self { session, heard }
     }
 
-    pub fn first(&self, channel: usize) -> Option<Instant> {
+    pub(crate) fn first(&self, channel: usize) -> Option<Instant> {
         lock(&self.heard)[channel].first
     }
 
-    pub fn status(&self) -> SessionStatus {
+    pub(crate) fn status(&self) -> SessionStatus {
         self.session.status()
     }
 
-    pub fn wait_for_channel(&self, channel: usize, timeout: Duration) {
+    pub(crate) fn wait_for_channel(&self, channel: usize, timeout: Duration) {
         wait_until("声道出现", timeout, || self.first(channel));
     }
 
-    pub fn wait_for_channel_after(&self, channel: usize, after: Instant, timeout: Duration) {
+    pub(crate) fn wait_for_channel_after(&self, channel: usize, after: Instant, timeout: Duration) {
         wait_until("声道再次出现", timeout, || {
             self.last_of_channel(channel, after)
         });
     }
 
-    pub fn last_of_channel(&self, channel: usize, after: Instant) -> Option<Instant> {
+    pub(crate) fn last_of_channel(&self, channel: usize, after: Instant) -> Option<Instant> {
         lock(&self.heard)[channel].last.filter(|&at| at > after)
     }
 }

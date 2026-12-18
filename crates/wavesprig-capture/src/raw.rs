@@ -3,7 +3,7 @@
 use wavesprig_core::{ProcessIdentity, Qpc, QpcFrequency, StreamFormat, StreamKey};
 
 use crate::hub::{HubLink, Selection};
-use crate::source::{BlockHeader, Read, Source, Start, StreamInfo, StreamSource};
+use crate::source::{BlockHeader, Read, Source, Start, StreamInfo, StreamSource, block_samples};
 use wavesprig_transport::STREAM_SLOTS;
 
 #[derive(Debug)]
@@ -108,11 +108,11 @@ impl<S: Source> RawCapture<S> {
                             });
                         }
                         s.next = Some(position + u64::from(header.frames));
-                        let len = header.frames as usize * s.format.channels();
+                        let samples = block_samples(&self.buf, &header, s.format);
                         sink(RawEvent::Block {
                             key: s.key,
                             header,
-                            samples: &self.buf[..len],
+                            samples,
                         });
                     }
                     Read::Pending => break,

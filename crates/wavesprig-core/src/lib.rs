@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! WaveSprig 各层共用的值类型。
 
 pub mod apo;

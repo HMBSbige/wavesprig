@@ -12,7 +12,7 @@ use wavesprig_identify::{CaptureRule, Decision, decide};
 use wavesprig_session::{
     Attribution, AttributionStatus, AudioBlock, Candidates, CaptureScope, ConfirmError,
     EndpointChoice, EngineStatus, HubState, Observation, Observer, Phase, SAMPLE_RATES, Selection,
-    Session, SessionConfig, SessionError, SettingsSource, StreamState,
+    Session, SessionConfig, SessionError, SettingsSource, SinkError, StreamState,
 };
 use wavesprig_settings::RouteSettings;
 
@@ -59,7 +59,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Tap {
-    fn block(&self, block: &AudioBlock<'_>) {
+    fn block(&self, block: &AudioBlock<'_>) -> Result<(), SinkError> {
         let channels = block.channels();
         {
             let mut meter = lock(&self.meter);
@@ -70,10 +70,9 @@ impl Tap {
             meter.process_planar(block.planar(), block.frames);
         }
         if let Some(tx) = &*lock(&self.mix) {
+            let format = StreamFormat::new(block.sample_rate, channels, block.layout.mask())?;
             let mut samples = vec![0.0; block.frames * channels];
             block.write_interleaved(&mut samples);
-            let format = StreamFormat::new(block.sample_rate, channels, block.layout.mask())
-                .expect("output layouts are valid formats");
             // 写入线程落后时丢弃，它按帧号补静音并计为缺口。
             let _ = tx.try_send(MixChunk {
                 frame: block.frame,
@@ -81,6 +80,7 @@ impl Tap {
                 samples,
             });
         }
+        Ok(())
     }
 
     fn take_levels(&self) -> Vec<Level> {
@@ -124,10 +124,7 @@ impl Monitor {
                 settings: SettingsSource::Fixed(route),
                 scope,
             },
-            move |block| {
-                sink_tap.block(block);
-                Ok(())
-            },
+            move |block| sink_tap.block(block),
         )
         .map_err(crate::start_error)?;
         let observation = observer.snapshot();
@@ -204,7 +201,7 @@ impl Monitor {
             layout: status.route.output_layout,
             levels: self.tap.take_levels(),
             link: status.engine.as_ref().map_or(LinkState::Starting, link),
-            totals: status.engine.map(|e| e.totals).unwrap_or_default(),
+            totals: status.engine.map_or_default(|e| e.totals),
             recording: None,
         };
         (live, error)

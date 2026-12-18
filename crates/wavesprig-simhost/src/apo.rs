@@ -106,7 +106,7 @@ impl Apo {
         let outer = Outer::new();
         // SAFETY: 外层对象有效；聚合时只请求 IUnknown。
         let inner: IUnknown = unsafe { factory.CreateInstance(outer.unknown()) }?;
-        outer.set_inner(inner);
+        outer.set_inner(inner)?;
         let identity = outer.unknown().clone();
         Self::from_identity(identity, Some(outer))
     }
@@ -241,7 +241,12 @@ impl Apo {
         let mut out = ptr::null_mut();
         // SAFETY: 接口指针有效或为空；成功时得到一个引用。
         unsafe {
-            let result = f(self.apo.as_raw(), raw(opposite), raw(requested), &mut out);
+            let result = f(
+                self.apo.as_raw(),
+                raw(opposite),
+                raw(requested),
+                &raw mut out,
+            );
             (
                 result,
                 (!out.is_null()).then(|| IAudioMediaType::from_raw(out)),
@@ -284,11 +289,12 @@ impl Apo {
             pFormat: borrow(format),
             u32Signature: DESCRIPTOR_SIGNATURE,
         };
-        let descriptors = [descriptor(input), descriptor(output)];
+        let input = descriptor(input);
+        let output = descriptor(output);
         // SAFETY: 描述在调用期间有效。
         hresult(unsafe {
             self.config
-                .LockForProcess(&[&descriptors[0]], &[&descriptors[1]])
+                .LockForProcess(&[&raw const input], &[&raw const output])
         })
     }
 
@@ -312,7 +318,7 @@ impl Apo {
         let input = ptr::from_ref(input).cast::<APO_CONNECTION_PROPERTY>();
         let mut output = ptr::from_mut(output).cast::<APO_CONNECTION_PROPERTY>();
         // SAFETY: 由调用方保证；各一个连接。
-        unsafe { self.rt.APOProcess(1, &input, 1, &mut output) };
+        unsafe { self.rt.APOProcess(1, &raw const input, 1, &raw mut output) };
     }
 }
 
@@ -353,36 +359,38 @@ pub struct Buffer {
     len: usize,
 }
 
-const GUARD: usize = 64;
+const GUARD_WORDS: usize = 4;
 const CANARY: u8 = 0xcd;
 
 impl Buffer {
     pub fn new(len: usize) -> Self {
         let mut buffer = Self {
-            words: vec![0; (len + GUARD).div_ceil(16)].into_boxed_slice(),
+            words: vec![0; len.div_ceil(size_of::<u128>()) + GUARD_WORDS].into_boxed_slice(),
             len,
         };
-        buffer.all_mut()[len..].fill(CANARY);
+        buffer.parts_mut().1.fill(CANARY);
         buffer
     }
 
-    fn all_mut(&mut self) -> &mut [u8] {
+    fn parts_mut(&mut self) -> (&mut [u8], &mut [u8]) {
+        let size = size_of_val(&*self.words);
         // SAFETY: u128 切片可按字节访问。
-        unsafe { slice::from_raw_parts_mut(self.words.as_mut_ptr().cast(), self.words.len() * 16) }
+        unsafe { slice::from_raw_parts_mut(self.words.as_mut_ptr().cast(), size) }
+            .split_at_mut(self.len)
     }
 
-    fn all(&self) -> &[u8] {
+    fn parts(&self) -> (&[u8], &[u8]) {
         // SAFETY: 所有 u128 都已初始化，切片覆盖相同字节。
-        unsafe { slice::from_raw_parts(self.words.as_ptr().cast(), self.words.len() * 16) }
+        unsafe { slice::from_raw_parts(self.words.as_ptr().cast(), size_of_val(&*self.words)) }
+            .split_at(self.len)
     }
 
     pub fn bytes(&self) -> &[u8] {
-        &self.all()[..self.len]
+        self.parts().0
     }
 
     pub fn bytes_mut(&mut self) -> &mut [u8] {
-        let len = self.len;
-        &mut self.all_mut()[..len]
+        self.parts_mut().0
     }
 
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
@@ -390,6 +398,6 @@ impl Buffer {
     }
 
     pub fn intact(&self) -> bool {
-        self.all()[self.len..].iter().all(|&b| b == CANARY)
+        self.parts().1.iter().all(|&b| b == CANARY)
     }
 }

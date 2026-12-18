@@ -81,7 +81,7 @@ impl fmt::Display for ShmError {
             ),
             Self::Layout(e) => e.fmt(f),
             // 系统消息随系统语言变化，只给错误码。
-            Self::Os(e) => write!(f, "system error 0x{:08X}", e.code().0 as u32),
+            Self::Os(e) => write!(f, "system error 0x{:08X}", e.code().0.cast_unsigned()),
         }
     }
 }
@@ -177,7 +177,7 @@ impl View {
 pub(crate) fn query(address: *const u8) -> windows::core::Result<MEMORY_BASIC_INFORMATION> {
     let mut info = MEMORY_BASIC_INFORMATION::default();
     // SAFETY: 只查询地址空间信息，输出缓冲有效。
-    if unsafe { VirtualQuery(Some(address.cast()), &mut info, size_of_val(&info)) } == 0 {
+    if unsafe { VirtualQuery(Some(address.cast()), &raw mut info, size_of_val(&info)) } == 0 {
         return Err(Error::from_thread());
     }
     Ok(info)
@@ -214,7 +214,7 @@ impl SharedHub {
         let me = Identity::current()?;
         let mut session = 0;
         // SAFETY: 输出指针有效。
-        unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }?;
+        unsafe { ProcessIdToSessionId(std::process::id(), &raw mut session) }?;
         if session != 0 {
             let dacl = Dacl {
                 full: vec![me.user.clone()],
@@ -256,7 +256,7 @@ impl SharedHub {
             SetLastError(WIN32_ERROR(0));
             CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
-                Some(&attributes),
+                Some(&raw const attributes),
                 PAGE_READWRITE | SEC_RESERVE,
                 0,
                 HUB_SIZE as u32,
@@ -381,7 +381,7 @@ pub fn open_writer<S: AsRef<str>>(
     readers: impl IntoIterator<Item = S>,
 ) -> Result<(Arc<SharedHub>, HubWriter), ShmError> {
     let hub = Arc::new(SharedHub::create(endpoint, readers)?);
-    let writer = HubWriter::new(hub.clone(), current_process(), qpc_frequency())
+    let writer = HubWriter::new(hub.clone(), current_process()?, qpc_frequency())
         .map_err(ShmError::Layout)?;
     Ok((hub, writer))
 }

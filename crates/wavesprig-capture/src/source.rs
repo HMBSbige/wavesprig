@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use wavesprig_core::ProcessIdentity;
+use wavesprig_core::{ProcessIdentity, StreamFormat};
 use wavesprig_transport::{HubReader, LayoutError, SharedMemory, StreamReader};
 
 pub use wavesprig_transport::{BlockHeader, FailureCode, HubDiagnostics, Read, Start, StreamInfo};
@@ -53,9 +53,22 @@ pub trait Source {
 }
 
 pub trait StreamSource {
+    /// 仅在完整写入交错采样后返回 `Read::Block`，容量不足时返回 `Read::BufferTooSmall`。
     fn read(&mut self, out: &mut [f32]) -> Read;
 
     fn max_block_samples(&self) -> usize;
+}
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "Read::Block 保证缓冲区已容纳全部帧"
+)]
+pub(crate) fn block_samples<'a>(
+    buf: &'a [f32],
+    header: &BlockHeader,
+    format: StreamFormat,
+) -> &'a [f32] {
+    &buf[..header.frames as usize * format.channels()]
 }
 
 pub struct HubSource<O, A> {

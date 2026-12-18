@@ -18,7 +18,7 @@ use crate::{Shared, SinkError, Target, lock, panic_message};
 
 type OpenHub = Box<dyn FnMut() -> Result<Arc<dyn SharedMemory>, SourceError> + Send>;
 type HostAlive = fn(ProcessIdentity) -> bool;
-pub type EndpointHub = HubSource<OpenHub, HostAlive>;
+pub(crate) type EndpointHub = HubSource<OpenHub, HostAlive>;
 type HubEngine = Engine<EndpointHub>;
 
 // 每个输出块周期唤醒两次，限制交付抖动。
@@ -36,7 +36,7 @@ pub(crate) struct CaptureReport {
 }
 
 impl CaptureReport {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             health: CaptureHealth {
                 state: CaptureState::Starting,
@@ -53,12 +53,12 @@ impl CaptureReport {
 
 pub(crate) fn run(
     shared: &Shared,
-    timer: Timer,
+    timer: &Timer,
     mut sink: impl FnMut(&AudioBlock<'_>) -> Result<(), SinkError>,
 ) {
     let mut report = (**lock(&shared.capture)).clone();
     let reason = panic::catch_unwind(AssertUnwindSafe(|| {
-        run_loop(shared, &timer, &mut report, &mut sink)
+        run_loop(shared, timer, &mut report, &mut sink)
     }))
     .unwrap_or_else(|payload| StopReason::Panicked(panic_message(&*payload)));
     // sink 的析构也可能 panic，同样捕获。
@@ -77,7 +77,7 @@ fn run_loop(
     report.health.mmcss_error = mmcss
         .as_ref()
         .err()
-        .map(|e| port_error("join the MMCSS task", e.clone()).to_string());
+        .map(|e| port_error("join the MMCSS task", e).to_string());
     let publish_interval =
         Qpc::from_nanos(PUBLISH_INTERVAL.as_nanos() as u64, shared.frequency).ticks();
     let mut engine: Option<HubEngine> = None;
@@ -88,7 +88,7 @@ fn run_loop(
         match timer.wait(PERIOD, &shared.stop) {
             Ok(false) => {}
             Ok(true) => return StopReason::Requested,
-            Err(e) => return StopReason::Timer(port_error("wait for the timer", e).to_string()),
+            Err(e) => return StopReason::Timer(port_error("wait for the timer", &e).to_string()),
         }
         let now = qpc_now();
         shared.heartbeat.store(now.ticks(), Ordering::Relaxed);

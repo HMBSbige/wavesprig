@@ -180,7 +180,7 @@ impl FakeSfx {
         // SAFETY: 工厂由 COM 持有，Registration 释放时注销。
         unsafe {
             CoRegisterClassObject(
-                &self.clsid,
+                &raw const self.clsid,
                 &self.factory(),
                 CLSCTX_INPROC_SERVER,
                 REGCLS_MULTIPLEUSE,
@@ -264,7 +264,7 @@ impl IClassFactory_Impl for Factory_Impl {
             // SAFETY: 刚创建的对象：查询后放下初始引用，失败时对象随之销毁。
             let result = unsafe {
                 (*object).outer = inner;
-                let result = inner_query(inner, &iid, out);
+                let result = inner_query(inner, &raw const iid, out);
                 inner_release(inner);
                 result
             };
@@ -476,7 +476,7 @@ unsafe extern "system" fn get_registration_properties(
     }
     let mut properties = APO_REG_PROPERTIES {
         clsid: object.class.clsid,
-        Flags: APO_FLAG(FLAGS as i32),
+        Flags: APO_FLAG(FLAGS.cast_signed()),
         u32MajorVersion: 1,
         u32MinInputConnections: 1,
         u32MaxInputConnections: 1,
@@ -551,7 +551,7 @@ fn float_format(media: Option<&IAudioMediaType>) -> Option<UNCOMPRESSEDAUDIOFORM
     let media = media?;
     let mut format = UNCOMPRESSEDAUDIOFORMAT::default();
     // SAFETY: 接口有效，输出缓冲有效。
-    unsafe { media.GetUncompressedAudioFormat(&mut format) }.ok()?;
+    unsafe { media.GetUncompressedAudioFormat(&raw mut format) }.ok()?;
     (format.guidFormatType == SUBTYPE_FLOAT
         && format.dwBytesPerSampleContainer == 4
         && (1..=MAX_CHANNELS).contains(&format.dwSamplesPerFrame))
@@ -758,14 +758,15 @@ unsafe extern "system" fn apo_process(
             let from = ptr::with_exposed_provenance::<u32>(source.pBuffer);
             let to = ptr::with_exposed_provenance_mut::<u32>(out.pBuffer);
             let mut frame = [0u32; MAX_CHANNELS as usize];
+            let (frame, _) = frame.split_at_mut(channels_in as usize);
             for f in 0..frames as usize {
                 // SAFETY: 两个缓冲都至少容纳锁定时的最大帧数；先读完一帧再写，原地也正确。
                 unsafe {
-                    for (c, slot) in frame[..channels_in as usize].iter_mut().enumerate() {
+                    for (c, slot) in frame.iter_mut().enumerate() {
                         *slot = from.add(f * channels_in as usize + c).read_unaligned();
                     }
-                    for c in 0..channels_out {
-                        let bits = transform(frame[(c % channels_in) as usize], c);
+                    for (c, &sample) in (0..channels_out).zip(frame.iter().cycle()) {
+                        let bits = transform(sample, c);
                         to.add(f * channels_out as usize + c as usize)
                             .write_unaligned(bits);
                     }

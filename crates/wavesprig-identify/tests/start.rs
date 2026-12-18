@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! 固定场景用毫秒；属性模型用微秒，独立核对每次启动归属和无歧义时的确认期限。
 
 mod common;
@@ -709,9 +711,8 @@ impl<'a> Model<'a> {
                     return Vec::new();
                 };
                 let mut i = 0;
-                (0..)
-                    .map(|n| first.start + s.first_delay + n * BLOCK)
-                    .take_while(|&at| at < s.close)
+                (first.start + s.first_delay..s.close)
+                    .step_by(BLOCK as usize)
                     .filter(|&at| {
                         while busy.get(i).is_some_and(|&(_, b)| b <= at) {
                             i += 1;

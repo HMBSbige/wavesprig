@@ -110,9 +110,10 @@ enum NodeKind {
 }
 
 fn signal_path(ui: &mut Ui, endpoint: &Endpoint, l: &Locale) {
+    use NodeKind::{Effect, Ours, Plain};
+
     let p = Palette::of(ui);
     let active = endpoint.deployment.entry_present();
-    use NodeKind::{Effect, Ours, Plain};
     let mut nodes = vec![(t!(l, "node-apps"), Plain), ("WaveSprig".into(), Ours)];
     let mut effects = endpoint
         .chain

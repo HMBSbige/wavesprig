@@ -1,12 +1,16 @@
 //! OBS 音源插件。单元测试不链接 obs.dll，宿主集成由 libobs 测试覆盖。
 
 use std::ffi::CString;
+use std::num::NonZeroU8;
 
 fn cstring(text: impl Into<Vec<u8>>) -> CString {
     CString::new(text).unwrap_or_else(|e| {
-        let mut bytes = e.into_vec();
-        bytes.retain(|&b| b != 0);
-        CString::new(bytes).expect("interior NULs removed")
+        let bytes: Vec<_> = e
+            .into_vec()
+            .into_iter()
+            .filter_map(NonZeroU8::new)
+            .collect();
+        CString::from(bytes)
     })
 }
 
@@ -51,15 +55,15 @@ mod exports {
 
     /// libobs 要求导出；本插件不需要模块指针。
     #[unsafe(no_mangle)]
-    pub extern "C" fn obs_module_set_pointer(_module: *mut ObsModule) {}
+    pub(crate) extern "C" fn obs_module_set_pointer(_module: *mut ObsModule) {}
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn obs_module_ver() -> u32 {
+    pub(crate) extern "C" fn obs_module_ver() -> u32 {
         ffi::LIBOBS_API_VER
     }
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn obs_module_load() -> bool {
+    pub(crate) extern "C" fn obs_module_load() -> bool {
         guard(false, || {
             source::register();
             log(
@@ -71,7 +75,7 @@ mod exports {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn obs_module_unload() {
+    pub(crate) extern "C" fn obs_module_unload() {
         guard((), || log(ffi::LOG_INFO, "unloaded"));
     }
 
@@ -79,7 +83,7 @@ mod exports {
     ///
     /// `locale` 为空或是以 NUL 结尾的字符串（libobs 传入当前语言，如 `zh-CN`）。
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn obs_module_set_locale(locale: *const c_char) {
+    pub(crate) unsafe extern "C" fn obs_module_set_locale(locale: *const c_char) {
         guard((), || {
             if !locale.is_null() {
                 // SAFETY: libobs 的非空语言标签以 NUL 结尾，在回调期间有效。
@@ -90,22 +94,22 @@ mod exports {
 
     /// 各语言的文字缓存到进程结束，交出的指针始终有效，不在这里释放。
     #[unsafe(no_mangle)]
-    pub extern "C" fn obs_module_free_locale() {}
+    pub(crate) extern "C" fn obs_module_free_locale() {}
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn obs_module_name() -> *const c_char {
+    pub(crate) extern "C" fn obs_module_name() -> *const c_char {
         c"WaveSprig".as_ptr()
     }
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn obs_module_description() -> *const c_char {
+    pub(crate) extern "C" fn obs_module_description() -> *const c_char {
         guard(c"WaveSprig".as_ptr(), || {
             text::current().module_description.as_ptr()
         })
     }
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn obs_module_author() -> *const c_char {
+    pub(crate) extern "C" fn obs_module_author() -> *const c_char {
         c"WaveSprig".as_ptr()
     }
 }

@@ -60,7 +60,7 @@ pub struct Failure {
 impl Failure {
     pub(crate) fn encode(self) -> [u64; 2] {
         [
-            u64::from(self.code.to_raw()) | u64::from(self.hresult as u32) << 32,
+            u64::from(self.code.to_raw()) | u64::from(self.hresult.cast_unsigned()) << 32,
             self.qpc.ticks(),
         ]
     }
@@ -70,7 +70,7 @@ impl Failure {
         let raw = word as u32;
         (raw != 0).then(|| Self {
             code: FailureCode::from_raw(raw),
-            hresult: (word >> 32) as u32 as i32,
+            hresult: ((word >> 32) as u32).cast_signed(),
             qpc: Qpc::from_ticks(qpc),
         })
     }

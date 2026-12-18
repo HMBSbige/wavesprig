@@ -110,7 +110,8 @@ impl Hosted {
 fn factory_of(machine: &Machine, clsid: GUID) -> Result<IClassFactory, HRESULT> {
     let mut out = ptr::null_mut();
     // SAFETY: 参数有效；成功时得到一个引用。
-    let result = unsafe { class_object(machine, &clsid, &IClassFactory::IID, &mut out) };
+    let result =
+        unsafe { class_object(machine, &raw const clsid, &IClassFactory::IID, &raw mut out) };
     if result.is_err() {
         assert!(out.is_null());
         return Err(result);
@@ -244,7 +245,7 @@ fn upmix() -> (SampleFormat, SampleFormat) {
 fn query(unknown: &IUnknown, iid: GUID) -> Result<IUnknown, HRESULT> {
     let mut out = ptr::null_mut();
     // SAFETY: 参数有效；成功时得到一个引用。
-    let result = unsafe { unknown.query(&iid, &mut out) };
+    let result = unsafe { unknown.query(&raw const iid, &raw mut out) };
     if result.is_ok() {
         // SAFETY: 查询成功，接管接口引用。
         Ok(unsafe { IUnknown::from_raw(out) })
@@ -582,11 +583,21 @@ fn methods_forward_arguments_and_failures_verbatim() {
     // SAFETY: 参数都指向本函数内的有效对象。
     let results = unsafe {
         [
-            (vtable.IsInputFormatSupported)(raw, output.as_raw(), input.as_raw(), &mut supported),
-            (vtable.IsOutputFormatSupported)(raw, input.as_raw(), output.as_raw(), &mut supported),
-            (vtable.GetLatency)(raw, &mut latency),
-            (vtable.GetRegistrationProperties)(raw, &mut properties),
-            (vtable.GetInputChannelCount)(raw, &mut count),
+            (vtable.IsInputFormatSupported)(
+                raw,
+                output.as_raw(),
+                input.as_raw(),
+                &raw mut supported,
+            ),
+            (vtable.IsOutputFormatSupported)(
+                raw,
+                input.as_raw(),
+                output.as_raw(),
+                &raw mut supported,
+            ),
+            (vtable.GetLatency)(raw, &raw mut latency),
+            (vtable.GetRegistrationProperties)(raw, &raw mut properties),
+            (vtable.GetInputChannelCount)(raw, &raw mut count),
             (vtable.Reset)(raw),
             (apo.config.vtable().LockForProcess)(
                 apo.config.as_raw(),

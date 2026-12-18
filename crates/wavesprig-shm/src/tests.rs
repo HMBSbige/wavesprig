@@ -100,7 +100,7 @@ fn drain(reader: &HubReader) -> u64 {
 }
 
 fn writer(hub: &Arc<SharedHub>) -> HubWriter {
-    HubWriter::new(hub.clone(), current_process(), qpc_frequency()).unwrap()
+    HubWriter::new(hub.clone(), current_process().unwrap(), qpc_frequency()).unwrap()
 }
 
 fn committed(base: NonNull<u8>) -> Vec<(usize, usize)> {
@@ -230,7 +230,7 @@ fn independent_process_reads_stream() {
         .unwrap();
     assert!(hub.created);
     let reader = open_reader(endpoint).unwrap().unwrap();
-    assert_eq!(reader.host(), Some(current_process()));
+    assert_eq!(reader.host(), Some(current_process().unwrap()));
     for i in 0..20 {
         push(&mut stream, i * 480, 480);
     }
@@ -443,7 +443,7 @@ fn reader_survives_writer_that_skips_commit() {
     let hub = local_hub(endpoint);
     let rogue = HubWriter::new(
         Arc::new(Uncommitting(hub.clone())),
-        current_process(),
+        current_process().unwrap(),
         qpc_frequency(),
     )
     .unwrap();
@@ -468,7 +468,7 @@ fn mismatched_version_is_rejected() {
     // SAFETY: 已提交的可写头部中版本字在偏移 8，按 u32 对齐，且无并发写者。
     unsafe { header.add(2).as_ref() }.fetch_xor(1, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(
-        HubWriter::new(hub.clone(), current_process(), qpc_frequency()).err(),
+        HubWriter::new(hub.clone(), current_process().unwrap(), qpc_frequency()).err(),
         Some(LayoutError::Incompatible)
     );
     assert!(matches!(
@@ -542,7 +542,7 @@ fn reader_sids_must_be_canonical() {
 fn working_set() -> (usize, usize) {
     let (mut min, mut max) = (0, 0);
     // SAFETY: 当前进程伪句柄与输出指针有效。
-    unsafe { GetProcessWorkingSetSize(GetCurrentProcess(), &mut min, &mut max) }.unwrap();
+    unsafe { GetProcessWorkingSetSize(GetCurrentProcess(), &raw mut min, &raw mut max) }.unwrap();
     (min, max)
 }
 
@@ -585,7 +585,7 @@ fn locks_grow_working_set_and_roll_back() {
 
 #[test]
 fn process_identity_and_liveness() {
-    let me = current_process();
+    let me = current_process().unwrap();
     assert_eq!(me.pid, std::process::id());
     assert!(is_process_alive(me.pid, Some(me.created)));
     assert!(is_process_alive(me.pid, None));

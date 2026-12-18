@@ -9,55 +9,55 @@ use wavesprig_settings::{LimiterSettings, RouteSettings, VolumeFollow};
 
 /// 与 OBS 自带的输出采集同名同格式（`default` 或 MMDevice ID），
 /// libobs 据此在监听设备就是被采集设备时不监听，避免回授。
-pub const DEVICE: &str = "device_id";
-pub const DEFAULT_DEVICE: &str = "default";
+pub(crate) const DEVICE: &str = "device_id";
+pub(crate) const DEFAULT_DEVICE: &str = "default";
 
-pub const SCOPE_MODE: &str = "scope_mode";
+pub(crate) const SCOPE_MODE: &str = "scope_mode";
 /// 应用名单：OBS 可编辑列表，数组中每项的 `value` 是一个名字。
-pub const SCOPE_APPS: &str = "scope_apps";
-pub const SCOPE_GUESSES: &str = "scope_guesses";
+pub(crate) const SCOPE_APPS: &str = "scope_apps";
+pub(crate) const SCOPE_GUESSES: &str = "scope_guesses";
 const STREAM_PREFIX: &str = "stream_";
 /// 属性页的确认下拉框，值只作为默认值存在，不写进场景。
 const CONFIRM_PREFIX: &str = "confirm_";
 
-pub const ROUTE_MODE: &str = "route_mode";
-pub const ROUTE_FOLLOW: &str = "device";
-pub const ROUTE_CUSTOM: &str = "custom";
-pub const ROUTE_LAYOUT: &str = "route_layout";
-pub const ROUTE_CENTER: &str = "route_center_db";
-pub const ROUTE_SURROUND: &str = "route_surround_db";
-pub const ROUTE_LFE_FOLD: &str = "route_lfe_fold";
-pub const ROUTE_LFE: &str = "route_lfe_db";
-pub const ROUTE_GAIN: &str = "route_gain_db";
-pub const ROUTE_LIMITER: &str = "route_limiter";
-pub const ROUTE_CEILING: &str = "route_ceiling_db";
-pub const ROUTE_LATENCY: &str = "route_latency_ms";
-pub const ROUTE_FOLLOW_VOLUME: &str = "route_volume_follow";
+pub(crate) const ROUTE_MODE: &str = "route_mode";
+pub(crate) const ROUTE_FOLLOW: &str = "device";
+pub(crate) const ROUTE_CUSTOM: &str = "custom";
+pub(crate) const ROUTE_LAYOUT: &str = "route_layout";
+pub(crate) const ROUTE_CENTER: &str = "route_center_db";
+pub(crate) const ROUTE_SURROUND: &str = "route_surround_db";
+pub(crate) const ROUTE_LFE_FOLD: &str = "route_lfe_fold";
+pub(crate) const ROUTE_LFE: &str = "route_lfe_db";
+pub(crate) const ROUTE_GAIN: &str = "route_gain_db";
+pub(crate) const ROUTE_LIMITER: &str = "route_limiter";
+pub(crate) const ROUTE_CEILING: &str = "route_ceiling_db";
+pub(crate) const ROUTE_LATENCY: &str = "route_latency_ms";
+pub(crate) const ROUTE_FOLLOW_VOLUME: &str = "route_volume_follow";
 
 /// LFE 未并入时，开启并入的初值（与 WaveSprig 应用一致）。
 const LFE_DEFAULT_DB: f32 = -6.0;
 
-pub const MODES: [(CaptureMode, &str); 4] = [
+pub(crate) const MODES: [(CaptureMode, &str); 4] = [
     (CaptureMode::All, "all"),
     (CaptureMode::Include, "include"),
     (CaptureMode::Exclude, "exclude"),
     (CaptureMode::PerStream, "perStream"),
 ];
 
-pub const LAYOUTS: [(OutputLayout, &str); 3] = [
+pub(crate) const LAYOUTS: [(OutputLayout, &str); 3] = [
     (OutputLayout::Stereo, "stereo"),
     (OutputLayout::Surround51, "5.1"),
     (OutputLayout::Surround71, "7.1"),
 ];
 
-pub const VOLUME_FOLLOWS: [(VolumeFollow, &str); 3] = [
+pub(crate) const VOLUME_FOLLOWS: [(VolumeFollow, &str); 3] = [
     (VolumeFollow::Ignore, "ignore"),
     (VolumeFollow::Mute, "mute"),
     (VolumeFollow::MuteAndVolume, "muteAndVolume"),
 ];
 
 #[derive(Debug)]
-pub enum Value {
+pub(crate) enum Value {
     Text(String),
     Number(f64),
     Integer(i64),
@@ -65,14 +65,14 @@ pub enum Value {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
+pub(crate) enum Kind {
     Text,
     Number,
     Integer,
     Flag,
 }
 
-pub const ROUTE_KEYS: [(&str, Kind); 10] = [
+pub(crate) const ROUTE_KEYS: [(&str, Kind); 10] = [
     (ROUTE_LAYOUT, Kind::Text),
     (ROUTE_CENTER, Kind::Number),
     (ROUTE_SURROUND, Kind::Number),
@@ -87,7 +87,7 @@ pub const ROUTE_KEYS: [(&str, Kind); 10] = [
 
 // None 表示没有用户值，不是 OBS 提供的控件默认值。
 #[derive(Default)]
-pub struct Raw {
+pub(crate) struct Raw {
     pub device: Option<String>,
     pub mode: Option<String>,
     pub apps: Vec<String>,
@@ -100,7 +100,7 @@ pub struct Raw {
 }
 
 #[derive(Debug, PartialEq)]
-pub struct SourceConfig {
+pub(crate) struct SourceConfig {
     pub device: EndpointChoice,
     // 会话实际使用的范围。无法安全解释规则时不录入。
     pub scope: CaptureScope,
@@ -118,7 +118,7 @@ impl Default for SourceConfig {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum ScopeProblem {
+pub(crate) enum ScopeProblem {
     Mode,
     // 指定名单可跳过坏项；排除名单有坏项或整个名单不可读时禁止录入。
     Apps {
@@ -133,13 +133,13 @@ impl ScopeProblem {
     }
 }
 
-pub fn parse_device(value: &str) -> EndpointChoice {
+pub(crate) fn parse_device(value: &str) -> EndpointChoice {
     value
         .parse::<EndpointId>()
         .map_or(EndpointChoice::Default, EndpointChoice::Fixed)
 }
 
-pub fn parse_mode(value: &str) -> Option<CaptureMode> {
+pub(crate) fn parse_mode(value: &str) -> Option<CaptureMode> {
     MODES.iter().find(|(_, v)| *v == value).map(|(m, _)| *m)
 }
 
@@ -148,11 +148,13 @@ fn parse_app(entry: &str) -> Result<Option<App>, ()> {
     if entry.is_empty() {
         return Ok(None);
     }
-    let name = entry.rsplit(['\\', '/']).next().unwrap().trim();
-    name.parse().map(Some).map_err(drop)
+    let name = entry
+        .rsplit_once(['\\', '/'])
+        .map_or(entry, |(_, name)| name);
+    name.trim().parse().map(Some).map_err(drop)
 }
 
-pub fn app_to_add(entries: &[String], app: &str) -> Option<String> {
+pub(crate) fn app_to_add(entries: &[String], app: &str) -> Option<String> {
     let app = parse_app(app).ok()??;
     let listed = entries
         .iter()
@@ -161,14 +163,14 @@ pub fn app_to_add(entries: &[String], app: &str) -> Option<String> {
 }
 
 impl Raw {
-    pub fn mode(&self) -> Option<CaptureMode> {
+    pub(crate) fn mode(&self) -> Option<CaptureMode> {
         self.mode
             .as_deref()
             .map_or(Some(CaptureMode::All), parse_mode)
     }
 }
 
-pub fn parse(raw: &Raw) -> SourceConfig {
+pub(crate) fn parse(raw: &Raw) -> SourceConfig {
     let mode = raw.mode();
     let mut apps = BTreeSet::new();
     let mut invalid = Vec::new();
@@ -277,9 +279,9 @@ fn parse_route(raw: &Raw) -> Option<RouteSettings> {
     Some(route)
 }
 
-pub fn route_values(route: &RouteSettings) -> [(&'static str, Value); 10] {
+pub(crate) fn route_values(route: &RouteSettings) -> [(&'static str, Value); 10] {
     [
-        (ROUTE_LAYOUT, text_of(&LAYOUTS, route.output_layout)),
+        (ROUTE_LAYOUT, text_of(&LAYOUTS, &route.output_layout)),
         (ROUTE_CENTER, Value::Number(route.center_gain_db.into())),
         (ROUTE_SURROUND, Value::Number(route.surround_gain_db.into())),
         (ROUTE_LFE_FOLD, Value::Flag(route.lfe_gain_db.is_some())),
@@ -296,32 +298,36 @@ pub fn route_values(route: &RouteSettings) -> [(&'static str, Value); 10] {
         (ROUTE_LATENCY, Value::Integer(route.latency_ms.into())),
         (
             ROUTE_FOLLOW_VOLUME,
-            text_of(&VOLUME_FOLLOWS, route.volume_follow),
+            text_of(&VOLUME_FOLLOWS, &route.volume_follow),
         ),
     ]
 }
 
-fn text_of<T: PartialEq>(table: &[(T, &str)], item: T) -> Value {
+#[expect(
+    clippy::expect_used,
+    reason = "LAYOUTS 与 VOLUME_FOLLOWS 分别覆盖对应枚举的所有变体"
+)]
+fn text_of<T: PartialEq>(table: &[(T, &str)], item: &T) -> Value {
     let (_, text) = table
         .iter()
-        .find(|(x, _)| *x == item)
+        .find(|(x, _)| x == item)
         .expect("every variant has a value");
     Value::Text((*text).to_owned())
 }
 
-pub fn stream_name(key: StreamKey) -> String {
+pub(crate) fn stream_name(key: StreamKey) -> String {
     format!("{STREAM_PREFIX}{key}")
 }
 
-pub fn confirm_name(key: StreamKey) -> String {
+pub(crate) fn confirm_name(key: StreamKey) -> String {
     format!("{CONFIRM_PREFIX}{key}")
 }
 
-pub fn is_stream_name(name: &str) -> bool {
+pub(crate) fn is_stream_name(name: &str) -> bool {
     name.starts_with(STREAM_PREFIX)
 }
 
-pub fn is_confirm_name(name: &str) -> bool {
+pub(crate) fn is_confirm_name(name: &str) -> bool {
     name.starts_with(CONFIRM_PREFIX)
 }
 
@@ -329,16 +335,16 @@ fn stream_of(name: &str) -> Option<StreamKey> {
     name.strip_prefix(STREAM_PREFIX)?.parse().ok()
 }
 
-pub fn confirmed_stream_of(name: &str) -> Option<StreamKey> {
+pub(crate) fn confirmed_stream_of(name: &str) -> Option<StreamKey> {
     name.strip_prefix(CONFIRM_PREFIX)?.parse().ok()
 }
 
 // 流标识含打开时刻，结束的流不会复用同一标识。
-pub fn stale_stream(name: &str, on: bool, live: &[StreamKey]) -> bool {
+pub(crate) fn stale_stream(name: &str, on: bool, live: &[StreamKey]) -> bool {
     !on || stream_of(name).is_none_or(|key| !live.contains(&key))
 }
 
-pub fn scope_summary(config: &SourceConfig) -> String {
+pub(crate) fn scope_summary(config: &SourceConfig) -> String {
     if let Some(problem) = &config.problem {
         let what = match problem {
             ScopeProblem::Mode => "unrecognized mode".to_owned(),
@@ -379,7 +385,7 @@ fn rule_summary(config: &SourceConfig) -> String {
 }
 
 #[cfg(not(test))]
-pub fn mix_summary(route: Option<&RouteSettings>) -> String {
+pub(crate) fn mix_summary(route: Option<&RouteSettings>) -> String {
     let Some(r) = route else {
         return "device settings".to_owned();
     };

@@ -26,7 +26,7 @@ pub fn file_version(path: &Path) -> windows::core::Result<Option<[u16; 4]>> {
             data.as_ptr().cast(),
             w!("\\"),
             (&raw mut fixed).cast(),
-            &mut len,
+            &raw mut len,
         )
         .as_bool()
             || fixed.is_null()

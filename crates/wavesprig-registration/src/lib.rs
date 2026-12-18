@@ -43,8 +43,11 @@ pub fn server_path(server: &Key) -> Option<String> {
         let needed = unsafe { ExpandEnvironmentStringsW(&source, Some(&mut buffer)) } as usize;
         match needed {
             0 => return None,
-            n if n <= buffer.len() => return String::from_utf16(&buffer[..n - 1]).ok(),
-            n => buffer.resize(n, 0),
+            n if n > buffer.len() => buffer.resize(n, 0),
+            n => {
+                buffer.truncate(n - 1);
+                return String::from_utf16(&buffer).ok();
+            }
         }
     }
 }

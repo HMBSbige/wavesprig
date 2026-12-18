@@ -22,13 +22,13 @@ pub(super) unsafe fn owned(text: *const c_char) -> String {
 
 /// 对一个设置对象的借用。调用方保证对象在借用期间有效，且只在当前线程使用。
 #[derive(Clone, Copy)]
-pub struct Data(NonNull<ObsData>);
+pub(crate) struct Data(NonNull<ObsData>);
 
 impl Data {
     /// # Safety
     ///
     /// `data` 为空，或是在返回值使用期间一直有效的设置对象。
-    pub unsafe fn new(data: *mut ObsData) -> Option<Self> {
+    pub(crate) unsafe fn new(data: *mut ObsData) -> Option<Self> {
         NonNull::new(data).map(Self)
     }
 
@@ -36,17 +36,17 @@ impl Data {
         self.0.as_ptr()
     }
 
-    pub fn has_user_value(self, key: &str) -> bool {
+    pub(crate) fn has_user_value(self, key: &str) -> bool {
         // SAFETY: 设置对象有效，键以 NUL 结尾。
         unsafe { ffi::obs_data_has_user_value(self.ptr(), cstring(key).as_ptr()) }
     }
 
-    pub fn string(self, key: &str) -> String {
+    pub(crate) fn string(self, key: &str) -> String {
         // SAFETY: 字符串由设置对象持有，在借用结束前复制。
         unsafe { owned(ffi::obs_data_get_string(self.ptr(), cstring(key).as_ptr())) }
     }
 
-    pub fn flag(self, key: &str) -> bool {
+    pub(crate) fn flag(self, key: &str) -> bool {
         // SAFETY: 设置对象有效，键以 NUL 结尾。
         unsafe { ffi::obs_data_get_bool(self.ptr(), cstring(key).as_ptr()) }
     }
@@ -69,7 +69,7 @@ impl Data {
         }
     }
 
-    pub fn set(self, key: &str, value: &Value) {
+    pub(crate) fn set(self, key: &str, value: &Value) {
         let key = cstring(key);
         let (data, key) = (self.ptr(), key.as_ptr());
         // SAFETY: 设置对象有效，libobs 在调用内复制字符串。
@@ -83,14 +83,14 @@ impl Data {
         }
     }
 
-    pub fn set_default(self, key: &str, value: &Value) {
+    pub(crate) fn set_default(self, key: &str, value: &Value) {
         let key = cstring(key);
         let (data, key) = (self.ptr(), key.as_ptr());
         // SAFETY: 设置对象有效，libobs 在调用内复制字符串。
         unsafe {
             match value {
                 Value::Text(v) => {
-                    ffi::obs_data_set_default_string(data, key, cstring(v.as_str()).as_ptr())
+                    ffi::obs_data_set_default_string(data, key, cstring(v.as_str()).as_ptr());
                 }
                 Value::Number(v) => ffi::obs_data_set_default_double(data, key, *v),
                 Value::Integer(v) => ffi::obs_data_set_default_int(data, key, *v),
@@ -99,25 +99,25 @@ impl Data {
         }
     }
 
-    pub fn unset_user_value(self, key: &str) {
+    pub(crate) fn unset_user_value(self, key: &str) {
         // SAFETY: 设置对象和键在调用期间有效。
         unsafe { ffi::obs_data_unset_user_value(self.ptr(), cstring(key).as_ptr()) };
     }
 
     /// 删除整项（用户值与默认值）。
-    pub fn erase(self, key: &str) {
+    pub(crate) fn erase(self, key: &str) {
         // SAFETY: 设置对象和键在调用期间有效。
         unsafe { ffi::obs_data_erase(self.ptr(), cstring(key).as_ptr()) };
     }
 
-    pub fn keys(self) -> Vec<String> {
+    pub(crate) fn keys(self) -> Vec<String> {
         let mut keys = Vec::new();
         // SAFETY: 借用期间不修改设置；obs_data_item_next 释放当前项并取得下一项。
         unsafe {
             let mut item = ffi::obs_data_first(self.ptr());
             while !item.is_null() {
                 keys.push(owned(ffi::obs_data_item_get_name(item)));
-                if !ffi::obs_data_item_next(&mut item) {
+                if !ffi::obs_data_item_next(&raw mut item) {
                     break;
                 }
             }
@@ -126,7 +126,7 @@ impl Data {
     }
 
     /// 可编辑列表各项的 `value`；有值但不是数组时为 `None`。
-    pub fn list(self, key: &str) -> Option<Vec<String>> {
+    pub(crate) fn list(self, key: &str) -> Option<Vec<String>> {
         // SAFETY: 从有效设置取得数组与数组项的新引用，逐个释放。
         unsafe {
             let array = ffi::obs_data_get_array(self.ptr(), cstring(key).as_ptr());
@@ -136,9 +136,7 @@ impl Data {
             let items = (0..ffi::obs_data_array_count(array))
                 .map(|i| {
                     let item = ffi::obs_data_array_item(array, i);
-                    let value = Data::new(item)
-                        .map(|d| d.string("value"))
-                        .unwrap_or_default();
+                    let value = Data::new(item).map_or_default(|d| d.string("value"));
                     ffi::obs_data_release(item);
                     value
                 })
@@ -148,7 +146,7 @@ impl Data {
         }
     }
 
-    pub fn push(self, key: &str, value: &str) {
+    pub(crate) fn push(self, key: &str, value: &str) {
         let name = cstring(key);
         // SAFETY: 数组和设置各自增持引用，写入后释放本地引用。
         unsafe {
@@ -165,7 +163,7 @@ impl Data {
         }
     }
 
-    pub fn raw(self) -> Raw {
+    pub(crate) fn raw(self) -> Raw {
         let apps = self.list(scene::SCOPE_APPS);
         Raw {
             device: self.user(scene::DEVICE, |k| self.string(k)),
@@ -191,10 +189,10 @@ impl Data {
     }
 }
 
-pub struct Settings(Data);
+pub(crate) struct Settings(Data);
 
 impl Settings {
-    pub fn data(&self) -> Data {
+    pub(crate) fn data(&self) -> Data {
         self.0
     }
 }
@@ -206,23 +204,23 @@ impl Drop for Settings {
     }
 }
 
-pub struct Source(NonNull<ObsSource>);
+pub(crate) struct Source(NonNull<ObsSource>);
 
 impl Source {
-    pub fn settings(&self) -> Option<Settings> {
+    pub(crate) fn settings(&self) -> Option<Settings> {
         // SAFETY: 持有源的引用；返回新引用，由 `Settings` 释放。
         unsafe { Data::new(ffi::obs_source_get_settings(self.0.as_ptr())).map(Settings) }
     }
 
     // 加入场景时立即计数，图形线程的显示和激活回调可能稍后才到。
-    pub fn used(&self) -> bool {
+    pub(crate) fn used(&self) -> bool {
         // SAFETY: 持有源的引用。
         unsafe {
             ffi::obs_source_showing(self.0.as_ptr()) || ffi::obs_source_active(self.0.as_ptr())
         }
     }
 
-    pub fn update(&self) {
+    pub(crate) fn update(&self) {
         // SAFETY: 持有源的引用；空设置表示不合并新值。
         unsafe { ffi::obs_source_update(self.0.as_ptr(), std::ptr::null_mut()) };
     }
@@ -236,18 +234,18 @@ impl Drop for Source {
 }
 
 /// 源的弱引用：属性对象可能比源活得久。
-pub struct WeakSource(NonNull<ObsWeakSource>);
+pub(crate) struct WeakSource(NonNull<ObsWeakSource>);
 
 impl WeakSource {
     /// # Safety
     ///
     /// `source` 是有效的源。
-    pub unsafe fn new(source: *mut ObsSource) -> Option<Self> {
+    pub(crate) unsafe fn new(source: *mut ObsSource) -> Option<Self> {
         // SAFETY: 源在调用期间有效，返回新的弱引用。
         NonNull::new(unsafe { ffi::obs_source_get_weak_source(source) }).map(Self)
     }
 
-    pub fn get(&self) -> Option<Source> {
+    pub(crate) fn get(&self) -> Option<Source> {
         // SAFETY: 持有弱引用；源已销毁时返回空。
         NonNull::new(unsafe { ffi::obs_weak_source_get_source(self.0.as_ptr()) }).map(Source)
     }

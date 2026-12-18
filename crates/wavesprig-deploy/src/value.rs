@@ -22,8 +22,12 @@ pub enum FxValue {
 impl FxValue {
     pub fn from_raw(kind: u32, bytes: &[u8]) -> Self {
         let typed = match kind {
-            kind::SZ => decode_wide(bytes).and_then(decode_sz).map(Self::String),
+            kind::SZ => decode_wide(bytes)
+                .as_deref()
+                .and_then(decode_sz)
+                .map(Self::String),
             kind::MULTI_SZ => decode_wide(bytes)
+                .as_deref()
                 .and_then(decode_multi_sz)
                 .map(Self::MultiString),
             kind::DWORD => bytes
@@ -88,7 +92,7 @@ fn decode_wide(bytes: &[u8]) -> Option<Vec<u16>> {
         .then(|| chunks.iter().map(|c| u16::from_le_bytes(*c)).collect())
 }
 
-fn decode_sz(units: Vec<u16>) -> Option<String> {
+fn decode_sz(units: &[u16]) -> Option<String> {
     let body = units.strip_suffix(&[0])?;
     if body.contains(&0) {
         return None;
@@ -96,7 +100,7 @@ fn decode_sz(units: Vec<u16>) -> Option<String> {
     String::from_utf16(body).ok()
 }
 
-fn decode_multi_sz(units: Vec<u16>) -> Option<Vec<String>> {
+fn decode_multi_sz(units: &[u16]) -> Option<Vec<String>> {
     if units == [0] {
         return Some(Vec::new());
     }

@@ -17,11 +17,10 @@ impl App {
     pub fn new(ctx: &egui::Context, config: Result<Config, String>) -> Self {
         theme::install(ctx);
         let repaint = ctx.clone();
-        let (controller, startup_error) = match config {
-            Ok(config) => (
-                Some(Controller::start(config, move || repaint.request_repaint())),
-                None,
-            ),
+        let (controller, startup_error) = match config
+            .and_then(|config| Controller::start(config, move || repaint.request_repaint()))
+        {
+            Ok(controller) => (Some(controller), None),
             Err(error) => (None, Some(error)),
         };
         let choice = controller.as_ref().and_then(|c| {

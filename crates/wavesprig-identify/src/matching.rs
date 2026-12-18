@@ -70,6 +70,10 @@ impl Default for FrameRing {
     }
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "读写槽位均由帧号对固定环长 RING 取余得到"
+)]
 impl FrameRing {
     pub(crate) fn put(&mut self, frame: u64, db: f32) {
         let slot = &mut self.0[(frame % RING as u64) as usize];
@@ -327,6 +331,10 @@ impl Matcher {
         self.next = Some(next.max(until));
     }
 
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "half 只在 0 和 1 之间切换，流和候选各有前后两个半窗"
+    )]
     fn frame(
         &mut self,
         frame: u64,
@@ -370,7 +378,7 @@ impl Matcher {
             let verdict = self.evaluate();
             self.reset_window();
             if let Some(ranking) = verdict {
-                self.conclude(ranking, guess);
+                self.conclude(&ranking, guess);
             }
         }
     }
@@ -416,13 +424,17 @@ impl Matcher {
         })
     }
 
-    fn conclude(&mut self, ranking: Ranking, guess: &mut Option<App>) {
-        let Ranking {
+    fn conclude(&mut self, ranking: &Ranking, guess: &mut Option<App>) {
+        let &Ranking {
             best,
             lag,
             r,
             runner_up,
         } = ranking;
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "best 来自 evaluate 对 targets 的枚举，重置窗口不改变候选列表"
+        )]
         let app = &self.targets[best].app;
         let enter = r >= ENTER_R && r - runner_up >= ENTER_MARGIN;
         let keep = r >= KEEP_R && r - runner_up >= KEEP_MARGIN;
@@ -463,7 +475,7 @@ impl Matcher {
             votes,
         });
         if votes >= ENTER_VOTES && app.is_some() {
-            *guess = app.clone();
+            guess.clone_from(app);
             self.misses = 0;
         }
     }

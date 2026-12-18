@@ -5,8 +5,8 @@ use wavesprig_core::{ChannelMask, ProcessIdentity, Qpc, StreamFormat, StreamKey}
 use crate::{
     diag::{Failure, HubDiagnostics},
     layout::{
-        BLOCKS_PER_STREAM, Descriptor, STREAM_SLOTS, Slot, State, Status, Word32, flags,
-        ring_frames, ring_range,
+        BLOCKS_PER_STREAM, STREAM_SLOTS, Slot, State, Status, Word32, flags, ring_frames,
+        ring_range,
     },
     memory::{LayoutError, Mapped, SharedMemory},
     sync::fence,
@@ -36,7 +36,7 @@ impl HubReader {
     pub fn host(&self) -> Option<ProcessIdentity> {
         let [pid, created] = self.mapped.hub().header.host.read()?;
         (created != 0).then_some(ProcessIdentity {
-            pid: pid as u32,
+            pid: u32::try_from(pid).ok()?,
             created,
         })
     }
@@ -71,7 +71,7 @@ impl HubReader {
         let mask = control.channel_mask.load();
         let frames = control.ring_frames.load();
         let dropped_blocks = control.dropped_blocks.load();
-        let last_block = last_block(shared)?;
+        let last_block = last_block(shared).ok()?;
         fence(Ordering::Acquire);
         let now = State(control.state.load());
         if now.key() != state.key() {
@@ -128,21 +128,21 @@ impl HubReader {
     }
 }
 
-/// 外层 None 表示反复遭覆盖，内层 None 表示尚未提交块。调用方须复查世代。
-fn last_block(slot: &Slot) -> Option<Option<Qpc>> {
+/// 反复遭覆盖时失败，尚未提交块时返回 `Ok(None)`。调用方须复查世代。
+fn last_block(slot: &Slot) -> Result<Option<Qpc>, ()> {
     for _ in 0..ATTEMPTS {
         let commit = slot.cursor.block_commit.load();
         fence(Ordering::Acquire);
         let Some(last) = commit.checked_sub(1) else {
-            return Some(None);
+            return Ok(None);
         };
-        let qpc = slot.blocks[(last % BLOCKS) as usize].qpc.load();
+        let qpc = slot.descriptor(last).qpc.load();
         fence(Ordering::Acquire);
         if slot.cursor.block_reserve.load() <= last.saturating_add(BLOCKS) {
-            return Some(Some(Qpc::from_ticks(qpc)));
+            return Ok(Some(Qpc::from_ticks(qpc)));
         }
     }
-    None
+    Err(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,7 +233,7 @@ impl StreamReader {
     }
 
     fn shared(&self) -> &Slot {
-        &self.mapped.hub().slots[self.key.slot]
+        self.mapped.hub().slot(self.key.slot)
     }
 
     fn ring(&self) -> &[Word32] {
@@ -264,9 +264,9 @@ impl StreamReader {
                 Start::Earliest => self.oldest_intact(commit, reserve, ring_reserve),
             };
             let (probe, frame) = if target < commit {
-                (target, self.descriptor(target).frame_position.load())
+                (target, slot.descriptor(target).frame_position.load())
             } else if let Some(last) = commit.checked_sub(1) {
-                let d = self.descriptor(last);
+                let d = slot.descriptor(last);
                 let frames = d.frames_flags.load() as u32;
                 (
                     last,
@@ -292,15 +292,16 @@ impl StreamReader {
 
     /// 最早的、留有 1/8 余量仍完整的块；采样环位置随块号单调，故可二分。
     fn oldest_intact(&self, commit: u64, reserve: u64, ring_reserve: u64) -> u64 {
+        let slot = self.shared();
         let ring = u64::from(self.ring_frames);
         let floor = ring_reserve.saturating_sub(ring - ring / 8);
         let mut hi = commit;
         let mut lo = reserve.saturating_sub(BLOCKS - BLOCKS / 8).min(hi);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let position = self.descriptor(mid).ring_position.load();
+            let position = slot.descriptor(mid).ring_position.load();
             fence(Ordering::Acquire);
-            let intact = self.shared().cursor.block_reserve.load() <= mid.saturating_add(BLOCKS);
+            let intact = slot.cursor.block_reserve.load() <= mid.saturating_add(BLOCKS);
             if intact && position >= floor {
                 hi = mid;
             } else {
@@ -308,10 +309,6 @@ impl StreamReader {
             }
         }
         lo
-    }
-
-    fn descriptor(&self, block: u64) -> &Descriptor {
-        &self.shared().blocks[(block % BLOCKS) as usize]
     }
 
     pub fn read(&mut self, out: &mut [f32]) -> Read {
@@ -343,7 +340,8 @@ impl StreamReader {
         if commit - block > BLOCKS {
             return self.resync();
         }
-        let d = self.descriptor(block);
+        let slot = self.shared();
+        let d = slot.descriptor(block);
         let frame_position = d.frame_position.load();
         let ring_position = d.ring_position.load();
         let qpc = d.qpc.load();
@@ -354,15 +352,19 @@ impl StreamReader {
         let silent = bits & flags::SILENT != 0;
         let channels = self.format.channels();
         let len = frames as usize * channels;
-        if !silent && frames <= self.ring_frames && len <= out.len() {
+        let mut output = out.get_mut(..len);
+        if !silent
+            && frames <= self.ring_frames
+            && let Some(samples) = &mut output
+        {
             let start = (ring_position % u64::from(self.ring_frames)) as usize * channels;
             let (head, tail) = self.ring().split_at(start);
-            for (dst, src) in out[..len].iter_mut().zip(tail.iter().chain(head)) {
+            for (dst, src) in samples.iter_mut().zip(tail.iter().chain(head)) {
                 *dst = f32::from_bits(src.load());
             }
         }
         fence(Ordering::Acquire);
-        let cursor = &self.shared().cursor;
+        let cursor = &slot.cursor;
         let reserve = cursor.block_reserve.load();
         let ring_reserve = cursor.ring_reserve.load();
         fence(Ordering::Acquire);
@@ -378,11 +380,11 @@ impl StreamReader {
         if frames == 0 || frames > self.ring_frames {
             return Read::Corrupted;
         }
-        if len > out.len() {
+        let Some(samples) = output else {
             return Read::BufferTooSmall { required: len };
-        }
+        };
         if silent {
-            out[..len].fill(0.0);
+            samples.fill(0.0);
         }
         self.next_block = block + 1;
         self.next_frame = frame_position.wrapping_add(u64::from(frames));
@@ -403,7 +405,7 @@ impl StreamReader {
             let Some(latest) = self.committed().checked_sub(1).filter(|&l| l > lapped) else {
                 break;
             };
-            let frame = self.descriptor(latest).frame_position.load();
+            let frame = self.shared().descriptor(latest).frame_position.load();
             fence(Ordering::Acquire);
             let reserve = self.shared().cursor.block_reserve.load();
             fence(Ordering::Acquire);

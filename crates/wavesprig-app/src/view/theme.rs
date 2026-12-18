@@ -52,11 +52,11 @@ const DARK: Palette = Palette {
 };
 
 impl Palette {
-    pub fn of(ui: &Ui) -> Self {
+    pub(super) fn of(ui: &Ui) -> Self {
         if ui.visuals().dark_mode { DARK } else { LIGHT }
     }
 
-    pub fn tone(&self, tone: Tone) -> Color32 {
+    pub(super) fn tone(&self, tone: Tone) -> Color32 {
         match tone {
             Tone::Neutral => self.neutral,
             Tone::Good => self.good,
@@ -66,7 +66,7 @@ impl Palette {
         }
     }
 
-    pub fn tint(&self, color: Color32) -> Color32 {
+    pub(super) fn tint(&self, color: Color32) -> Color32 {
         let base = self.card;
         let mix = |a: u8, b: u8| ((u16::from(a) * 30 + u16::from(b) * 226) / 256) as u8;
         Color32::from_rgb(

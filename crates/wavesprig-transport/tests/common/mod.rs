@@ -7,58 +7,58 @@ use wavesprig_transport::{
     BlockHeader, BlockInfo, HeapMemory, HubReader, HubWriter, PushError, Samples, StreamWriter,
 };
 
-pub const HOST: ProcessIdentity = ProcessIdentity {
+pub(crate) const HOST: ProcessIdentity = ProcessIdentity {
     pid: 100,
     created: 7,
 };
 
-pub const TICKS_PER_SECOND: u64 = 1_000_000;
+pub(crate) const TICKS_PER_SECOND: u64 = 1_000_000;
 
-pub fn frequency() -> QpcFrequency {
+pub(crate) fn frequency() -> QpcFrequency {
     QpcFrequency::new(TICKS_PER_SECOND).unwrap()
 }
 
-pub fn seconds(s: f64) -> Qpc {
+pub(crate) fn seconds(s: f64) -> Qpc {
     Qpc::from_ticks((s * TICKS_PER_SECOND as f64) as u64)
 }
 
-pub fn hub() -> (Arc<HeapMemory>, HubWriter, HubReader) {
+pub(crate) fn hub() -> (Arc<HeapMemory>, HubWriter, HubReader) {
     let memory = Arc::new(HeapMemory::new());
     let writer = HubWriter::new(memory.clone(), HOST, frequency()).unwrap();
     let reader = HubReader::new(memory.clone()).unwrap();
     (memory, writer, reader)
 }
 
-pub fn format(sample_rate: u32, channels: usize) -> StreamFormat {
+pub(crate) fn format(sample_rate: u32, channels: usize) -> StreamFormat {
     StreamFormat::new(sample_rate, channels, ChannelMask::EMPTY).unwrap()
 }
 
 /// 唯一标识（帧，声道）的有限 float 位模式。
-pub fn sample_bits(frame: u64, channel: usize) -> u32 {
+pub(crate) fn sample_bits(frame: u64, channel: usize) -> u32 {
     (frame as u32).wrapping_mul(16).wrapping_add(channel as u32) & 0x3fff_ffff
 }
 
-pub fn pattern(start: u64, frames: u32, channels: usize) -> Vec<f32> {
+pub(crate) fn pattern(start: u64, frames: u32, channels: usize) -> Vec<f32> {
     (0..u64::from(frames))
         .flat_map(|f| (0..channels).map(move |c| f32::from_bits(sample_bits(start + f, c))))
         .collect()
 }
 
 /// 推入以帧位置编码的块；QPC 同样取帧位置，便于发现描述撕裂。
-pub fn push(stream: &mut StreamWriter, frames: u32) -> Result<(), PushError> {
+pub(crate) fn push(stream: &mut StreamWriter, frames: u32) -> Result<(), PushError> {
     let start = stream.frame_position();
     let data = pattern(start, frames, stream.format().channels());
     // SAFETY: `data` 恰有 frames * channels 个采样。
     unsafe { stream.push(Samples::Interleaved(data.as_ptr()), info(start, frames)) }
 }
 
-pub fn push_silent(stream: &mut StreamWriter, frames: u32) {
+pub(crate) fn push_silent(stream: &mut StreamWriter, frames: u32) {
     let start = stream.frame_position();
     // SAFETY: 静音块不读取指针。
     unsafe { stream.push(Samples::Silent, info(start, frames)) }.unwrap();
 }
 
-pub fn info(start: u64, frames: u32) -> BlockInfo {
+pub(crate) fn info(start: u64, frames: u32) -> BlockInfo {
     BlockInfo {
         frames,
         qpc: Qpc::from_ticks(start),
@@ -67,7 +67,7 @@ pub fn info(start: u64, frames: u32) -> BlockInfo {
     }
 }
 
-pub fn check_block(header: &BlockHeader, out: &[f32], channels: usize) {
+pub(crate) fn check_block(header: &BlockHeader, out: &[f32], channels: usize) {
     assert_eq!(
         header.qpc,
         Qpc::from_ticks(header.frame_position),

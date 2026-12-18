@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![cfg(not(loom))]
 
 mod common;
@@ -136,8 +137,7 @@ fn rejected_blocks_advance_position_and_mark_discontinuity() {
     // SAFETY: 空指针在读取前即被拒绝。
     let null = unsafe { stream.push(Samples::Interleaved(std::ptr::null()), info(0, 4)) };
     assert_eq!(null, Err(PushError::InvalidBuffer));
-    let words = [0u32; 16];
-    let unaligned = words.as_ptr().cast::<u8>().wrapping_add(1).cast::<f32>();
+    let unaligned = big.as_ptr().wrapping_byte_add(1);
     // SAFETY: 未对齐指针在读取前即被拒绝。
     let misaligned = unsafe { stream.push(Samples::Interleaved(unaligned), info(0, 4)) };
     assert_eq!(misaligned, Err(PushError::InvalidBuffer));
@@ -660,6 +660,8 @@ unsafe impl SharedMemory for InvalidRegion {
 
 #[test]
 fn rejects_invalid_regions() {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
     let open = |len, skew| {
         let buffer = vec![0u8; len + 4096 + skew].into_boxed_slice();
         let offset = buffer.as_ptr().align_offset(4096) + skew;
@@ -684,7 +686,6 @@ fn rejects_invalid_regions() {
     for version in [false, true] {
         let (memory, _, _) = hub();
         let header = memory.region().cast::<u8>();
-        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
         // SAFETY: 头部已提交，魔数和版本分别为偏移 0 和 8 的对齐原子整数。
         unsafe {
             if version {

@@ -175,7 +175,7 @@ impl Starts {
     pub(crate) fn scanned<'a>(
         &mut self,
         started: u64,
-        tracks: impl Iterator<Item = &'a Track> + Clone,
+        tracks: &(impl Iterator<Item = &'a Track> + Clone),
     ) {
         let clock = self.clock;
         for edge in self.edges.iter_mut().filter(|e| !e.scanned) {
@@ -188,7 +188,7 @@ impl Starts {
     // 每个通知最多触发一次提前枚举，之后按正常周期核对。
     pub(crate) fn scan_due<'a>(
         &self,
-        tracks: impl Iterator<Item = &'a Track> + Clone,
+        tracks: &(impl Iterator<Item = &'a Track> + Clone),
     ) -> Option<u64> {
         self.edges
             .iter()
@@ -221,6 +221,10 @@ impl Starts {
         let streams = open
             .map(|(key, track, attribution)| (Some(key), track, attribution))
             .chain(self.closed.iter().map(|(t, a)| (None, t, a)));
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "竞争检查需借用全部通知，循环只改 done 标志，不改变长度"
+        )]
         for i in 0..self.edges.len() {
             let edge = &self.edges[i];
             let Some(app) = edge.app.as_ref().filter(|_| {

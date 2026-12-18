@@ -18,8 +18,8 @@ use crate::health::{self, BypassTracker, FAILURE_RECENT, Inputs};
 use crate::inventory::{self, SystemReader};
 use crate::model::{
     Action, CaptureView, Command, ConfirmFailure, Live, Monitor as MonitorInfo, MonitorError,
-    ObsResult, Preview, PreviewState, PreviewSupport, Recording, RecordingError, RecordingState,
-    Snapshot, Task, TaskOutcome, TaskState, TaskStep,
+    ObsResult, Preview, PreviewState, PreviewSupport, Recording, RecordingError, RecordingProgress,
+    RecordingState, Snapshot, Task, TaskOutcome, TaskState, TaskStep,
 };
 use crate::monitor::{Monitor, Observers, system_observers};
 use crate::preferences::{self, Preferences};
@@ -53,8 +53,7 @@ impl Config {
         let settings = wavesprig_settings::default_path().ok_or("APPDATA is not set")?;
         let data = settings.parent().unwrap_or(&settings);
         let recordings = wavesprig_win::music_folder()
-            .map(|music| music.join("WaveSprig"))
-            .unwrap_or_else(|_| data.join("Recordings"));
+            .map_or_else(|_| data.join("Recordings"), |music| music.join("WaveSprig"));
         Ok(Self {
             apo,
             obs: obs::Plugin::system(obs).ok_or("ProgramData is not set")?,
@@ -92,7 +91,10 @@ pub struct Controller {
 impl Controller {
     /// 启动后台线程。`notify` 在快照变化时调用（任意线程），界面据此重绘。
     /// 偏好在返回前读出，界面首帧即可按它选择语言。
-    pub fn start(config: Config, notify: impl Fn() + Send + Sync + 'static) -> Self {
+    pub fn start(
+        config: Config,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, String> {
         let preferences = preferences::load(&config.preferences);
         let shared = Arc::new(Shared {
             snapshot: RwLock::new(Arc::new(Snapshot {
@@ -110,12 +112,12 @@ impl Controller {
                 let (shared, tx) = (Arc::clone(&shared), tx.clone());
                 move || Worker::new(config, preferences, shared, tx).run(&rx)
             })
-            .expect("spawn the control thread");
-        Self {
+            .map_err(|e| format!("spawn the control thread: {e}"))?;
+        Ok(Self {
             tx,
             shared,
             thread: Some(thread),
-        }
+        })
     }
 
     pub fn snapshot(&self) -> Arc<Snapshot> {
@@ -313,7 +315,7 @@ impl Worker {
                 self.publish_live();
             }
             Command::StartRecording { endpoint, mix, raw } => {
-                self.start_recording(endpoint, mix, raw)
+                self.start_recording(endpoint, mix, raw);
             }
             Command::StopRecording => self.stop_recording(),
             Command::SetRecordingsDir(dir) => self.view.recordings_dir = dir,
@@ -505,7 +507,7 @@ impl Worker {
         let rate = self
             .view
             .endpoint(endpoint)
-            .and_then(|e| e.format.map(|f| f.sample_rate()));
+            .and_then(|e| e.format.map(wavesprig_core::StreamFormat::sample_rate));
         let observer = (self.config.observers)(endpoint);
         let started = Monitor::start(
             endpoint,
@@ -683,6 +685,10 @@ impl Worker {
             return;
         };
         let (now, qpc, frequency) = (Instant::now(), qpc_now(), qpc_frequency());
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "i 始终在切片内；仅在观察结果变化时写时复制，不改变长度"
+        )]
         for i in 0..self.view.endpoints.len() {
             let endpoint = &self.view.endpoints[i];
             if !endpoint.deployment.entry_present() || endpoint.state != Some(EndpointState::Active)
@@ -747,7 +753,7 @@ fn failed_recording(endpoint: EndpointId, error: RecordingError) -> Recording {
         endpoint,
         state: RecordingState::Stopped {
             files: Vec::new(),
-            progress: Default::default(),
+            progress: RecordingProgress::default(),
             error: Some(error),
         },
     }

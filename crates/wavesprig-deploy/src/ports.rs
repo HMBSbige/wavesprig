@@ -51,6 +51,7 @@ impl PortError {
         }
     }
 
+    #[must_use]
     pub fn with_code(self, code: u32) -> Self {
         Self {
             code: Some(code),

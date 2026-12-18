@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! 在 Local 命名空间用独立端点驱动真实的共享段、会话线程与引擎。
 
 use std::env;
@@ -84,7 +86,7 @@ impl Host {
             let (stop, paused) = (Arc::clone(&stop), Arc::clone(&paused));
             move || {
                 let until = Instant::now() + Duration::from_secs(60);
-                feed(endpoint, &stop, &paused, until)
+                feed(endpoint, &stop, &paused, until);
             }
         });
         Self {

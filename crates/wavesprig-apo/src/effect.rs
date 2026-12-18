@@ -19,7 +19,6 @@ use windows::{
 
 use crate::{
     etw::{self, Level},
-    fault::{self, Fault},
     format::{Connection, Layout, Transfer, tap_format},
     guard,
     hub::Hub,
@@ -49,7 +48,7 @@ struct Control {
 }
 
 impl Effect {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             control: Mutex::new(Control {
                 initialized: false,
@@ -71,7 +70,7 @@ impl Effect {
 
     /// # Safety
     /// 同 [`init::parse`]。
-    pub unsafe fn initialize(&self, size: u32, data: *const u8, clsid: GUID) -> HRESULT {
+    pub(crate) unsafe fn initialize(&self, size: u32, data: *const u8, clsid: GUID) -> HRESULT {
         let mut control = self.control();
         if control.initialized {
             return APOERR_ALREADY_INITIALIZED;
@@ -81,19 +80,19 @@ impl Effect {
         S_OK
     }
 
-    pub fn adopt(&self, init: Init) {
+    pub(crate) fn adopt(&self, init: Init) {
         self.control().adopt(init);
     }
 
-    pub fn hosting_unavailable(&self, hresult: HRESULT) {
+    pub(crate) fn hosting_unavailable(&self, hresult: HRESULT) {
         self.control().unavailable = Some(hresult);
     }
 
-    pub fn reset(&self) {
+    pub(crate) fn reset(&self) {
         self.reset.store(true, Ordering::Relaxed);
     }
 
-    pub fn input_channels(&self) -> Option<u32> {
+    pub(crate) fn input_channels(&self) -> Option<u32> {
         Some(self.channels.load(Ordering::Relaxed)).filter(|&n| n != 0)
     }
 
@@ -101,16 +100,16 @@ impl Effect {
     ///
     /// # Safety
     /// `instance..instance + instance_len` 在解锁前有效且独占它覆盖的页。
-    pub unsafe fn lock(
+    pub(crate) unsafe fn lock(
         &self,
         input: Option<Connection>,
         output: Option<Connection>,
         instance: *const u8,
         instance_len: usize,
     ) {
-        let (layout, format) = match (&input, &output) {
-            (Some(i), Some(o)) => (Layout::new(i, o), i.format),
-            _ => (
+        let (layout, format) = match input.zip(output) {
+            Some((i, o)) => (Layout::new(&i, &o), i.format),
+            None => (
                 Layout {
                     transfer: Transfer::Unknown,
                     max_frames: 0,
@@ -134,7 +133,7 @@ impl Effect {
     ///
     /// # Safety
     /// 同 [`Effect::lock`]。
-    pub unsafe fn lock_hosted(
+    pub(crate) unsafe fn lock_hosted(
         &self,
         input: Option<Connection>,
         instance: *const u8,
@@ -177,7 +176,7 @@ impl Effect {
         self.session.replace(Some(Session { route, tap }));
     }
 
-    pub fn unlock(&self) -> HRESULT {
+    pub(crate) fn unlock(&self) -> HRESULT {
         if self.end(&mut self.control()) {
             S_OK
         } else {
@@ -212,7 +211,7 @@ impl Effect {
 
     /// # Safety
     /// 同 [`Session::process`]；指针可以为空。
-    pub unsafe fn process(
+    pub(crate) unsafe fn process(
         &self,
         qpc: Qpc,
         input: *const APO_CONNECTION_PROPERTY,
@@ -242,7 +241,7 @@ impl Effect {
 
     /// # Safety
     /// 同 [`Session::tap`]；指针可以为空。
-    pub unsafe fn tap(&self, qpc: Qpc, input: *const APO_CONNECTION_PROPERTY) {
+    pub(crate) unsafe fn tap(&self, qpc: Qpc, input: *const APO_CONNECTION_PROPERTY) {
         if input.is_null() {
             return;
         }
@@ -267,7 +266,7 @@ impl Control {
         self.initialized = true;
         self.endpoint = init.endpoint;
         self.untapped = init.untapped;
-        for issue in &init.issues {
+        for issue in init.issues {
             self.report(Level::Warning, "Initialize", S_OK, issue);
         }
     }
@@ -277,9 +276,11 @@ impl Control {
     }
 
     fn open_tap(&mut self, format: Option<UNCOMPRESSEDAUDIOFORMAT>, now: Qpc) -> Option<Tap> {
-        if fault::hit(Fault::OpenPanic) {
-            panic!("injected open-stream panic");
-        }
+        #[cfg(test)]
+        assert!(
+            !crate::fault::hit(crate::fault::Fault::OpenPanic),
+            "injected open-stream panic"
+        );
         if self.untapped {
             return None;
         }

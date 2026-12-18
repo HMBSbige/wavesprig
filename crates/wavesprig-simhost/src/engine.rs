@@ -150,11 +150,11 @@ impl Engine<'_> {
             .collect();
         let mut task = 0;
         // SAFETY: 名称为常量，输出指针有效；未加入 MMCSS 也可运行。
-        let mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) }.ok();
+        let mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &raw mut task) }.ok();
         let clock = Clock::new();
         let tick = period * clock.frequency as f64 / (1.0 + cli.ppm * 1e-6);
         let jitter = cli.jitter.as_secs_f64() * clock.frequency as f64;
-        let start = clock.now() + clock.frequency / 20;
+        let start = Clock::now() + clock.frequency / 20;
         // xorshift64* 只用于调度抖动。
         let mut random = start | 1;
         for k in 0..=u64::from(cli.streams - 1) * stagger + preroll + active {
@@ -172,7 +172,7 @@ impl Engine<'_> {
                     match Pipes::open(&self) {
                         Ok(pipes) => stream.pipes = Some(pipes),
                         Err((stage, result)) => {
-                            stream.report.error = Some(format!("{stage}: {result}"))
+                            stream.report.error = Some(format!("{stage}: {result}"));
                         }
                     }
                 }
@@ -355,7 +355,7 @@ impl Clock {
     fn new() -> Self {
         let mut frequency = 0;
         // SAFETY: 输出指针有效。
-        let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
+        let _ = unsafe { QueryPerformanceFrequency(&raw mut frequency) };
         // SAFETY: 匿名定时器；失败时退回 thread::sleep。
         let timer = unsafe {
             CreateWaitableTimerExW(
@@ -374,15 +374,15 @@ impl Clock {
         }
     }
 
-    fn now(&self) -> u64 {
+    fn now() -> u64 {
         let mut ticks = 0;
         // SAFETY: 输出指针有效。
-        let _ = unsafe { QueryPerformanceCounter(&mut ticks) };
+        let _ = unsafe { QueryPerformanceCounter(&raw mut ticks) };
         ticks as u64
     }
 
     fn sleep_until(&self, deadline: u64) {
-        let remaining = deadline.saturating_sub(self.now());
+        let remaining = deadline.saturating_sub(Self::now());
         if remaining == 0 {
             return;
         }

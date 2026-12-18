@@ -48,7 +48,7 @@ pub(crate) struct ControlReport {
 }
 
 impl ControlReport {
-    pub fn new(route: RouteSettings) -> Self {
+    pub(crate) fn new(route: RouteSettings) -> Self {
         Self {
             endpoint: None,
             route,
@@ -176,7 +176,7 @@ impl<'a> Control<'a> {
                     self.generation = generation;
                     self.apply_scope();
                 }
-                Ok(Message::Endpoint(event)) => self.on_endpoint_event(event),
+                Ok(Message::Endpoint(event)) => self.on_endpoint_event(&event),
                 Ok(Message::Volume) => self.refresh_volume(),
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -202,7 +202,7 @@ impl<'a> Control<'a> {
                 self.report.error = None;
             }
             Err(e) => {
-                self.report.error = Some(port_error("access audio endpoints", e).to_string());
+                self.report.error = Some(port_error("access audio endpoints", &e).to_string());
             }
         }
     }
@@ -211,7 +211,7 @@ impl<'a> Control<'a> {
         let (endpoints, _) = self.endpoints.as_ref()?;
         endpoints.default_endpoint().unwrap_or_else(|e| {
             self.report.error =
-                Some(port_error("query the default playback device", e).to_string());
+                Some(port_error("query the default playback device", &e).to_string());
             None
         })
     }
@@ -231,9 +231,9 @@ impl<'a> Control<'a> {
         self.publish();
     }
 
-    fn on_endpoint_event(&mut self, event: EndpointEvent) {
+    fn on_endpoint_event(&mut self, event: &EndpointEvent) {
         let current = self.report.endpoint;
-        match event {
+        match *event {
             EndpointEvent::DefaultChanged(id) if self.choice == EndpointChoice::Default => {
                 self.set_endpoint(id);
             }
@@ -302,11 +302,9 @@ impl<'a> Control<'a> {
     fn apply_route(&mut self) {
         let mut route = match &self.settings {
             SettingsState::Fixed(route) => *route,
-            SettingsState::File { settings, .. } => self
-                .report
-                .endpoint
-                .map(|id| settings.route(id))
-                .unwrap_or_default(),
+            SettingsState::File { settings, .. } => {
+                self.report.endpoint.map_or_default(|id| settings.route(id))
+            }
         };
         route.normalize();
         self.report.route = route;
@@ -367,7 +365,7 @@ impl<'a> Control<'a> {
             }
             Err(e) => {
                 self.report.volume.error =
-                    Some(port_error("subscribe to endpoint volume", e).to_string());
+                    Some(port_error("subscribe to endpoint volume", &e).to_string());
             }
         }
     }
@@ -385,7 +383,7 @@ impl<'a> Control<'a> {
             Err(e) => {
                 // 端点失效：丢弃订阅，等端点事件或下次重试再订阅。
                 self.volume = None;
-                self.report.volume.error = Some(port_error("read endpoint volume", e).to_string());
+                self.report.volume.error = Some(port_error("read endpoint volume", &e).to_string());
             }
         }
         self.apply_gain();

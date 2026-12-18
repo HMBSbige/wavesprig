@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use wavesprig_core::{ProcessIdentity, Qpc, QpcFrequency};
 use windows::{
@@ -19,30 +19,36 @@ use windows::{
 pub fn qpc_now() -> Qpc {
     let mut ticks = 0;
     // SAFETY: 输出指针有效。
-    let _ = unsafe { QueryPerformanceCounter(&mut ticks) };
+    let _ = unsafe { QueryPerformanceCounter(&raw mut ticks) };
     Qpc::from_ticks(ticks as u64)
 }
 
 pub fn qpc_frequency() -> QpcFrequency {
+    #[expect(
+        clippy::expect_used,
+        reason = "受支持的 Windows 系统保证 QueryPerformanceFrequency 返回正频率"
+    )]
     static FREQUENCY: LazyLock<QpcFrequency> = LazyLock::new(|| {
         let mut hz = 0;
         // SAFETY: 输出指针有效。
-        let _ = unsafe { QueryPerformanceFrequency(&mut hz) };
+        let _ = unsafe { QueryPerformanceFrequency(&raw mut hz) };
         QpcFrequency::new(hz as u64).expect("QueryPerformanceFrequency is always positive")
     });
     *FREQUENCY
 }
 
-pub(crate) fn current_process() -> ProcessIdentity {
-    static CURRENT: LazyLock<ProcessIdentity> = LazyLock::new(|| {
-        // SAFETY: 当前进程伪句柄始终有效。
-        let process = unsafe { GetCurrentProcess() };
-        ProcessIdentity {
-            pid: std::process::id(),
-            created: creation_time(process).expect("querying the own process times cannot fail"),
-        }
-    });
-    *CURRENT
+pub(crate) fn current_process() -> windows::core::Result<ProcessIdentity> {
+    static CURRENT: OnceLock<ProcessIdentity> = OnceLock::new();
+    if let Some(&identity) = CURRENT.get() {
+        return Ok(identity);
+    }
+    // SAFETY: 当前进程伪句柄始终有效。
+    let process = unsafe { GetCurrentProcess() };
+    let created = creation_time(process)?;
+    Ok(*CURRENT.get_or_init(|| ProcessIdentity {
+        pid: std::process::id(),
+        created,
+    }))
 }
 
 /// 无权查询时按存活处理；提供创建时间时还须排除 PID 复用。
@@ -55,15 +61,25 @@ pub fn is_process_alive(pid: u32, created: Option<u64>) -> bool {
     };
     let mut code = 0;
     // SAFETY: 句柄有查询权限，输出指针有效。退出码为 STILL_ACTIVE 时保守视为存活。
-    if unsafe { GetExitCodeProcess(*handle, &mut code) }.is_ok() && code != STILL_ACTIVE.0 as u32 {
+    if unsafe { GetExitCodeProcess(*handle, &raw mut code) }.is_ok()
+        && code != STILL_ACTIVE.0 as u32
+    {
         return false;
     }
-    created.is_none_or(|expected| creation_time(*handle).is_none_or(|actual| actual == expected))
+    created.is_none_or(|expected| creation_time(*handle).map_or(true, |actual| actual == expected))
 }
 
-fn creation_time(process: HANDLE) -> Option<u64> {
+fn creation_time(process: HANDLE) -> windows::core::Result<u64> {
     let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
     // SAFETY: 句柄具有查询权限，输出指针有效。
-    unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
-    Some(u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+    unsafe {
+        GetProcessTimes(
+            process,
+            &raw mut created,
+            &raw mut exited,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    }?;
+    Ok(u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
 }

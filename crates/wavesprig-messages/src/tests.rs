@@ -316,7 +316,7 @@ fn every_text(m: &Messages) -> Vec<String> {
             FailureCode::Unknown(99),
         ]
         .into_iter()
-        .flat_map(|code| [m.apo_failure(code, 0), m.apo_failure(code, -2147024882)]),
+        .flat_map(|code| [m.apo_failure(code, 0), m.apo_failure(code, -2_147_024_882)]),
     );
     texts.extend(
         [

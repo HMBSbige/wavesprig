@@ -26,11 +26,11 @@ impl AudioProtection for RegistryAudioProtection {
     fn protected(&self) -> Result<bool, PortError> {
         let context = || format!(r"read {}\{VALUE}", self.path);
         let Some(key) = open_optional(self.hive, &self.path, KEY_QUERY_VALUE)
-            .map_err(|e| port_error(context(), e))?
+            .map_err(|e| port_error(context(), &e))?
         else {
             return Ok(true);
         };
-        let value = absent_as_none(key.get_value(VALUE)).map_err(|e| port_error(context(), e))?;
+        let value = absent_as_none(key.get_value(VALUE)).map_err(|e| port_error(context(), &e))?;
         Ok(!value.is_some_and(|v| v.ty() == Type::U32 && v[..] == 1u32.to_le_bytes()))
     }
 
@@ -45,7 +45,7 @@ impl AudioProtection for RegistryAudioProtection {
         };
         write().map_err(|e| {
             let verb = if protected { "delete" } else { "write" };
-            port_error(format_args!(r"{verb} {}\{VALUE}", self.path), e)
+            port_error(format_args!(r"{verb} {}\{VALUE}", self.path), &e)
         })
     }
 }

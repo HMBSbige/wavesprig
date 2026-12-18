@@ -92,9 +92,9 @@ fn posted_keys(scope: &Scope) -> Option<BTreeSet<StreamKey>> {
 
 #[test]
 fn guesses_count_only_when_accepted_and_withdrawals_remove_the_stream() {
+    const SECONDS: u64 = 40;
     let key = stream_key(0);
     let mut rng = Prng(0x9e37_79b9_7f4a_7c15);
-    const SECONDS: u64 = 40;
     let periods = (SECONDS * 100) as usize;
     let own = speech(periods, &mut rng);
     let other = speech(periods, &mut rng);

@@ -9,7 +9,7 @@ use crate::{
 mod capacity {
     pub const STREAM_SLOTS: usize = 64;
     pub const BLOCKS_PER_STREAM: usize = 1024;
-    pub const SAMPLES_PER_STREAM: usize = 2 * 1024 * 1024 / size_of::<f32>();
+    pub(crate) const SAMPLES_PER_STREAM: usize = 2 * 1024 * 1024 / size_of::<f32>();
 }
 
 // loom 逐个原子位置建模，只能用极小的容量。
@@ -17,7 +17,7 @@ mod capacity {
 mod capacity {
     pub const STREAM_SLOTS: usize = 2;
     pub const BLOCKS_PER_STREAM: usize = 2;
-    pub const SAMPLES_PER_STREAM: usize = 4;
+    pub(crate) const SAMPLES_PER_STREAM: usize = 4;
 }
 
 pub use capacity::*;
@@ -86,6 +86,16 @@ pub(crate) struct Metadata {
     pub slots: [Slot; STREAM_SLOTS],
 }
 
+impl Metadata {
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "流内的槽号来自 pick_slot 的枚举或 attach 通过 stream 校验的索引"
+    )]
+    pub(crate) fn slot(&self, index: usize) -> &Slot {
+        &self.slots[index]
+    }
+}
+
 #[repr(C, align(4096))]
 #[cfg_attr(loom, derive(Default))]
 pub(crate) struct Header {
@@ -119,7 +129,14 @@ pub(crate) struct SeqRecord {
 pub(crate) struct Slot {
     pub control: Control,
     pub cursor: Cursor,
-    pub blocks: [Descriptor; BLOCKS_PER_STREAM],
+    blocks: [Descriptor; BLOCKS_PER_STREAM],
+}
+
+impl Slot {
+    #[expect(clippy::indexing_slicing, reason = "块号按描述环长度取模")]
+    pub(crate) fn descriptor(&self, block: u64) -> &Descriptor {
+        &self.blocks[(block % BLOCKS_PER_STREAM as u64) as usize]
+    }
 }
 
 #[repr(C, align(64))]
@@ -159,9 +176,9 @@ pub(crate) struct Descriptor {
 }
 
 pub(crate) mod flags {
-    pub const SILENT: u32 = 1;
-    pub const DISCONTINUITY: u32 = 2;
-    pub const ENGINE_TIME: u32 = 4;
+    pub(crate) const SILENT: u32 = 1;
+    pub(crate) const DISCONTINUITY: u32 = 2;
+    pub(crate) const ENGINE_TIME: u32 = 4;
 }
 
 /// 槽状态字：低 2 位状态，接着 30 位世代号，高 32 位所有者 PID。
@@ -180,7 +197,7 @@ impl State {
     const STATUS_MASK: u64 = 0b11;
     const GENERATION_MASK: u32 = (1 << 30) - 1;
 
-    pub fn new(status: Status, generation: u32, pid: u32) -> Self {
+    pub(crate) fn new(status: Status, generation: u32, pid: u32) -> Self {
         Self(
             status as u64
                 | u64::from(generation & Self::GENERATION_MASK) << 2
@@ -188,7 +205,7 @@ impl State {
         )
     }
 
-    pub fn status(self) -> Status {
+    pub(crate) fn status(self) -> Status {
         match self.0 & Self::STATUS_MASK {
             0 => Status::Free,
             1 => Status::Claiming,
@@ -197,24 +214,24 @@ impl State {
         }
     }
 
-    pub fn generation(self) -> u32 {
+    pub(crate) fn generation(self) -> u32 {
         (self.0 >> 2) as u32 & Self::GENERATION_MASK
     }
 
-    pub fn next_generation(self) -> u32 {
+    pub(crate) fn next_generation(self) -> u32 {
         self.generation().wrapping_add(1) & Self::GENERATION_MASK
     }
 
-    pub fn pid(self) -> u32 {
+    pub(crate) fn pid(self) -> u32 {
         (self.0 >> 32) as u32
     }
 
     /// 世代号与所有者，不含状态：同一代流从 ACTIVE 变为 ENDED 时保持不变。
-    pub fn key(self) -> u64 {
+    pub(crate) fn key(self) -> u64 {
         self.0 & !Self::STATUS_MASK
     }
 
-    pub fn with_status(self, status: Status) -> Self {
+    pub(crate) fn with_status(self, status: Status) -> Self {
         Self::new(status, self.generation(), self.pid())
     }
 }

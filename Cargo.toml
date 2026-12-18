@@ -52,16 +52,40 @@ windows-registry = "0.101"
 winresource = { version = "0.1", default-features = false }
 
 [workspace.lints.rust]
+explicit_outlives_requirements = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+unreachable_pub = "warn"
 unsafe_op_in_unsafe_fn = "deny"
+unused_qualifications = "warn"
 
 [workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 dbg_macro = "warn"
+expect_used = "warn"
+indexing_slicing = "warn"
+panic = "warn"
 todo = "warn"
 undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
 unnecessary_safety_comment = "warn"
 unnecessary_safety_doc = "warn"
+unwrap_used = "warn"
+
+assert_is_empty = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+doc_markdown = "allow"
+inline_always = "allow"
+many_single_char_names = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
 
 # APO 与 OBS 插件是宿主进程加载的 DLL：保留默认的 panic = "unwind"，
 # 由 FFI 边界捕获，而不是让 abort 拖垮 audiodg 或 OBS。

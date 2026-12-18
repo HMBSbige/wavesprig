@@ -127,10 +127,15 @@ pub(crate) unsafe fn retarget(
 }
 
 fn endpoint_of(store: &IPropertyStore) -> Result<EndpointId, String> {
-    // SAFETY: 接口有效；键为常量。
-    let value = unsafe { store.GetValue(&PKEY_AudioEndpoint_GUID) }
-        .map_err(|e| format!("read PKEY_AudioEndpoint_GUID: 0x{:08X}", e.code().0 as u32))?;
     const MISSING: &str = "PKEY_AudioEndpoint_GUID is missing or not a string";
+
+    // SAFETY: 接口有效；键为常量。
+    let value = unsafe { store.GetValue(&PKEY_AudioEndpoint_GUID) }.map_err(|e| {
+        format!(
+            "read PKEY_AudioEndpoint_GUID: 0x{:08X}",
+            e.code().0.cast_unsigned()
+        )
+    })?;
     if value.vt() != VT_LPWSTR {
         return Err(MISSING.into());
     }

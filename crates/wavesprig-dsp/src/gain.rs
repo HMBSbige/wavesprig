@@ -24,6 +24,10 @@ impl SmoothedGain {
 
     pub fn set_target(&mut self, target: f32) {
         let target = sanitize(target);
+        #[expect(
+            clippy::float_cmp,
+            reason = "目标不变时不得重启过渡，任何可表示的变化都需生效"
+        )]
         if target != self.target {
             self.target = target;
             self.remaining = self.ramp;

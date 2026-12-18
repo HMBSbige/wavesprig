@@ -51,11 +51,11 @@ pub(super) fn show(
         .as_ref()
         .filter(|m| m.endpoint == endpoint.id && m.error.is_none());
     card(ui, |ui| {
-        session(ui, snapshot, live, endpoint, monitor.is_some(), l, out)
+        session(ui, snapshot, live, endpoint, monitor.is_some(), l, out);
     });
     ui.add_space(12.0);
     card(ui, |ui| {
-        scope(ui, snapshot, live, monitor.is_some(), state, l, out)
+        scope(ui, snapshot, live, monitor.is_some(), state, l, out);
     });
     let Some(monitor) = monitor else {
         return;
@@ -188,7 +188,7 @@ fn scope(
                     &mut rule,
                     state,
                     l,
-                )
+                );
             });
             ui.end_row();
             ui.label(t!(l, "capture-guesses"));
@@ -386,8 +386,14 @@ fn streams(
                 .min_scrolled_height(ROWS_MAX_HEIGHT)
                 .auto_shrink([false, true])
                 .show_rows(ui, ROW_HEIGHT, live.streams.len(), |ui, range| {
-                    for i in range {
-                        stream_row(ui, &live.streams[i], i, &context, l, out);
+                    for (i, stream) in live
+                        .streams
+                        .iter()
+                        .enumerate()
+                        .take(range.end)
+                        .skip(range.start)
+                    {
+                        stream_row(ui, stream, i, &context, l, out);
                     }
                 });
         });

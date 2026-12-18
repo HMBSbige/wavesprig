@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! HKLM 映射与模块计数是进程全局状态，本测试须独占进程。
 
 use std::sync::{
@@ -22,6 +24,8 @@ use windows::{
 
 #[test]
 fn hosted_instance_releases_child_before_itself() {
+    const NOT_YET: i32 = -1;
+
     // SAFETY: 本线程加入 MTA，进程结束前不反初始化。
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
         .ok()
@@ -41,7 +45,6 @@ fn hosted_instance_releases_child_before_itself() {
         .unwrap();
 
     // 子 APO 析构时本实例必须仍然存活（仍计入模块引用）。记下那一刻 DllCanUnloadNow 的结果。
-    const NOT_YET: i32 = -1;
     let seen = Arc::new(AtomicI32::new(NOT_YET));
     let during = seen.clone();
     fake.on_destroy(move |_| during.store(DllCanUnloadNow().0, Ordering::Release));
@@ -49,7 +52,7 @@ fn hosted_instance_releases_child_before_itself() {
     drop(factory);
     let mut forwarded = std::ptr::null_mut();
     // SAFETY: 参数有效；成功时得到一个引用。
-    unsafe { apo.identity.query(&PROBE_IID, &mut forwarded) }
+    unsafe { apo.identity.query(&PROBE_IID, &raw mut forwarded) }
         .ok()
         .unwrap();
     // SAFETY: 查询成功，接管接口引用。

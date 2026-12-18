@@ -93,7 +93,7 @@ fn adjust_working_set(bytes: usize, grow: bool) -> Result<()> {
     let process = unsafe { GetCurrentProcess() };
     let (mut min, mut max) = (0, 0);
     // SAFETY: 输出指针有效。
-    unsafe { GetProcessWorkingSetSize(process, &mut min, &mut max) }?;
+    unsafe { GetProcessWorkingSetSize(process, &raw mut min, &raw mut max) }?;
     let apply = |size: usize| {
         if grow {
             size.saturating_add(bytes)

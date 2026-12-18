@@ -47,7 +47,10 @@ pub(crate) enum Failure {
     Port(PortError),
 }
 
-pub(crate) fn execute(ports: Ports<'_>, steps: &[Step]) -> Result<(), (Failure, Rollback, usize)> {
+pub(crate) fn execute<'a>(
+    ports: Ports<'_>,
+    steps: &'a [Step],
+) -> Result<(), (Failure, Rollback, &'a [Step])> {
     for (index, step) in steps.iter().enumerate() {
         let (failure, attempted) = match apply(ports, step, Direction::Apply) {
             Ok(None) => continue,
@@ -55,7 +58,12 @@ pub(crate) fn execute(ports: Ports<'_>, steps: &[Step]) -> Result<(), (Failure, 
             // 写入是否已生效不确定，失败的这一步也参与回滚。
             Err(error) => (Failure::Port(error), index + 1),
         };
-        return Err((failure, rollback(ports, &steps[..attempted]), attempted));
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "当前步骤来自 steps，回滚前缀最多包含当前步骤"
+        )]
+        let attempted = &steps[..attempted];
+        return Err((failure, rollback(ports, attempted), attempted));
     }
     Ok(())
 }

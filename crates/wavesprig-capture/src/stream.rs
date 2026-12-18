@@ -45,11 +45,11 @@ pub(crate) struct Timeline {
 }
 
 impl Timeline {
-    pub fn time(&self, frame: i64) -> f64 {
+    pub(crate) fn time(&self, frame: i64) -> f64 {
         self.origin + frame as f64 * self.ticks_per_frame
     }
 
-    pub fn ticks_of(&self, d: Duration) -> f64 {
+    pub(crate) fn ticks_of(&self, d: Duration) -> f64 {
         d.as_secs_f64() * self.ticks
     }
 }
@@ -136,7 +136,7 @@ pub(crate) struct Stream<R> {
 }
 
 impl<R> Stream<R> {
-    pub fn new(info: StreamInfo, reader: R, setup: StreamSetup, timeline: Timeline) -> Self {
+    pub(crate) fn new(info: StreamInfo, reader: R, setup: StreamSetup, timeline: Timeline) -> Self {
         let StreamSetup {
             kernel,
             matrix,
@@ -184,7 +184,7 @@ impl<R> Stream<R> {
         stream
     }
 
-    pub fn reserve(&mut self, latency: Duration) {
+    pub(crate) fn reserve(&mut self, latency: Duration) {
         let frames = ((latency + RING_MARGIN).as_secs_f64() * self.nominal_hz).ceil() as u64
             + self.window_stride as u64;
         if frames <= self.cap {
@@ -193,17 +193,22 @@ impl<R> Stream<R> {
         let channels = self.info.format.channels();
         let mut ring = vec![0.0; frames as usize * channels].into_boxed_slice();
         if let Some(end) = self.data_end {
-            for p in end.saturating_sub(self.cap)..end {
-                let (from, to) = ((p % self.cap) as usize, (p % frames) as usize);
-                ring[to * channels..][..channels]
-                    .copy_from_slice(&self.ring[from * channels..][..channels]);
+            let start = end.saturating_sub(self.cap);
+            let (before, after) = self.ring.split_at((start % self.cap) as usize * channels);
+            let samples = after
+                .iter()
+                .chain(before)
+                .take((end - start) as usize * channels);
+            let (before, after) = ring.split_at_mut((start % frames) as usize * channels);
+            for (dst, &src) in after.iter_mut().chain(before).zip(samples) {
+                *dst = src;
             }
         }
         self.ring = ring;
         self.cap = frames;
     }
 
-    pub fn set_matrix(&mut self, matrix: ChannelMatrix, ramp: Duration) {
+    pub(crate) fn set_matrix(&mut self, matrix: ChannelMatrix, ramp: Duration) {
         let outputs = matrix.outputs();
         if outputs == self.matrix.outputs() {
             let start = match self.head {
@@ -226,7 +231,7 @@ impl<R> Stream<R> {
     }
 
     // 结束时没有后续块可供核对，提交剩余段并排空。
-    pub fn end(&mut self) {
+    pub(crate) fn end(&mut self) {
         self.reader = None;
         self.segments.iter_mut().for_each(|s| s.confirmed = true);
         if let (Some(last), Some(end)) = (self.segments.back_mut(), self.data_end) {
@@ -234,16 +239,16 @@ impl<R> Stream<R> {
         }
     }
 
-    pub fn cut(&mut self) {
+    pub(crate) fn cut(&mut self) {
         self.reader = None;
         self.cut = Some(false);
     }
 
-    pub fn is_cut(&self) -> bool {
+    pub(crate) fn is_cut(&self) -> bool {
         self.cut.is_some()
     }
 
-    pub fn state(&self, now: Qpc, frequency: QpcFrequency) -> StreamState {
+    pub(crate) fn state(&self, now: Qpc, frequency: QpcFrequency) -> StreamState {
         if self.reader.is_none() {
             StreamState::Draining
         } else if receiving(self.info.last_block, now, frequency) {
@@ -253,17 +258,17 @@ impl<R> Stream<R> {
         }
     }
 
-    pub fn finished(&self) -> bool {
+    pub(crate) fn finished(&self) -> bool {
         if self.cut == Some(true) {
             return true;
         }
         if self.reader.is_some() {
             return false;
         }
-        match (self.segments.len(), self.head, self.data_end) {
-            (0, _, _) | (_, _, None) => true,
-            (1, Some(head), Some(end)) => {
-                let end = self.segments[0].end.unwrap_or(end);
+        match (self.segments.front(), self.head, self.data_end) {
+            (None, _, _) | (_, _, None) => true,
+            (Some(seg), Some(head), Some(end)) if self.segments.len() == 1 => {
+                let end = seg.end.unwrap_or(end);
                 head.int.saturating_sub(self.half as i64) >= end as i64
             }
             _ => false,
@@ -274,11 +279,11 @@ impl<R> Stream<R> {
         self.rate_hz / self.timeline.ticks
     }
 
-    pub fn drift_ppm(&self) -> f64 {
+    pub(crate) fn drift_ppm(&self) -> f64 {
         (self.drift_hz / self.nominal_hz - 1.0) * 1e6
     }
 
-    pub fn buffered_seconds(&self) -> f64 {
+    pub(crate) fn buffered_seconds(&self) -> f64 {
         match (self.head, self.data_end) {
             (Some(head), Some(end)) => {
                 ((end as i64 - head.int) as f64 - head.frac) / self.nominal_hz
@@ -287,21 +292,7 @@ impl<R> Stream<R> {
         }
     }
 
-    fn time_of(&self, index: usize, pos: u64) -> f64 {
-        let rate = self.rate_per_tick();
-        let timeline = &self.timeline;
-        match self.head {
-            Some(head) if index == 0 => {
-                timeline.time(head.frame) + ((pos as i64 - head.int) as f64 - head.frac) / rate
-            }
-            _ => {
-                let s = &self.segments[index];
-                s.anchor + (pos as i64 - s.start as i64) as f64 / rate
-            }
-        }
-    }
-
-    pub fn ingest(&mut self, header: &BlockHeader, samples: &[f32], time: f64) {
+    pub(crate) fn ingest(&mut self, header: &BlockHeader, samples: &[f32], time: f64) {
         self.info.last_block = Some(header.qpc);
         let pos = header.frame_position;
         let frames = u64::from(header.frames);
@@ -335,31 +326,27 @@ impl<R> Stream<R> {
         self.observe(pos, time, period);
         if let Some(head) = self.head {
             let late = (head.int + self.half as i64 - pos as i64).clamp(0, frames as i64) as u64;
-            match self.segments.len() {
-                1 => self.counters.late_frames += late,
-                _ => {
-                    self.segments
-                        .back_mut()
-                        .expect("segments are never empty here")
-                        .behind += late
-                }
+            if let Some(pending) = self.segments.iter_mut().skip(1).next_back() {
+                pending.behind += late;
+            } else {
+                self.counters.late_frames += late;
             }
         }
     }
 
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "至多写一圈，先填环尾，剩余采样必能放入环首"
+    )]
     fn write_ring(&mut self, pos: u64, samples: &[f32]) {
         let channels = self.info.format.channels();
-        let cap = self.cap as usize;
-        let frames = samples.len() / channels;
-        let skip = frames.saturating_sub(cap);
-        let mut at = ((pos + skip as u64) % self.cap) as usize;
-        let mut rest = &samples[skip * channels..];
-        while !rest.is_empty() {
-            let n = (cap - at).min(rest.len() / channels);
-            self.ring[at * channels..][..n * channels].copy_from_slice(&rest[..n * channels]);
-            rest = &rest[n * channels..];
-            at = 0;
-        }
+        let skip = samples.len().saturating_sub(self.ring.len());
+        let samples = &samples[skip..];
+        let at = (pos + (skip / channels) as u64) % self.cap;
+        let (head, tail) = self.ring.split_at_mut(at as usize * channels);
+        let (first, second) = samples.split_at(samples.len().min(tail.len()));
+        tail[..first.len()].copy_from_slice(first);
+        head[..second.len()].copy_from_slice(second);
     }
 
     // 只有因迟到而分段时，后续块才可能证明这是抖动尖峰。
@@ -382,38 +369,42 @@ impl<R> Stream<R> {
 
     fn observe(&mut self, pos: u64, time: f64, period: f64) {
         let timeline = self.timeline;
-        let Some(last) = self.segments.len().checked_sub(1) else {
-            return;
-        };
         let rate = self.rate_per_tick();
+        let time_at_head = |head: Head| {
+            timeline.time(head.frame) + ((pos as i64 - head.int) as f64 - head.frac) / rate
+        };
         // 只有首段且已有读头时，锚点才已提交。
-        if self.head.is_none() || last != 0 {
-            let seg = &mut self.segments[last];
-            seg.anchor = seg.anchor.min(time - (pos - seg.start) as f64 / rate);
-            let Some(prev) = last.checked_sub(1).filter(|_| seg.last.is_some()) else {
+        let count = self.segments.len();
+        if self.head.is_none() || count > 1 {
+            let mut segments = self.segments.iter_mut().rev();
+            let Some(seg) = segments.next() else {
                 return;
             };
-            let lateness = time - self.time_of(prev, pos);
+            seg.anchor = seg.anchor.min(time - (pos - seg.start) as f64 / rate);
+            let (Some((arrival, previous)), Some(prev)) = (seg.last, segments.next()) else {
+                return;
+            };
+            let expected = match self.head {
+                Some(head) if count == 2 => time_at_head(head),
+                _ => prev.anchor + (pos as i64 - prev.start as i64) as f64 / rate,
+            };
+            let lateness = time - expected;
             let tolerance = timeline.ticks_of(MERGE_TOLERANCE);
             if lateness.abs() >= tolerance {
-                let seg = &mut self.segments[last];
-                if let Some((arrival, previous)) = seg.last
-                    && time - arrival >= period / 2.0
-                    && (lateness - previous).abs() < tolerance
-                {
+                if time - arrival >= period / 2.0 && (lateness - previous).abs() < tolerance {
                     seg.confirmed = true;
                 }
                 seg.last = Some((time, lateness));
                 return;
             }
-            let merged = self.segments.pop_back().expect("last segment exists");
-            self.segments[prev].end = merged.end;
-            self.counters.late_frames += merged.behind;
+            prev.end = seg.end;
+            self.counters.late_frames += seg.behind;
+            self.segments.pop_back();
         }
-        if self.head.is_none() || self.segments.len() != 1 {
+        let Some(head) = self.head.filter(|_| self.segments.len() == 1) else {
             return;
-        }
-        let lateness = time - self.time_of(0, pos);
+        };
+        let lateness = time - time_at_head(head);
         if lateness > timeline.ticks_of(PAUSE_THRESHOLD) {
             self.split(pos, time, Some(lateness));
             return;
@@ -444,7 +435,7 @@ impl<R> Stream<R> {
         self.window_max = f64::NEG_INFINITY;
     }
 
-    pub fn skip(&mut self, frames: usize) {
+    pub(crate) fn skip(&mut self, frames: usize) {
         let step = self.rate_hz / f64::from(self.timeline.rate);
         if let Some(head) = &mut self.head {
             advance(head, frames, step);
@@ -454,7 +445,7 @@ impl<R> Stream<R> {
     }
 
     /// 渲染时间线帧 `[n0, n0 + block)` 的贡献到 `out`，返回是否可能非零。
-    pub fn render(&mut self, n0: i64) -> bool {
+    pub(crate) fn render(&mut self, n0: i64) -> bool {
         let timeline = self.timeline;
         let block = timeline.block;
         self.out.fill(0.0);
@@ -465,18 +456,21 @@ impl<R> Stream<R> {
         let mut j = 0;
         while j < block {
             let next = usize::from(self.head.is_some());
-            let switch = self.segments.get(next).filter(|s| s.confirmed).map(|s| {
-                let at = (s.anchor + guard - timeline.time(n0)) / timeline.ticks_per_frame;
-                at.ceil().max(j as f64)
-            });
-            let until = switch.map_or(block, |at| (at as usize).min(block));
+            let Some(seg) = self.segments.get(next).filter(|s| s.confirmed) else {
+                audible |= self.render_span(j..block, None, step);
+                break;
+            };
+            let (start, anchor) = (seg.start, seg.anchor);
+            let at = (anchor + guard - timeline.time(n0)) / timeline.ticks_per_frame;
+            let switch = at.ceil().max(j as f64);
+            let until = (switch as usize).min(block);
             if j < until {
-                audible |= self.render_span(j..until, switch, step);
+                audible |= self.render_span(j..until, Some(switch), step);
             }
             if until == block {
                 break;
             }
-            self.switch(n0, until, step);
+            self.switch(n0, until, step, start, anchor);
             j = until;
         }
         if let Some(head) = &mut self.head {
@@ -496,16 +490,15 @@ impl<R> Stream<R> {
         audible
     }
 
-    fn switch(&mut self, n0: i64, j: usize, step: f64) {
+    fn switch(&mut self, n0: i64, j: usize, step: f64, start: u64, anchor: f64) {
         let timeline = self.timeline;
         if self.head.is_some() {
             self.segments.pop_front();
             self.counters.reanchors += 1;
         }
         let rate = self.rate_per_tick();
-        let seg = &self.segments[0];
-        let at = seg.start as f64 + (timeline.time(n0 + j as i64) - seg.anchor) * rate;
-        let skipped = at - (seg.start + self.half as u64) as f64;
+        let at = start as f64 + (timeline.time(n0 + j as i64) - anchor) * rate;
+        let skipped = at - (start + self.half as u64) as f64;
         if self.started && skipped > 1.0 {
             self.counters.late_frames += skipped as u64;
         }
@@ -523,16 +516,18 @@ impl<R> Stream<R> {
     }
 
     // 下一段可能在本块之后接管，当前段也须提前淡出。
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "render 将 frames 限定在当前块内，gains 长度为一个块"
+    )]
     fn render_span(&mut self, frames: std::ops::Range<usize>, cut: Option<f64>, step: f64) -> bool {
         let timeline = self.timeline;
-        let Some(head) = self.head else {
-            return false;
-        };
-        let Some(data_end) = self.data_end else {
+        let (Some(head), Some(data_end), Some(seg)) =
+            (self.head, self.data_end, self.segments.front())
+        else {
             return false;
         };
         let half = self.half as f64;
-        let seg = self.segments[0];
         let base = head.int;
         let rel = |p: u64| (p as i64 - base) as f64;
         // 暂停未确认时按抖动处理，读头可越过待定分界。
@@ -601,6 +596,10 @@ impl<R> Stream<R> {
         audible
     }
 
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "run 是当前块的非空子区间，每个输出声道和 gains 均为一个块"
+    )]
     fn render_run(&mut self, run: std::ops::Range<usize>, head: Head, step: f64) -> bool {
         let block = self.timeline.block;
         let x0 = head.frac + run.start as f64 * step;
@@ -628,9 +627,9 @@ impl<R> Stream<R> {
             },
             run.len(),
         );
-        for c in 0..outputs {
-            let out = &mut self.out[c * block..][run.clone()];
-            for (y, &g) in out.iter_mut().zip(&self.gains[run.clone()]) {
+        let gains = &self.gains[run.clone()];
+        for channel in self.out.chunks_exact_mut(block) {
+            for (y, &g) in channel[run.clone()].iter_mut().zip(gains) {
                 if g < 1.0 {
                     *y *= g;
                 }
@@ -639,6 +638,10 @@ impl<R> Stream<R> {
         true
     }
 
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "输入按环尾截断，输出窗口已按最大步长与插值核长度预分配"
+    )]
     fn fill_window(&mut self, first: u64, len: usize) {
         let channels = self.info.format.channels();
         let mut done = 0;

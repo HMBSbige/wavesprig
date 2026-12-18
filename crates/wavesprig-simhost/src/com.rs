@@ -12,7 +12,9 @@ use std::{
 use wavesprig_core::EndpointId;
 use windows::{
     Win32::{
-        Foundation::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, PROPERTYKEY, S_OK},
+        Foundation::{
+            E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, E_UNEXPECTED, PROPERTYKEY, S_OK,
+        },
         Media::Audio::{
             Apo::{IAudioMediaType, IAudioMediaType_Impl, UNCOMPRESSEDAUDIOFORMAT},
             DEVICE_STATE, DEVICE_STATE_ACTIVE, IMMDevice, IMMDevice_Impl, IMMDeviceCollection,
@@ -113,11 +115,11 @@ impl Outer {
         unsafe { &*self.0.as_raw().cast() }
     }
 
-    pub(crate) fn set_inner(&self, inner: IUnknown) {
+    pub(crate) fn set_inner(&self, inner: IUnknown) -> Result<()> {
         self.object()
             .inner
             .set(inner)
-            .expect("inner object can only be set once");
+            .map_err(|_| E_UNEXPECTED.into())
     }
 
     pub fn inner(&self) -> Option<&IUnknown> {
@@ -272,7 +274,7 @@ impl IServiceProvider_Impl for ServiceProvider_Impl {
         &self,
         _service: *const GUID,
         _iid: *const GUID,
-        out: *mut *mut core::ffi::c_void,
+        out: *mut *mut c_void,
     ) -> Result<()> {
         if !out.is_null() {
             // SAFETY: 非空且可写。
@@ -343,7 +345,7 @@ impl IAudioMediaType_Impl for MediaType_Impl {
         let other = other.ok()?;
         let mut format = UNCOMPRESSEDAUDIOFORMAT::default();
         // SAFETY: 接口有效，输出缓冲有效。
-        unsafe { other.GetUncompressedAudioFormat(&mut format) }?;
+        unsafe { other.GetUncompressedAudioFormat(&raw mut format) }?;
         let same = format.guidFormatType == self.format.guidFormatType
             && format.dwSamplesPerFrame == self.format.dwSamplesPerFrame
             && format.dwBytesPerSampleContainer == self.format.dwBytesPerSampleContainer

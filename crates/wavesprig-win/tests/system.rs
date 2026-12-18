@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use std::fs::{self, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};

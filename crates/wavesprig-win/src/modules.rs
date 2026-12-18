@@ -24,7 +24,7 @@ fn mapped_as_image(path: &Path) -> io::Result<bool> {
     match opened {
         Ok(_) => Ok(false),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) => Ok(true),
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0.cast_signed()) => Ok(true),
         Err(e) => Err(e),
     }
 }

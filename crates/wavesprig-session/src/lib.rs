@@ -123,12 +123,11 @@ impl<T> Mailbox<T> {
         if !self.ready.swap(false, Ordering::Acquire) {
             return None;
         }
-        match self.slot.try_lock() {
-            Ok(mut slot) => slot.take(),
-            Err(_) => {
-                self.ready.store(true, Ordering::Release);
-                None
-            }
+        if let Ok(mut slot) = self.slot.try_lock() {
+            slot.take()
+        } else {
+            self.ready.store(true, Ordering::Release);
+            None
         }
     }
 }
@@ -189,7 +188,7 @@ impl Session {
         if !SAMPLE_RATES.contains(&config.sample_rate) {
             return Err(StartError::SampleRate(config.sample_rate));
         }
-        let timer = os::Timer::new().map_err(|e| StartError::Os(port_error("create timer", e)))?;
+        let timer = os::Timer::new().map_err(|e| StartError::Os(port_error("create timer", &e)))?;
         let route = match &config.settings {
             SettingsSource::Fixed(route) => *route,
             SettingsSource::File(_) => RouteSettings::default(),
@@ -198,7 +197,7 @@ impl Session {
             sample_rate: config.sample_rate,
             frequency: qpc_frequency(),
             stopping: AtomicBool::new(false),
-            stop: os::Event::new().map_err(|e| StartError::Os(port_error("create event", e)))?,
+            stop: os::Event::new().map_err(|e| StartError::Os(port_error("create event", &e)))?,
             gain: SharedGain::default(),
             target: Mailbox::default(),
             scope: Scope::new(&config.scope),
@@ -229,7 +228,7 @@ impl Session {
             thread::Builder::new()
                 .name("wavesprig-session-capture".into())
                 .spawn(move || {
-                    capture::run(&shared, timer, sink);
+                    capture::run(&shared, &timer, sink);
                     let _ = control_tx.send(Message::Stop);
                 })
                 .map_err(spawn_error)?,

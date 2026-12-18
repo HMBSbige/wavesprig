@@ -29,7 +29,7 @@ fn sid_to_string(sid: PSID) -> windows::core::Result<String> {
     let mut text = PWSTR::null();
     // SAFETY: sid 有效；输出字符串由 LocalFree 释放。
     unsafe {
-        ConvertSidToStringSidW(sid, &mut text)?;
+        ConvertSidToStringSidW(sid, &raw mut text)?;
         let _allocation = Owned::new(HLOCAL(text.0.cast()));
         Ok(text.to_string()?)
     }
@@ -39,7 +39,7 @@ pub fn current_user_sid() -> windows::core::Result<String> {
     let token = crate::process::process_token()?;
     let mut needed = 0;
     // SAFETY: 先以空缓冲区查询所需大小。
-    match unsafe { GetTokenInformation(*token, TokenUser, None, 0, &mut needed) } {
+    match unsafe { GetTokenInformation(*token, TokenUser, None, 0, &raw mut needed) } {
         Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {}
         other => other?,
     }
@@ -51,7 +51,7 @@ pub fn current_user_sid() -> windows::core::Result<String> {
             TokenUser,
             Some(buffer.as_mut_ptr().cast()),
             needed,
-            &mut needed,
+            &raw mut needed,
         )?;
         sid_to_string((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid)
     }
@@ -76,7 +76,7 @@ pub fn validate_reader_sid(sid: &str) -> Result<(), ReaderSidError> {
     let mut raw = PSID::default();
     // SAFETY: 输入为以 NUL 结尾的宽字符串；输出 SID 由 LocalFree 释放。
     let canonical = unsafe {
-        ConvertStringSidToSidW(&HSTRING::from(sid), &mut raw)
+        ConvertStringSidToSidW(&HSTRING::from(sid), &raw mut raw)
             .map_err(|_| ReaderSidError::Malformed(sid.into()))?;
         let _allocation = Owned::new(HLOCAL(raw.0));
         if !IsValidSid(raw).as_bool() {
@@ -98,7 +98,7 @@ pub fn validate_reader_sid(sid: &str) -> Result<(), ReaderSidError> {
         &format!(r"{PROFILE_LIST}\{sid}"),
         KEY_QUERY_VALUE,
     )
-    .map_err(|e| ReaderSidError::Registry(port_error(PROFILE_LIST, e)))?;
+    .map_err(|e| ReaderSidError::Registry(port_error(PROFILE_LIST, &e)))?;
     profile
         .map(drop)
         .ok_or_else(|| ReaderSidError::NoLocalProfile(sid.into()))
@@ -128,7 +128,7 @@ pub fn run_elevated<S: AsRef<str>>(
         ..Default::default()
     };
     // SAFETY: info 及其引用的字符串在调用期间有效；结构大小已填写。
-    match unsafe { ShellExecuteExW(&mut info) } {
+    match unsafe { ShellExecuteExW(&raw mut info) } {
         Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ok(ElevatedExit::Cancelled),
         other => other?,
     }
@@ -140,7 +140,7 @@ pub fn run_elevated<S: AsRef<str>>(
             return Err(windows::core::Error::from_thread());
         }
         let mut code = 0;
-        GetExitCodeProcess(*process, &mut code)?;
+        GetExitCodeProcess(*process, &raw mut code)?;
         Ok(ElevatedExit::Exited { pid, code })
     }
 }
@@ -192,7 +192,7 @@ mod tests {
         let mut count = 0;
         // SAFETY: 输入以 NUL 结尾；返回的数组由 LocalFree 释放。
         unsafe {
-            let argv = CommandLineToArgvW(&line, &mut count);
+            let argv = CommandLineToArgvW(&line, &raw mut count);
             assert!(!argv.is_null());
             let _allocation = Owned::new(HLOCAL(argv.cast()));
             (1..count as usize)

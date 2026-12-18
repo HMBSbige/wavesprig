@@ -94,8 +94,7 @@ fn parse_mask(text: &str) -> Result<u32, String> {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match run(cli) {
+    match run(&Cli::parse()) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
@@ -105,12 +104,12 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
+fn run(cli: &Cli) -> Result<bool, Box<dyn std::error::Error>> {
     // SAFETY: 本线程初始化为 MTA，与 audiodg 相同；进程结束前不反初始化。
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
     let dll = match &cli.dll {
-        Some(dll) => dll.clone(),
-        None => find_built_dll(&std::env::current_exe()?).ok_or_else(|| {
+        Some(dll) => dll,
+        None => &find_built_dll(&std::env::current_exe()?).ok_or_else(|| {
             format!("cannot find {APO_DLL_NAME}; run cargo build -p wavesprig-apo or pass --dll")
         })?,
     };
@@ -118,7 +117,7 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         Some(endpoint) => endpoint,
         None => EndpointId::from_u128(GUID::new()?.to_u128()),
     };
-    let report = engine::run(&cli, &dll, endpoint)?;
+    let report = engine::run(cli, dll, endpoint)?;
     if cli.json {
         println!("{}", serde_json::to_string(&report)?);
     } else {

@@ -40,7 +40,7 @@ impl Limiter {
             ceiling: sanitize_ceiling(ceiling),
             enabled: true,
             release: (-1.0 / (RELEASE_SECONDS * rate)).exp(),
-            delay: vec![0.0; lookahead * channels].into_boxed_slice(),
+            delay: vec![0.0; lookahead.strict_mul(channels)].into_boxed_slice(),
             queue: VecDeque::with_capacity(lookahead + 1),
             frame: 0,
             envelope: 1.0,
@@ -69,9 +69,13 @@ impl Limiter {
     pub fn process(&mut self, block: &mut [f32], frames: usize) {
         assert_eq!(
             block.len(),
-            frames * self.channels,
+            frames.strict_mul(self.channels),
             "block size does not match channel count"
         );
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "已核对块长，延迟槽位 pos 始终小于 lookahead"
+        )]
         for j in 0..frames {
             let mut peak = 0.0_f32;
             for c in 0..self.channels {
@@ -98,6 +102,10 @@ impl Limiter {
         }
     }
 
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "读取队首前已入队，pos 对非零的 smooth 长度取余"
+    )]
     fn next_gain(&mut self, required: f32) -> f32 {
         // 先移除过期帧，保证即使增益严格递增也只需 lookahead + 1 个位置。
         let oldest = self.frame.saturating_sub(self.lookahead as u64);
@@ -248,7 +256,9 @@ mod tests {
         limiter.process(&mut tail, 200);
         let start = limiter.latency() - 4;
         assert_eq!(&tail[start..start + 4], &[0.0, 0.0, 0.0, 0.5]);
-        assert!(tail[start + 4..].iter().all(|&x| x == 0.5));
+        for &sample in &tail[start + 4..] {
+            assert_eq!(sample, 0.5);
+        }
     }
 
     #[test]

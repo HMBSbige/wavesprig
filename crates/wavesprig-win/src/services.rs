@@ -11,7 +11,7 @@ use wavesprig_deploy::ports::{
     ServiceState, ServiceStep,
 };
 use windows::Win32::Foundation::{
-    ERROR_MORE_DATA, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
+    E_UNEXPECTED, ERROR_MORE_DATA, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
     ERROR_SERVICE_NOT_ACTIVE, WIN32_ERROR,
 };
 use windows::Win32::System::Services::{
@@ -151,7 +151,7 @@ fn ensure_running(
                 let exit = observed.exit_code;
                 return Err(
                     PortError::other(format!("stopped after starting, exit code {exit}"))
-                        .with_code(WIN32_ERROR(exit).to_hresult().0 as u32),
+                        .with_code(WIN32_ERROR(exit).to_hresult().0.cast_unsigned()),
                 );
             }
             Phase::Stopped => match service.start() {
@@ -238,7 +238,7 @@ impl ServiceHandle {
                     (&raw mut status).cast(),
                     size_of::<SERVICE_STATUS_PROCESS>(),
                 )),
-                &mut needed,
+                &raw mut needed,
             )?;
         }
         Ok(status)
@@ -250,7 +250,14 @@ impl ServiceHandle {
         let mut count = 0;
         // SAFETY: 先以空缓冲区查询所需大小。
         match unsafe {
-            EnumDependentServicesW(*self.0, SERVICE_ACTIVE, None, 0, &mut needed, &mut count)
+            EnumDependentServicesW(
+                *self.0,
+                SERVICE_ACTIVE,
+                None,
+                0,
+                &raw mut needed,
+                &raw mut count,
+            )
         } {
             Ok(()) => return Ok(Vec::new()),
             Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() => {}
@@ -264,11 +271,13 @@ impl ServiceHandle {
                 *self.0,
                 SERVICE_ACTIVE,
                 Some(buffer.as_mut_ptr()),
-                (entries * size_of::<ENUM_SERVICE_STATUSW>()) as u32,
-                &mut needed,
-                &mut count,
+                needed,
+                &raw mut needed,
+                &raw mut count,
             )?;
-            buffer[..count as usize]
+            buffer
+                .get(..count as usize)
+                .ok_or(E_UNEXPECTED)?
                 .iter()
                 .map(|s| s.lpServiceName.to_string().map_err(Into::into))
                 .collect()
@@ -276,7 +285,7 @@ impl ServiceHandle {
     }
 }
 
-fn refusal(request: &str, e: windows::core::Error) -> Refusal {
+fn refusal(request: &str, e: &windows::core::Error) -> Refusal {
     match e.code() {
         c if c == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => Refusal::NotActive,
         c if c == ERROR_SERVICE_ALREADY_RUNNING.to_hresult() => Refusal::AlreadyRunning,
@@ -287,7 +296,7 @@ fn refusal(request: &str, e: windows::core::Error) -> Refusal {
 
 impl Service for ServiceHandle {
     fn query(&self) -> Result<Observed, PortError> {
-        let status = self.status().map_err(|e| port_error("query status", e))?;
+        let status = self.status().map_err(|e| port_error("query status", &e))?;
         let phase = match status.dwCurrentState {
             SERVICE_STOPPED => Phase::Stopped,
             SERVICE_START_PENDING => Phase::StartPending,
@@ -313,20 +322,20 @@ impl Service for ServiceHandle {
     fn stop(&self) -> Result<(), Refusal> {
         let mut status = SERVICE_STATUS::default();
         // SAFETY: 句柄具有 SERVICE_STOP 权限；status 为有效输出缓冲区。
-        unsafe { ControlService(*self.0, SERVICE_CONTROL_STOP, &mut status) }
-            .map_err(|e| refusal("stop", e))
+        unsafe { ControlService(*self.0, SERVICE_CONTROL_STOP, &raw mut status) }
+            .map_err(|e| refusal("stop", &e))
     }
 
     fn start(&self) -> Result<(), Refusal> {
         // SAFETY: 句柄具有 SERVICE_START 权限，不传启动参数。
-        unsafe { StartServiceW(*self.0, None) }.map_err(|e| refusal("start", e))
+        unsafe { StartServiceW(*self.0, None) }.map_err(|e| refusal("start", &e))
     }
 }
 
 fn open_manager() -> Result<Owned<SC_HANDLE>, PortError> {
     // SAFETY: 默认数据库，只申请连接权限；成功返回独占句柄。
     unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT).map(|h| Owned::new(h)) }
-        .map_err(|e| port_error("connect to the service manager", e))
+        .map_err(|e| port_error("connect to the service manager", &e))
 }
 
 fn open_service(
@@ -338,7 +347,7 @@ fn open_service(
     unsafe {
         OpenServiceW(**manager, &HSTRING::from(name), access).map(|h| ServiceHandle(Owned::new(h)))
     }
-    .map_err(|e| port_error(format_args!("open {name}"), e))
+    .map_err(|e| port_error(format_args!("open {name}"), &e))
 }
 
 impl AudioService for AudioServiceControl {
@@ -347,7 +356,7 @@ impl AudioService for AudioServiceControl {
         let audio = open_service(&manager, AUDIO_SERVICE, SERVICE_QUERY_STATUS)?;
         let status = audio
             .status()
-            .map_err(|e| port_error("query AudioSrv", e))?;
+            .map_err(|e| port_error("query AudioSrv", &e))?;
         Ok((status.dwProcessId != 0).then_some(status.dwProcessId))
     }
 }
@@ -363,7 +372,7 @@ impl ServiceControl for AudioServiceControl {
         )?;
         let dependents: Vec<(String, ServiceHandle)> = audio
             .active_dependents()
-            .map_err(|e| port_error("enumerate AudioSrv dependents", e))?
+            .map_err(|e| port_error("enumerate AudioSrv dependents", &e))?
             .into_iter()
             .map(|name| {
                 let handle = open_service(&manager, &name, ACCESS)?;
@@ -539,6 +548,8 @@ mod tests {
 
     #[test]
     fn restarts_dependents_around_the_audio_service() {
+        use ServiceState::Running;
+
         let (clock, log) = (FakeClock::new(), RefCell::default());
         let audio = FakeService::new("AudioSrv", &clock, &log);
         let a = FakeService {
@@ -563,7 +574,6 @@ mod tests {
                 "start A"
             ]
         );
-        use ServiceState::Running;
         assert_eq!(
             report.final_states,
             states(&[("AudioSrv", Running), ("A", Running), ("B", Running)])

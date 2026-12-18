@@ -19,6 +19,7 @@ impl Qpc {
         self.0
     }
 
+    #[must_use]
     pub const fn saturating_sub(self, earlier: Self) -> Self {
         Self(self.0.saturating_sub(earlier.0))
     }

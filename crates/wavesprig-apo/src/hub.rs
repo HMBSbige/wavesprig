@@ -23,7 +23,7 @@ pub(crate) struct Hub {
 }
 
 impl Hub {
-    pub fn acquire(endpoint: EndpointId) -> std::result::Result<Arc<Self>, ShmError> {
+    pub(crate) fn acquire(endpoint: EndpointId) -> std::result::Result<Arc<Self>, ShmError> {
         let mut hubs = HUBS.lock().unwrap_or_else(PoisonError::into_inner);
         hubs.retain(|hub| hub.strong_count() > 0);
         if let Some(hub) = hubs
@@ -48,7 +48,7 @@ impl Hub {
     }
 
     /// 实时路径会写头部诊断，须先锁定。
-    pub fn lock_header(&self) -> Result<()> {
+    pub(crate) fn lock_header(&self) -> Result<()> {
         let mut header = self.header.lock().unwrap_or_else(PoisonError::into_inner);
         if header.is_none() {
             if fault::hit(Fault::HeaderLock) {
@@ -59,7 +59,7 @@ impl Hub {
         Ok(())
     }
 
-    pub fn open_stream(
+    pub(crate) fn open_stream(
         &self,
         format: StreamFormat,
         now: Qpc,
@@ -67,7 +67,7 @@ impl Hub {
         self.writer.open_stream(format, now, is_process_alive)
     }
 
-    pub fn lock_stream(&self, stream: &StreamWriter) -> Result<[MemoryLock; 2]> {
+    pub(crate) fn lock_stream(&self, stream: &StreamWriter) -> Result<[MemoryLock; 2]> {
         if fault::hit(Fault::StreamLock) {
             return Err(Error::from_hresult(E_FAIL));
         }
@@ -75,7 +75,7 @@ impl Hub {
         Ok([metadata?, ring?])
     }
 
-    pub fn record(&self, code: FailureCode, hresult: HRESULT, qpc: Qpc) {
+    pub(crate) fn record(&self, code: FailureCode, hresult: HRESULT, qpc: Qpc) {
         self.writer.record_failure(Failure {
             code,
             hresult: hresult.0,
@@ -83,7 +83,7 @@ impl Hub {
         });
     }
 
-    pub fn reject(&self, code: FailureCode, qpc: Qpc) {
+    pub(crate) fn reject(&self, code: FailureCode, qpc: Qpc) {
         self.writer.reject_stream(Failure {
             code,
             hresult: 0,

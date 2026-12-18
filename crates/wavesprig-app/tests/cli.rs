@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use std::process::Command;
 
 use object::LittleEndian as LE;

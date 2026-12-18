@@ -7,7 +7,9 @@ pub(crate) enum Fault {
     StreamLock,
     InstanceLock,
     ModuleLock,
+    #[cfg(test)]
     TapPanic,
+    #[cfg(test)]
     OpenPanic,
 }
 

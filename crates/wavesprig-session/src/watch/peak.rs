@@ -5,7 +5,8 @@ const BUCKETS: u64 = 5;
 pub(super) struct RecentPeak([(u64, f32); BUCKETS as usize]);
 
 impl RecentPeak {
-    pub fn add(&mut self, bucket: u64, peak: f32) {
+    pub(super) fn add(&mut self, bucket: u64, peak: f32) {
+        #[expect(clippy::indexing_slicing, reason = "桶号按固定数组长度 BUCKETS 取余")]
         let slot = &mut self.0[(bucket % BUCKETS) as usize];
         if slot.0 != bucket {
             *slot = (bucket, 0.0);
@@ -13,7 +14,7 @@ impl RecentPeak {
         slot.1 = slot.1.max(peak);
     }
 
-    pub fn get(&self, now: u64) -> f32 {
+    pub(super) fn get(&self, now: u64) -> f32 {
         self.0
             .iter()
             .filter(|&&(bucket, _)| now.saturating_sub(bucket) < BUCKETS)

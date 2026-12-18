@@ -126,14 +126,13 @@ impl SessionStatus {
         match &engine.hub {
             HubState::Receiving => Phase::Receiving,
             HubState::Idle if engine.unselected_receiving > 0 => Phase::OutOfScope,
-            HubState::Idle => Phase::Waiting,
             HubState::Failed { reason, .. } => Phase::Error(SessionError::Hub(reason.clone())),
             HubState::WaitingForHub { .. } if self.endpoint.is_none() => Phase::NoEndpoint,
             HubState::WaitingForHub {
                 reason: SourceError::Missing,
                 ..
             } if self.deployed == Some(false) => Phase::NotEnabled,
-            HubState::WaitingForHub { .. } => Phase::Waiting,
+            HubState::Idle | HubState::WaitingForHub { .. } => Phase::Waiting,
         }
     }
 }

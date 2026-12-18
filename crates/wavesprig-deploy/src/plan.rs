@@ -302,12 +302,10 @@ pub fn plan_disable(
 
 /// 先写回原有效果、后删除，原有效果在任何中间状态都不会从链中消失；新建的组合列表先于为它补的处理模式删除。
 fn restore(snapshot: &FxSnapshot, record: &EndpointRecord) -> Vec<EffectChange> {
-    let order = |key: &PropertyKey| RESTORE_ORDER.iter().position(|k| k == key);
-    let mut keys: Vec<_> = record.original.keys().collect();
-    keys.sort_by_key(|key| (order(key).unwrap_or(usize::MAX), **key));
-    keys.into_iter()
-        .filter_map(|key| {
-            let original = &record.original[key];
+    let mut changes: Vec<_> = record
+        .original
+        .iter()
+        .filter_map(|(key, original)| {
             let current = snapshot.get(key);
             (current != original.as_ref()).then(|| EffectChange {
                 key: *key,
@@ -315,7 +313,10 @@ fn restore(snapshot: &FxSnapshot, record: &EndpointRecord) -> Vec<EffectChange> 
                 new: original.clone(),
             })
         })
-        .collect()
+        .collect();
+    let order = |key: &PropertyKey| RESTORE_ORDER.iter().position(|k| k == key);
+    changes.sort_unstable_by_key(|c| (order(&c.key).unwrap_or(usize::MAX), c.key));
+    changes
 }
 
 const RESTORE_ORDER: [PropertyKey; 4] = [LFX, SFX, COMPOSITE_SFX, SFX_MODES];
@@ -450,15 +451,14 @@ impl<'a> Layout<'a> {
         let mut errors = Vec::new();
         let mut single = |key: PropertyKey| {
             let value = snapshot.get(&key)?;
-            match value.as_str().and_then(parse_clsid) {
-                Some(id) => Some(id),
-                None => {
-                    errors.push(Reason::UnrecognizedValue {
-                        key,
-                        kind: value.kind(),
-                    });
-                    None
-                }
+            if let Some(id) = value.as_str().and_then(parse_clsid) {
+                Some(id)
+            } else {
+                errors.push(Reason::UnrecognizedValue {
+                    key,
+                    kind: value.kind(),
+                });
+                None
             }
         };
         let lfx = single(LFX);
@@ -467,18 +467,17 @@ impl<'a> Layout<'a> {
 
         let mut list = |key: PropertyKey, clsids: bool| {
             let value = snapshot.get(&key)?;
-            match value
+            if let Some(list) = value
                 .as_multi()
                 .filter(|l| !clsids || l.iter().all(|t| parse_clsid(t).is_some()))
             {
-                Some(list) => Some(list),
-                None => {
-                    errors.push(Reason::UnrecognizedValue {
-                        key,
-                        kind: value.kind(),
-                    });
-                    None
-                }
+                Some(list)
+            } else {
+                errors.push(Reason::UnrecognizedValue {
+                    key,
+                    kind: value.kind(),
+                });
+                None
             }
         };
         let composite_sfx = list(COMPOSITE_SFX, true);
@@ -530,7 +529,7 @@ impl<'a> Layout<'a> {
                 key,
                 old: snapshot.get(&key).cloned(),
                 new: Some(new),
-            })
+            });
         };
         // 处理模式必须先于新列表写入。
         let modes = self.modes.unwrap_or_default();

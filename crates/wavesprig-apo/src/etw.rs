@@ -44,7 +44,7 @@ pub(crate) fn write(
     if *handle == 0 {
         let mut registered = REGHANDLE::default();
         // SAFETY: GUID 与输出指针有效；不注册回调。
-        if unsafe { EventRegister(&PROVIDER_ID, None, None, &mut registered) } != 0 {
+        if unsafe { EventRegister(&PROVIDER_ID, None, None, &raw mut registered) } != 0 {
             return;
         }
         *handle = registered.0;
@@ -67,7 +67,15 @@ pub(crate) fn write(
         ..Default::default()
     };
     // SAFETY: 描述符指向的缓冲在调用期间有效；写入失败（如缓冲满）只丢这一条。
-    unsafe { EventWriteTransfer(REGHANDLE(*handle), &header, None, None, Some(&descriptors)) };
+    unsafe {
+        EventWriteTransfer(
+            REGHANDLE(*handle),
+            &raw const header,
+            None,
+            None,
+            Some(&descriptors),
+        )
+    };
 }
 
 pub(crate) fn unregister() {
@@ -104,6 +112,10 @@ fn sized(fill: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     let mut meta = vec![0; 2];
     fill(&mut meta);
     let len = u16::try_from(meta.len()).unwrap_or(u16::MAX);
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "已预留两字节长度字段，两个填充函数只追加数据"
+    )]
     meta[..2].copy_from_slice(&len.to_le_bytes());
     meta
 }

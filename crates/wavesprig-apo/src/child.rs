@@ -71,14 +71,14 @@ pub(crate) struct Child {
 impl Child {
     /// # Safety
     /// `controller` 在子 APO 存活期间有效且创建时吸收 AddRef/Release。
-    pub unsafe fn create(
+    pub(crate) unsafe fn create(
         machine: &Machine,
         clsid: GUID,
         controller: &IUnknown,
     ) -> Result<Self, Unavailable> {
         // SAFETY: 聚合时只请求 IUnknown。
         let registered: windows::core::Result<IUnknown> =
-            unsafe { CoCreateInstance(&clsid, controller, CLSCTX_INPROC_SERVER) };
+            unsafe { CoCreateInstance(&raw const clsid, controller, CLSCTX_INPROC_SERVER) };
         match registered {
             Ok(inner) => Self::adopt(clsid, inner, Origin::Registered, None),
             // SAFETY: 由调用方保证。
@@ -94,7 +94,7 @@ impl Child {
 
     /// # Safety
     /// 同 [`Child::create`]。
-    pub unsafe fn load(
+    pub(crate) unsafe fn load(
         machine: &Machine,
         clsid: GUID,
         controller: &IUnknown,
@@ -208,7 +208,8 @@ impl ModuleUse {
         let mut factory = ptr::null_mut();
         // SAFETY: 参数有效；成功时得到一个引用。
         let factory = unsafe {
-            (self.get_class_object)(&clsid, &IClassFactory::IID, &mut factory).ok()?;
+            (self.get_class_object)(&raw const clsid, &IClassFactory::IID, &raw mut factory)
+                .ok()?;
             IClassFactory::from_raw(factory)
         };
         // SAFETY: 聚合时只请求 IUnknown。

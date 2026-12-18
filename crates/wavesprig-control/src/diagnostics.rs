@@ -64,6 +64,10 @@ fn replace_ignore_case(text: &str, needle: &str, replacement: &str) -> String {
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = 0;
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "Redactor 只保留非空查找串，origin 与 folded 逐字节对应，匹配首尾都在表内"
+    )]
     for (at, _) in folded.match_indices(&needle) {
         // 一个字符折叠成多个时，相邻匹配可能落在同一个原字符上。
         out.push_str(&text[rest..origin[at].start.max(rest)]);
@@ -101,12 +105,8 @@ fn redact_sids(text: &str) -> String {
     out
 }
 
-fn to_json(value: impl Serialize) -> Value {
-    serde_json::to_value(value).expect("report values serialize")
-}
-
-fn describe(value: impl Serialize) -> String {
-    match to_json(value) {
+fn describe(value: impl Serialize) -> serde_json::Result<String> {
+    Ok(match serde_json::to_value(value)? {
         Value::String(id) => id,
         Value::Object(mut map) => match map.remove("kind") {
             Some(Value::String(kind)) if map.is_empty() => kind,
@@ -118,7 +118,7 @@ fn describe(value: impl Serialize) -> String {
             None => Value::Object(map).to_string(),
         },
         other => other.to_string(),
-    }
+    })
 }
 
 fn failure_id(code: FailureCode) -> &'static str {
@@ -139,7 +139,7 @@ fn failure_json(code: FailureCode, hresult: i32) -> Value {
     json!({
         "code": code.to_raw(),
         "id": failure_id(code),
-        "hresult": format!("0x{:08X}", hresult as u32),
+        "hresult": format!("0x{:08X}", hresult.cast_unsigned()),
     })
 }
 
@@ -244,14 +244,14 @@ fn json_report(snapshot: &Snapshot, redactor: &Redactor) -> Value {
         "endpoints": snapshot.endpoints.iter().map(endpoint_json).collect::<Vec<_>>(),
         "last_task": snapshot.task,
         "settings": {
-            "path": snapshot.settings.path,
+            "path": snapshot.settings.path.to_string_lossy(),
             "problem": snapshot.settings.problem,
             "content": snapshot.settings.current,
         },
         "obs": {
             "installs": obs.installs.iter().map(|i| json!({
                 "source": i.source,
-                "path": i.path,
+                "path": i.path.to_string_lossy(),
                 "version": version(i),
                 "running": i.running,
             })).collect::<Vec<_>>(),
@@ -263,7 +263,7 @@ fn json_report(snapshot: &Snapshot, redactor: &Redactor) -> Value {
     value
 }
 
-fn text_report(snapshot: &Snapshot, redactor: &Redactor) -> String {
+fn text_report(snapshot: &Snapshot, redactor: &Redactor) -> serde_json::Result<String> {
     let mut t = String::new();
     let system = &snapshot.system;
     _ = writeln!(t, "WaveSprig {} diagnostics", env!("CARGO_PKG_VERSION"));
@@ -287,21 +287,26 @@ fn text_report(snapshot: &Snapshot, redactor: &Redactor) -> String {
     _ = writeln!(
         t,
         "Embedded APO signature: {}",
-        system
-            .apo_signature
-            .map_or_else(|| "unknown".into(), describe)
+        match system.apo_signature {
+            Some(signature) => describe(signature)?,
+            None => "unknown".into(),
+        }
     );
-    let component = describe(system.component);
+    let component = describe(system.component)?;
     match system.registered.as_slice() {
         [] => _ = writeln!(t, "Component: {component}"),
         paths => _ = writeln!(t, "Component: {} ({component})", paths.join(", ")),
     }
     if !system.install_refused.is_empty() {
-        let reasons: Vec<String> = system.install_refused.iter().map(describe).collect();
+        let reasons: Vec<String> = system
+            .install_refused
+            .iter()
+            .map(describe)
+            .collect::<Result<_, _>>()?;
         _ = writeln!(t, "Install refused: {}", reasons.join("; "));
     }
     if let Some(pending) = system.pending {
-        _ = writeln!(t, "Pending transaction: {}", describe(pending));
+        _ = writeln!(t, "Pending transaction: {}", describe(pending)?);
     }
     for error in &snapshot.inventory_errors {
         _ = writeln!(t, "Inventory error: {error}");
@@ -335,8 +340,8 @@ fn text_report(snapshot: &Snapshot, redactor: &Redactor) -> String {
                 chain.join(" → ")
             }
         );
-        _ = writeln!(t, "  Deployment: {}", describe(&e.deployment));
-        _ = writeln!(t, "  Health: {}", describe(health_json(&e.health)));
+        _ = writeln!(t, "  Deployment: {}", describe(&e.deployment)?);
+        _ = writeln!(t, "  Health: {}", describe(health_json(&e.health))?);
         if let Some(h) = &e.hub {
             _ = writeln!(
                 t,
@@ -349,7 +354,7 @@ fn text_report(snapshot: &Snapshot, redactor: &Redactor) -> String {
                     "  Last failure: {} (code {}, HRESULT 0x{:08X})",
                     failure_id(f.code),
                     f.code.to_raw(),
-                    f.hresult as u32
+                    f.hresult.cast_unsigned()
                 );
             }
         }
@@ -361,7 +366,7 @@ fn text_report(snapshot: &Snapshot, redactor: &Redactor) -> String {
         _ = writeln!(
             t,
             "  {} {} {}{}",
-            describe(i.source),
+            describe(i.source)?,
             version(i).as_deref().unwrap_or("(unknown version)"),
             i.path.display(),
             if i.running { " (running)" } else { "" }
@@ -376,14 +381,15 @@ fn text_report(snapshot: &Snapshot, redactor: &Redactor) -> String {
             PluginState::Current => "up to date",
         }
     );
-    redactor.apply(&t)
+    Ok(redactor.apply(&t))
 }
 
 pub(crate) fn export(snapshot: &Snapshot, dir: &Path) -> Result<ReportView, PortError> {
     let redactor = Redactor::from_env();
-    let text = text_report(snapshot, &redactor);
-    let json = serde_json::to_string_pretty(&json_report(snapshot, &redactor))
-        .expect("report values serialize");
+    let report_error = |e| PortError::other(format!("serialize diagnostics: {e}"));
+    let text = text_report(snapshot, &redactor).map_err(report_error)?;
+    let json =
+        serde_json::to_string_pretty(&json_report(snapshot, &redactor)).map_err(report_error)?;
     std::fs::create_dir_all(dir)
         .map_err(|e| io_error(format_args!("create {}", dir.display()), &e))?;
     let [y, mo, d, h, mi, s] = wavesprig_win::local_time();
@@ -418,8 +424,8 @@ mod tests {
     fn redacts_profile_user_and_account_sids() {
         let r = Redactor::new(Some(r"C:\Users\Alice"), Some("Alice"));
         for (user, text, expected) in [
-            ("Alice", "İ Alice K", "İ <user> K"),
-            ("Kara", "Kara", "<user>"),
+            ("Alice", "İ Alice \u{212A}", "İ <user> \u{212A}"),
+            ("Kara", "\u{212A}ara", "<user>"),
             ("ΝΙΚΟΣ", "Νικος, νικοσ", "<user>, <user>"),
             ("İpek", "i\u{307}pek", "<user>"),
             ("Strauß", "STRAUSS!", "<user>!"),
@@ -431,6 +437,22 @@ mod tests {
             r.apply(text),
             r"%USERPROFILE%\Music by <user>; <SID>, S-1-5-18, <SID>."
         );
+    }
+
+    #[test]
+    fn json_accepts_unpaired_surrogates_in_paths() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let snapshot = Snapshot {
+            settings: Arc::new(SettingsView {
+                path: OsString::from_wide(&[0xd800]).into(),
+                ..SettingsView::default()
+            }),
+            ..Snapshot::default()
+        };
+        let json = json_report(&snapshot, &Redactor::new(None, None));
+        assert_eq!(json["settings"]["path"], "\u{fffd}");
     }
 
     #[test]
@@ -485,7 +507,7 @@ mod tests {
             ..Snapshot::default()
         };
         let r = Redactor::new(Some(r"C:\Users\Alice"), Some("Alice"));
-        let text = text_report(&snapshot, &r);
+        let text = text_report(&snapshot, &r).unwrap();
         let json = json_report(&snapshot, &r);
         let json_text = json.to_string();
         for report in [&text, &json_text] {

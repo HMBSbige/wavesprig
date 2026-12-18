@@ -73,17 +73,17 @@ impl EffectStore for RegistryEffectStore {
             &self.render,
             KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE,
         )
-        .map_err(|e| port_error(context(), e))?
+        .map_err(|e| port_error(context(), &e))?
         else {
             return Ok(Vec::new());
         };
         let mut endpoints = Vec::new();
-        for name in root.keys().map_err(|e| port_error(context(), e))? {
+        for name in root.keys().map_err(|e| port_error(context(), &e))? {
             let Ok(endpoint) = name.parse::<EndpointId>() else {
                 continue;
             };
             let fx = open_optional(self.hive, &self.fx_path(endpoint), KEY_QUERY_VALUE)
-                .map_err(|e| port_error(context(), e))?;
+                .map_err(|e| port_error(context(), &e))?;
             if fx.is_some() {
                 endpoints.push(endpoint);
             }
@@ -95,7 +95,7 @@ impl EffectStore for RegistryEffectStore {
         let path = self.fx_path(endpoint);
         let context = || format!("read {path}");
         let Some(fx) = open_optional(self.hive, &path, KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS)
-            .map_err(|e| port_error(context(), e))?
+            .map_err(|e| port_error(context(), &e))?
         else {
             return Ok(FxSnapshot::default());
         };
@@ -105,12 +105,12 @@ impl EffectStore for RegistryEffectStore {
             &self.path(endpoint, "Properties"),
             KEY_QUERY_VALUE,
         )
-        .map_err(|e| port_error(context(), e))?
+        .map_err(|e| port_error(context(), &e))?
         {
-            disable_flag(&properties, &mut flags).map_err(|e| port_error(context(), e))?;
+            disable_flag(&properties, &mut flags).map_err(|e| port_error(context(), &e))?;
         }
-        sub_store_flags(&fx, 2, &mut flags).map_err(|e| port_error(context(), e))?;
-        let values = fx.values().map_err(|e| port_error(context(), e))?;
+        sub_store_flags(&fx, 2, &mut flags).map_err(|e| port_error(context(), &e))?;
+        let values = fx.values().map_err(|e| port_error(context(), &e))?;
         Ok(FxSnapshot::from_raw(
             &flags,
             values.map(|(name, value)| (name, value.ty().into(), value)),
@@ -121,13 +121,13 @@ impl EffectStore for RegistryEffectStore {
         let path = self.fx_path(endpoint);
         let context = || format!(r"read {path}\{key}");
         let Some(fx) = open_optional(self.hive, &path, KEY_QUERY_VALUE)
-            .map_err(|e| port_error(context(), e))?
+            .map_err(|e| port_error(context(), &e))?
         else {
             return Ok(None);
         };
         absent_as_none(fx.get_value(key.to_string()))
             .map(|value| value.as_ref().map(to_fx))
-            .map_err(|e| port_error(context(), e))
+            .map_err(|e| port_error(context(), &e))
     }
 
     fn write(
@@ -138,12 +138,12 @@ impl EffectStore for RegistryEffectStore {
     ) -> Result<(), PortError> {
         let path = self.fx_path(endpoint);
         let context = || format!(r"write {path}\{key}");
-        let fx = open(self.hive, &path, KEY_SET_VALUE).map_err(|e| port_error(context(), e))?;
+        let fx = open(self.hive, &path, KEY_SET_VALUE).map_err(|e| port_error(context(), &e))?;
         let name = key.to_string();
         match value {
             Some(value) => fx.set_bytes(name, Type::from(value.kind()), &value.to_raw()),
             None => absent_as_none(fx.remove_value(name)).map(drop),
         }
-        .map_err(|e| port_error(context(), e))
+        .map_err(|e| port_error(context(), &e))
     }
 }

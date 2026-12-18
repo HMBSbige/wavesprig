@@ -41,7 +41,11 @@ pub struct CommitError {
 
 impl fmt::Display for CommitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "committing memory failed: 0x{:08X}", self.hresult as u32)
+        write!(
+            f,
+            "committing memory failed: 0x{:08X}",
+            self.hresult.cast_unsigned()
+        )
     }
 }
 
@@ -52,7 +56,7 @@ impl std::error::Error for CommitError {}
 pub(crate) struct Write(());
 
 impl Write {
-    pub fn of(_: &dyn WritableMemory) -> Self {
+    pub(crate) fn of(_: &dyn WritableMemory) -> Self {
         Self(())
     }
 }
@@ -86,7 +90,7 @@ pub(crate) struct Mapped<M: ?Sized> {
 }
 
 impl<M: ?Sized + SharedMemory> Mapped<M> {
-    pub fn new(memory: Arc<M>) -> Result<Self, LayoutError> {
+    pub(crate) fn new(memory: Arc<M>) -> Result<Self, LayoutError> {
         let region = memory.region();
         if region.len() < HUB_SIZE {
             return Err(LayoutError::TooSmall { len: region.len() });
@@ -101,13 +105,13 @@ impl<M: ?Sized + SharedMemory> Mapped<M> {
         Ok(Self { metadata, memory })
     }
 
-    pub fn hub(&self) -> &Metadata {
+    pub(crate) fn hub(&self) -> &Metadata {
         // SAFETY: new 已确认长度、对齐和提交；memory 保活，元数据仅含原子整数。
         unsafe { self.metadata.as_ref() }
     }
 
     /// 仅在对应采样页已提交时可解引用。
-    pub fn ring(&self, slot: usize, samples: usize) -> NonNull<[Word32]> {
+    pub(crate) fn ring(&self, slot: usize, samples: usize) -> NonNull<[Word32]> {
         assert!(slot < STREAM_SLOTS && samples <= SAMPLES_PER_STREAM);
         let range = ring_range(slot, samples);
         // SAFETY: 范围位于长度不小于 HUB_SIZE 的区域内（见上面的断言与 `ring_range`）。
@@ -115,7 +119,7 @@ impl<M: ?Sized + SharedMemory> Mapped<M> {
         NonNull::slice_from_raw_parts(start.cast(), samples)
     }
 
-    pub fn memory(&self) -> &M {
+    pub(crate) fn memory(&self) -> &M {
         &self.memory
     }
 }

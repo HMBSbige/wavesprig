@@ -39,6 +39,10 @@ impl Plugin {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "Plugin::new 总在模块目录下追加 DLL 文件名，之后路径不变"
+    )]
     fn dir(&self) -> &Path {
         self.path.parent().expect("plugin has a module directory")
     }
@@ -156,7 +160,7 @@ fn detect() -> (Vec<ObsInstall>, Vec<PortError>) {
         |hive, view, path: &str, name: &str| match read_registry_string(hive, view, path, name) {
             Ok(value) => value.filter(|v| !v.is_empty()),
             Err(e) => {
-                problems.push(port_error(format!("read {path}"), e));
+                problems.push(port_error(format!("read {path}"), &e));
                 None
             }
         };
@@ -341,6 +345,6 @@ mod tests {
         let acf =
             "\"AppState\"\n{\n\t\"appid\"\t\t\"1905180\"\n\t\"installdir\"\t\t\"OBS Studio\"\n}";
         assert_eq!(vdf_values(acf, "installdir"), ["OBS Studio"]);
-        assert!(vdf_values("\"unterminated", "x").is_empty());
+        assert_eq!(vdf_values("\"unterminated", "x"), Vec::<String>::new());
     }
 }

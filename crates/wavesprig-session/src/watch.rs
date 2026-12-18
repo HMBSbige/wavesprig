@@ -138,7 +138,7 @@ pub(crate) type Connect =
 
 impl SessionSource for SessionScanner {
     fn scan(&mut self) -> Result<Snapshot, ScanError> {
-        SessionScanner::scan(self).map_err(|e| scan_error("enumerate audio sessions", e))
+        SessionScanner::scan(self).map_err(|e| scan_error("enumerate audio sessions", &e))
     }
 
     fn level(&self, id: SessionId) -> Option<f32> {
@@ -150,7 +150,7 @@ impl SessionSource for SessionScanner {
     }
 }
 
-fn scan_error(context: &str, error: windows::core::Error) -> ScanError {
+fn scan_error(context: &str, error: &windows::core::Error) -> ScanError {
     let invalidated = [
         AUDCLNT_E_DEVICE_INVALIDATED,
         AUDCLNT_E_SERVICE_NOT_RUNNING,
@@ -165,9 +165,9 @@ fn scan_error(context: &str, error: windows::core::Error) -> ScanError {
 }
 
 fn connect_scanner(endpoint: EndpointId, wake: Waker) -> Result<Box<dyn SessionSource>, ScanError> {
-    let endpoints = Endpoints::new().map_err(|e| scan_error("access audio endpoints", e))?;
+    let endpoints = Endpoints::new().map_err(|e| scan_error("access audio endpoints", &e))?;
     let scanner = SessionScanner::new(&endpoints, endpoint, move || wake())
-        .map_err(|e| scan_error("open audio sessions", e))?;
+        .map_err(|e| scan_error("open audio sessions", &e))?;
     Ok(Box::new(scanner))
 }
 
@@ -185,11 +185,11 @@ static SYSTEM: LazyLock<Arc<Registry>> = LazyLock::new(|| {
 });
 
 impl Registry {
-    pub fn system() -> Arc<Self> {
+    pub(crate) fn system() -> Arc<Self> {
         Arc::clone(&SYSTEM)
     }
 
-    pub fn new(connect: Arc<Connect>, confirmations: Option<PathBuf>) -> Self {
+    pub(crate) fn new(connect: Arc<Connect>, confirmations: Option<PathBuf>) -> Self {
         Self {
             observers: Mutex::default(),
             connect,
@@ -197,7 +197,7 @@ impl Registry {
         }
     }
 
-    pub fn acquire(&self, endpoint: EndpointId) -> Observer {
+    pub(crate) fn acquire(&self, endpoint: EndpointId) -> Observer {
         let mut observers = lock(&self.observers);
         if let Some(inner) = observers.get(&endpoint).and_then(Weak::upgrade) {
             return Observer(inner);
@@ -278,27 +278,23 @@ struct Inner {
 
 impl Inner {
     fn spawn(endpoint: EndpointId, connect: Arc<Connect>, confirmations: Option<PathBuf>) -> Self {
-        let wake = Event::new();
-        let failure = wake
-            .as_ref()
-            .err()
-            .map(|e| port_error("create event", e.clone()).to_string());
+        let wake = Event::new().map(Arc::new);
         let state = Arc::new(State {
             endpoint,
             observation: Mutex::new(Arc::new(Observation::empty(endpoint))),
             stop: AtomicBool::new(false),
-            wake: wake.ok().map(Arc::new),
+            wake: wake.as_ref().ok().cloned(),
             inbox: Mutex::default(),
             subscribers: Mutex::default(),
         });
-        let spawned = match failure {
-            Some(e) => Err(e),
-            None => thread::Builder::new()
+        let spawned = match wake {
+            Err(e) => Err(port_error("create event", &e).to_string()),
+            Ok(event) => thread::Builder::new()
                 .name("wavesprig-observer".into())
                 .spawn({
                     let state = Arc::clone(&state);
                     let path = confirmations.clone();
-                    move || run(&state, connect.as_ref(), path)
+                    move || run(&state, &event, connect.as_ref(), path)
                 })
                 .map_err(|e| format!("spawn the observer thread: {e}")),
         };
@@ -347,7 +343,8 @@ impl State {
         }
     }
 
-    fn publish(&self, observation: Arc<Observation>, notify: bool) {
+    fn publish(&self, observation: Observation, notify: bool) {
+        let observation = Arc::new(observation);
         *lock(&self.observation) = Arc::clone(&observation);
         if !notify {
             return;
@@ -365,24 +362,20 @@ impl State {
     // 发布空集使所有依赖识别的订阅者停止录入。
     fn fail(&self, detail: String) {
         self.publish(
-            Arc::new(Observation {
+            Observation {
                 at: qpc_now(),
                 errors: vec![IdentifyError::Stopped(detail)],
                 ..Observation::empty(self.endpoint)
-            }),
+            },
             true,
         );
     }
 }
 
-fn run(state: &State, connect: &Connect, confirmations: Option<PathBuf>) {
+fn run(state: &State, wake: &Arc<Event>, connect: &Connect, confirmations: Option<PathBuf>) {
     let _com = ComApartment::multithreaded();
-    let wake = state
-        .wake
-        .as_ref()
-        .expect("the thread runs only with an event");
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
-        let timer = Timer::new().map_err(|e| port_error("create timer", e).to_string())?;
+        let timer = Timer::new().map_err(|e| port_error("create timer", &e).to_string())?;
         // 会话通知可能在观察线程退出之后仍到达，所以只持有事件本身。
         let event = Arc::clone(wake);
         let waker: Waker = Arc::new(move || event.set());
@@ -392,7 +385,7 @@ fn run(state: &State, connect: &Connect, confirmations: Option<PathBuf>) {
             match timer.wait(delay, wake) {
                 Ok(true) => wake.reset(),
                 Ok(false) => {}
-                Err(e) => return Err(port_error("wait for the timer", e).to_string()),
+                Err(e) => return Err(port_error("wait for the timer", &e).to_string()),
             }
         }
         Ok(())
@@ -560,6 +553,10 @@ impl<'a> Worker<'a> {
                         peak: RecentPeak::default(),
                         audible: false,
                         local: false,
+                        #[expect(
+                            clippy::expect_used,
+                            reason = "stream_opened 已登记该代次，confirm 不移除流"
+                        )]
                         attribution: identifier
                             .attribution(key)
                             .expect("stream was just reported")
@@ -807,7 +804,7 @@ impl<'a> Worker<'a> {
             || observation.streams != previous.streams
             || observation.apps != previous.apps;
         if changed || visible {
-            self.state.publish(Arc::new(observation), changed);
+            self.state.publish(observation, changed);
         }
     }
 }

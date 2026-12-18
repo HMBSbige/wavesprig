@@ -20,19 +20,19 @@ fn english_message(code: HRESULT) -> Option<String> {
         FormatMessageW(
             FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
             None,
-            code.0 as u32,
+            code.0.cast_unsigned(),
             ENGLISH,
             PWSTR(buffer.as_mut_ptr()),
             buffer.len() as u32,
             None,
         )
     };
-    let text = String::from_utf16_lossy(&buffer[..len as usize]);
+    let text = String::from_utf16_lossy(buffer.get(..len as usize)?);
     let text = text.trim_end();
     (!text.is_empty()).then(|| text.trim_end_matches('.').to_owned())
 }
 
-pub fn port_error(context: impl Display, error: windows::core::Error) -> PortError {
+pub fn port_error(context: impl Display, error: &windows::core::Error) -> PortError {
     let code = error.code();
     let kind = if code == ERROR_ACCESS_DENIED.to_hresult() {
         PortErrorKind::AccessDenied
@@ -43,7 +43,7 @@ pub fn port_error(context: impl Display, error: windows::core::Error) -> PortErr
         Some(message) => format!("{context}: {message}"),
         None => context.to_string(),
     };
-    PortError::new(kind, detail).with_code(code.0 as u32)
+    PortError::new(kind, detail).with_code(code.0.cast_unsigned())
 }
 
 pub fn io_error(context: impl Display, error: &io::Error) -> PortError {
@@ -54,9 +54,9 @@ pub fn io_error(context: impl Display, error: &io::Error) -> PortError {
     };
     match error.raw_os_error() {
         Some(code) => {
-            let code = WIN32_ERROR(code as u32).to_hresult();
+            let code = WIN32_ERROR(code.cast_unsigned()).to_hresult();
             let message = english_message(code).unwrap_or_else(|| error.kind().to_string());
-            PortError::new(kind, format!("{context}: {message}")).with_code(code.0 as u32)
+            PortError::new(kind, format!("{context}: {message}")).with_code(code.0.cast_unsigned())
         }
         None => PortError::new(kind, format!("{context}: {error}")),
     }
@@ -80,7 +80,7 @@ mod tests {
         );
         let error = port_error(
             "open AudioSrv",
-            windows::core::Error::from_hresult(ERROR_ACCESS_DENIED.to_hresult()),
+            &windows::core::Error::from_hresult(ERROR_ACCESS_DENIED.to_hresult()),
         );
         assert_eq!(error.kind, PortErrorKind::AccessDenied);
         assert!(error.to_string().ends_with("(0x80070005)"), "{error}");

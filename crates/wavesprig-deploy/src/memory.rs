@@ -164,6 +164,10 @@ impl EffectStore for MemorySystem {
             )));
         }
         self.mutate(|w| {
+            #[expect(
+                clippy::expect_used,
+                reason = "已确认端点存在，故障注入不会修改端点集合"
+            )]
             let values = &mut w
                 .endpoints
                 .get_mut(&endpoint)

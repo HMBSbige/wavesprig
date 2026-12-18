@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![cfg(not(loom))]
 
 mod common;
@@ -226,7 +227,7 @@ fn writer_cost_does_not_depend_on_readers() {
                 thread::spawn(move || {
                     let mut out = vec![0.0; sub.max_block_samples()];
                     while !stop.load(Ordering::Relaxed) {
-                        std::hint::black_box(sub.read(&mut out));
+                        hint::black_box(sub.read(&mut out));
                     }
                 })
             })
@@ -239,7 +240,9 @@ fn writer_cost_does_not_depend_on_readers() {
             })
             .collect();
         stop.store(true, Ordering::Relaxed);
-        handles.into_iter().for_each(|h| h.join().unwrap());
+        for handle in handles {
+            handle.join().unwrap();
+        }
         times.sort_unstable();
         times[BLOCKS / 2]
     }

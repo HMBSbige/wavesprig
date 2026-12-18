@@ -25,7 +25,7 @@ pub fn shield_icon(size: u16) -> Result<RgbaImage> {
         ..Default::default()
     };
     // SAFETY: cbSize 已设置；只取图标位置，不返回需要释放的句柄。
-    unsafe { SHGetStockIconInfo(SIID_SHIELD, SHGSI_ICONLOCATION, &mut info)? };
+    unsafe { SHGetStockIconInfo(SIID_SHIELD, SHGSI_ICONLOCATION, &raw mut info)? };
     let mut icon = HICON::default();
     // SAFETY: szPath 以 NUL 结尾；只请求大图标，尺寸放在低位字。
     unsafe {
@@ -33,7 +33,7 @@ pub fn shield_icon(size: u16) -> Result<RgbaImage> {
             PCWSTR(info.szPath.as_ptr()),
             info.iIcon,
             0,
-            Some(&mut icon),
+            Some(&raw mut icon),
             None,
             size.into(),
         )
@@ -51,7 +51,7 @@ fn rgba(icon: HICON) -> Result<RgbaImage> {
     let mut info = ICONINFO::default();
     // SAFETY: 图标句柄有效；返回的位图副本归调用方所有。
     let (color, _mask) = unsafe {
-        GetIconInfo(icon, &mut info)?;
+        GetIconInfo(icon, &raw mut info)?;
         (Owned::new(info.hbmColor), Owned::new(info.hbmMask))
     };
     if color.is_invalid() {
@@ -93,7 +93,7 @@ fn rgba(icon: HICON) -> Result<RgbaImage> {
             0,
             height as u32,
             Some(pixels.as_mut_ptr().cast()),
-            &mut header,
+            &raw mut header,
             DIB_RGB_COLORS,
         )
     };

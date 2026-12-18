@@ -56,7 +56,7 @@ pub(crate) enum LinkEvent {
 }
 
 impl LinkEvent {
-    pub fn ends(self, key: StreamKey) -> bool {
+    pub(crate) fn ends(self, key: StreamKey) -> bool {
         match self {
             Self::Lost => true,
             Self::HostChanged(host) => key.owner != host,
@@ -94,7 +94,7 @@ pub(crate) struct Scan {
 }
 
 impl<S: Source> HubLink<S> {
-    pub fn new(source: S, frequency: QpcFrequency) -> Self {
+    pub(crate) fn new(source: S, frequency: QpcFrequency) -> Self {
         let ticks = |d: Duration| Qpc::from_nanos(d.as_nanos() as u64, frequency).ticks();
         Self {
             source,
@@ -110,7 +110,7 @@ impl<S: Source> HubLink<S> {
         }
     }
 
-    pub fn state(&self, receiving: bool) -> HubState {
+    pub(crate) fn state(&self, receiving: bool) -> HubState {
         match &self.error {
             None if receiving => HubState::Receiving,
             None => HubState::Idle,
@@ -119,7 +119,7 @@ impl<S: Source> HubLink<S> {
         }
     }
 
-    pub fn maintain(&mut self, now: u64) -> Option<LinkEvent> {
+    pub(crate) fn maintain(&mut self, now: u64) -> Option<LinkEvent> {
         if self.error.is_some() {
             if now < self.next_attempt {
                 return None;
@@ -177,7 +177,7 @@ impl<S: Source> HubLink<S> {
         self.error = Some(error);
     }
 
-    pub fn scan(&mut self) -> Scan {
+    pub(crate) fn scan(&mut self) -> Scan {
         Scan {
             slots: 0..if self.error.is_none() {
                 STREAM_SLOTS
@@ -189,7 +189,7 @@ impl<S: Source> HubLink<S> {
     }
 
     // 跳过的流再次入选时由调用方决定读取起点。
-    pub fn next_stream(
+    pub(crate) fn next_stream(
         &mut self,
         scan: &mut Scan,
         selection: &Selection,
@@ -200,7 +200,12 @@ impl<S: Source> HubLink<S> {
                 continue;
             };
             let key = info.key;
-            let mark = self.seen[slot].filter(|(k, _)| *k == key).map(|(_, m)| m);
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "scan 的槽位范围不超过 seen 的长度 STREAM_SLOTS"
+            )]
+            let seen = &mut self.seen[slot];
+            let mark = seen.filter(|(k, _)| *k == key).map(|(_, m)| m);
             if matches!(mark, Some(Mark::Attached | Mark::Residue))
                 || self.host.is_some_and(|h| h != key.owner)
             {
@@ -212,23 +217,23 @@ impl<S: Source> HubLink<S> {
                     None => continue,
                 }
             } else if scan.fresh == Some(Start::Latest) && info.ended {
-                self.seen[slot] = Some((key, Mark::Residue));
+                *seen = Some((key, Mark::Residue));
                 continue;
             } else if !selection.contains(&key) {
-                self.seen[slot] = Some((key, Mark::Skipped));
+                *seen = Some((key, Mark::Skipped));
                 continue;
             } else {
                 scan.fresh.unwrap_or(Start::Earliest)
             };
             if let Some(stream) = self.source.attach(&info, start) {
-                self.seen[slot] = Some((key, Mark::Attached));
+                *seen = Some((key, Mark::Attached));
                 return Some((info, stream));
             }
         }
         None
     }
 
-    pub fn release(&mut self, key: StreamKey) {
+    pub(crate) fn release(&mut self, key: StreamKey) {
         if let Some(seen) = self.seen.get_mut(key.slot)
             && *seen == Some((key, Mark::Attached))
         {
@@ -236,7 +241,7 @@ impl<S: Source> HubLink<S> {
         }
     }
 
-    pub fn skipped_receiving(&self, now: Qpc, frequency: QpcFrequency) -> usize {
+    pub(crate) fn skipped_receiving(&self, now: Qpc, frequency: QpcFrequency) -> usize {
         self.seen
             .iter()
             .flatten()

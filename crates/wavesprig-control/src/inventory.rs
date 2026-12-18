@@ -98,7 +98,7 @@ impl SystemReader {
     pub(crate) fn new(apo: &'static [u8]) -> Result<Self, PortError> {
         let layout = wavesprig_win::RegistryLayout::system();
         Ok(Self {
-            endpoints: Endpoints::new().map_err(|e| port_error("access audio endpoints", e))?,
+            endpoints: Endpoints::new().map_err(|e| port_error("access audio endpoints", &e))?,
             protection: RegistryAudioProtection::new(&layout),
             effects: RegistryEffectStore::new(&layout),
             state: RegistryStateStore::new(&layout),
@@ -112,7 +112,7 @@ impl SystemReader {
         let list = self
             .endpoints
             .list()
-            .map_err(|e| port_error("enumerate playback endpoints", e))?;
+            .map_err(|e| port_error("enumerate playback endpoints", &e))?;
         let mut errors = Vec::new();
         let protection = self
             .protection
@@ -137,11 +137,7 @@ impl SystemReader {
             });
             DeploymentState::default()
         });
-        let pending = state
-            .journal
-            .as_ref()
-            .map(journal_endpoints)
-            .unwrap_or_default();
+        let pending = state.journal.as_ref().map_or_default(journal_endpoints);
         let mut recorded: BTreeSet<_> = state.endpoints.keys().copied().collect();
         let mut shown = Vec::new();
         for info in list {
@@ -164,7 +160,7 @@ impl SystemReader {
         if let Ok(catalog) = &mut scan.catalog {
             let extra = shown
                 .iter()
-                .filter_map(|(id, _)| scan.snapshots[id].as_ref().ok())
+                .filter_map(|(id, _)| scan.snapshots.get(id)?.as_ref().ok())
                 .flat_map(effect_texts)
                 .filter_map(|(_, text)| parse_clsid(text));
             if let Err(error) = catalog
@@ -176,7 +172,11 @@ impl SystemReader {
         }
         let mut endpoints = Vec::with_capacity(shown.len());
         for (id, info) in shown {
-            let evaluated = scan.snapshots[&id].as_ref().and_then(|snapshot| {
+            let snapshot = scan
+                .snapshots
+                .get(&id)
+                .ok_or_else(|| PortError::other(format!("missing effects snapshot for {id}")))?;
+            let evaluated = snapshot.as_ref().and_then(|snapshot| {
                 let catalog = scan.catalog.as_ref()?;
                 let assessment = assess(snapshot, state.endpoints.get(&id), &env, catalog);
                 Ok((chain(snapshot, catalog), deployment(assessment)))
@@ -189,17 +189,15 @@ impl SystemReader {
                     },
                 )
             });
-            let (name, device, state, is_default, format) = info
-                .map(|i| {
-                    (
-                        i.friendly_name,
-                        i.device_name,
-                        Some(i.state),
-                        i.is_default,
-                        i.mix_format,
-                    )
-                })
-                .unwrap_or_default();
+            let (name, device, state, is_default, format) = info.map_or_default(|i| {
+                (
+                    i.friendly_name,
+                    i.device_name,
+                    Some(i.state),
+                    i.is_default,
+                    i.mix_format,
+                )
+            });
             endpoints.push(Endpoint {
                 id,
                 name,

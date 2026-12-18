@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! 模块计数是进程全局状态，本测试须独占进程。
 
 use wavesprig_apo::{DllCanUnloadNow, DllGetClassObject};

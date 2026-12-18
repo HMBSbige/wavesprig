@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! 设置 WAVESPRIG_OBS_DIR 指向 OBS 的 bin\64bit 后运行。
 //! 子进程使用独立的 APPDATA，隔离插件设置与流来源确认。
 
@@ -52,7 +54,7 @@ struct AudioInfo {
 
 #[repr(C)]
 struct AudioData {
-    data: [*const u8; 8],
+    data: [*const f32; 8],
     frames: u32,
     timestamp: u64,
 }
@@ -321,7 +323,7 @@ unsafe extern "C" fn on_audio(
     let frames = audio.frames as usize;
     let plane = |c: usize| {
         // SAFETY: OBS 输出为立体声平面 float，每平面 `frames` 个采样。
-        unsafe { std::slice::from_raw_parts(audio.data[c].cast::<f32>(), frames) }.to_vec()
+        unsafe { std::slice::from_raw_parts(audio.data[c], frames) }.to_vec()
     };
     let chunk = Chunk {
         timestamp: audio.timestamp,
@@ -335,11 +337,11 @@ unsafe extern "C" fn on_audio(
 }
 
 impl Captured {
-    fn new(obs: &Obs) -> Box<Self> {
-        Box::new(Self {
+    fn new(obs: &Obs) -> Self {
+        Self {
             now: obs.os_gettime_ns,
             chunks: Mutex::new(Vec::new()),
-        })
+        }
     }
 
     fn param(&self) -> *mut c_void {
@@ -488,7 +490,7 @@ impl<'a> Probe<'a> {
     ///
     /// libobs 已初始化，`scene` 有效。
     unsafe fn new(obs: &'a Obs, scene: Opaque, name: &CStr, json: &str) -> Self {
-        let captured = Captured::new(obs);
+        let captured = Box::new(Captured::new(obs));
         // SAFETY: 场景有效；名称和 JSON 以 NUL 结尾，音频回调参数由 Probe 持有。
         unsafe {
             let settings = (obs.obs_data_create_from_json)(cstring(json).as_ptr());
@@ -590,7 +592,7 @@ impl<'a> Props<'a> {
                 if (obs.obs_property_visible)(property) {
                     names.push(text((obs.obs_property_name)(property)));
                 }
-                if !(obs.obs_property_next)(&mut property) {
+                if !(obs.obs_property_next)(&raw mut property) {
                     break;
                 }
             }
@@ -1100,7 +1102,11 @@ fn run(dir: &Path, appdata: &Path) {
             range: 1,      // partial
             scale_type: 2, // bicubic
         };
-        assert_eq!((obs.obs_reset_video)(&video), 0, "obs_reset_video 失败");
+        assert_eq!(
+            (obs.obs_reset_video)(&raw const video),
+            0,
+            "obs_reset_video 失败"
+        );
         assert!((obs.obs_reset_audio)(&AudioInfo {
             samples_per_sec: RATE,
             speakers: 2,
@@ -1112,7 +1118,7 @@ fn run(dir: &Path, appdata: &Path) {
         let path = slashes(&path);
         let data_path = slashes(data_dir.path());
         assert_eq!(
-            (obs.obs_open_module)(&mut plugin, path.as_ptr(), data_path.as_ptr()),
+            (obs.obs_open_module)(&raw mut plugin, path.as_ptr(), data_path.as_ptr()),
             0
         );
         assert!((obs.obs_init_module)(plugin));
@@ -1252,7 +1258,9 @@ fn run(dir: &Path, appdata: &Path) {
         match std::env::var_os("WAVESPRIG_SIMHOST") {
             Some(simhost) => simhost_chain(&obs, scene, Path::new(&simhost)),
             None => {
-                eprintln!("跳过 APO 端到端：未设置 WAVESPRIG_SIMHOST（wavesprig-simhost.exe 路径）")
+                eprintln!(
+                    "跳过 APO 端到端：未设置 WAVESPRIG_SIMHOST（wavesprig-simhost.exe 路径）"
+                );
             }
         }
 

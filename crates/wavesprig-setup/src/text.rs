@@ -271,6 +271,8 @@ impl Texts {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use wavesprig_deploy::{
         APO_CLSID, EffectChange, EnablePlan, Environment, LFX, SFX, SignatureStatus,
     };
@@ -310,7 +312,7 @@ mod tests {
                             new: Some(FxValue::Binary(vec![0])),
                         },
                     ],
-                    basis: Default::default(),
+                    basis: BTreeMap::new(),
                 },
             },
         };

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use wavesprig_core::{App, AppName, EndpointId, Qpc};
 use wavesprig_identify::{Session, SessionActivated, SessionId, SessionState, Snapshot};
-use windows::Win32::Foundation::S_OK;
+use windows::Win32::Foundation::{E_UNEXPECTED, S_OK};
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
     AudioSessionDisconnectReason, AudioSessionState, AudioSessionStateExpired,
@@ -38,7 +38,7 @@ const OTHER_USERS_INTERVAL: Duration = Duration::from_secs(1);
 fn qpc_now() -> Qpc {
     let mut ticks = 0;
     // SAFETY: 输出指针有效。
-    _ = unsafe { QueryPerformanceCounter(&mut ticks) };
+    _ = unsafe { QueryPerformanceCounter(&raw mut ticks) };
     Qpc::from_ticks(ticks.cast_unsigned())
 }
 
@@ -76,8 +76,8 @@ fn is_own(app: &App) -> bool {
 }
 
 fn exe_name(raw: &[u16]) -> Option<AppName> {
-    let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
-    AppName::new(&String::from_utf16(&raw[..len]).ok()?).ok()
+    let name = raw.split(|&c| c == 0).next()?;
+    AppName::new(&String::from_utf16(name).ok()?).ok()
 }
 
 /// 下一个会话标识，进程内所有扫描器共用，重建扫描器后也不复用。
@@ -443,7 +443,8 @@ impl SessionScanner {
                 Origin::Process(pid) => names.get(&pid).cloned().map(App::Process),
                 Origin::Unknown => None,
             };
-            let id = sessions[index].id;
+            let session = sessions.get_mut(index).ok_or(E_UNEXPECTED)?;
+            let id = session.id;
             let own = app.as_ref().is_some_and(is_own);
             let watch = self
                 .notifications
@@ -464,7 +465,7 @@ impl SessionScanner {
                 known.watch = watch;
                 known.update_meter(&control, state);
             }
-            sessions[index] = Session { id, app, state };
+            *session = Session { id, app, state };
         }
         Ok(sessions)
     }
@@ -483,7 +484,7 @@ impl SessionScanner {
 fn other_users_logged_on() -> bool {
     let mut current = 0;
     // SAFETY: 输出指针有效。
-    if unsafe { ProcessIdToSessionId(std::process::id(), &mut current) }.is_err() {
+    if unsafe { ProcessIdToSessionId(std::process::id(), &raw mut current) }.is_err() {
         return true;
     }
     let (mut level, mut info, mut count) = (1, std::ptr::null_mut(), 0);
@@ -491,10 +492,10 @@ fn other_users_logged_on() -> bool {
     if unsafe {
         WTSEnumerateSessionsExW(
             Some(WTS_CURRENT_SERVER_HANDLE),
-            &mut level,
+            &raw mut level,
             0,
-            &mut info,
-            &mut count,
+            &raw mut info,
+            &raw mut count,
         )
     }
     .is_err()
@@ -534,7 +535,7 @@ fn process_origin(control: &IAudioSessionControl2) -> Origin {
     let (system_sounds, process) = unsafe {
         (
             control.IsSystemSoundsSession(),
-            (Interface::vtable(control).GetProcessId)(Interface::as_raw(control), &mut pid),
+            (Interface::vtable(control).GetProcessId)(Interface::as_raw(control), &raw mut pid),
         )
     };
     origin(system_sounds, process, pid)
@@ -558,7 +559,7 @@ fn process_names(pids: &[u32]) -> windows::core::Result<HashMap<u32, AppName>> {
     };
     let mut names = HashMap::new();
     // SAFETY: 句柄有效，条目的 dwSize 已设置；遍历结束时返回 ERROR_NO_MORE_FILES。
-    let mut more = unsafe { Process32FirstW(*snapshot, &mut entry) }.is_ok();
+    let mut more = unsafe { Process32FirstW(*snapshot, &raw mut entry) }.is_ok();
     while more {
         if pids.contains(&entry.th32ProcessID)
             && let Some(name) = exe_name(&entry.szExeFile)
@@ -566,7 +567,7 @@ fn process_names(pids: &[u32]) -> windows::core::Result<HashMap<u32, AppName>> {
             names.insert(entry.th32ProcessID, name);
         }
         // SAFETY: 快照有效，条目大小已设置。
-        more = unsafe { Process32NextW(*snapshot, &mut entry) }.is_ok();
+        more = unsafe { Process32NextW(*snapshot, &raw mut entry) }.is_ok();
     }
     Ok(names)
 }

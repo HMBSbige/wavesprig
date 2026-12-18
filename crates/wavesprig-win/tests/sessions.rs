@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use std::collections::HashSet;
 
 use wavesprig_core::EndpointState;

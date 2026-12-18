@@ -42,8 +42,8 @@ struct SystemPreview;
 
 impl PreviewPort for SystemPreview {
     fn supports_raw(&self, endpoint: EndpointId) -> Result<bool, PortError> {
-        let endpoints = Endpoints::new().map_err(|e| port_error("access audio endpoints", e))?;
-        raw_supported(&endpoints, endpoint).map_err(|e| port_error("check raw playback", e))
+        let endpoints = Endpoints::new().map_err(|e| port_error("access audio endpoints", &e))?;
+        raw_supported(&endpoints, endpoint).map_err(|e| port_error("check raw playback", &e))
     }
 
     fn start(
@@ -53,7 +53,7 @@ impl PreviewPort for SystemPreview {
     ) -> Result<Box<dyn Previewing>, PreviewError> {
         let player = Player::start(endpoint, SESSION_NAME).map_err(|e| match e {
             PlayerError::RawUnsupported => PreviewError::RawUnsupported,
-            PlayerError::Os(e) => PreviewError::Failed(port_error("start playback", e)),
+            PlayerError::Os(e) => PreviewError::Failed(port_error("start playback", &e)),
             other => PreviewError::Failed(PortError::other(other.to_string())),
         })?;
         let feed = player.feed();
@@ -91,7 +91,7 @@ struct Playing {
 impl Previewing for Playing {
     fn failure(&self) -> Option<PortError> {
         if let Some(error) = self.player.failure() {
-            return Some(port_error("play", error));
+            return Some(port_error("play", &error));
         }
         match self.session.status().phase() {
             Phase::Error(error) => Some(PortError::other(error.to_string())),

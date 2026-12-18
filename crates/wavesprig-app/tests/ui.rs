@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1395,7 +1397,7 @@ fn renders_every_page_in_both_themes() {
     );
     let mut recording_scope = with_rule(monitoring(), CaptureMode::Include, &["Discord.exe"]);
     recording_scope.capture.rule.accept_guesses = true;
-    let pages = [
+    let pages = vec![
         (
             "overview-receiving",
             snapshot(),
@@ -1690,9 +1692,10 @@ fn readme_live() -> Live {
 #[test]
 #[ignore = "生成 README 图片，按需手动运行"]
 fn readme_images() {
-    let dir = std::env::var_os("WAVESPRIG_SCREENSHOTS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/images"));
+    let dir = std::env::var_os("WAVESPRIG_SCREENSHOTS").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/images"),
+        PathBuf::from,
+    );
     std::fs::create_dir_all(&dir).unwrap();
     for language in Language::ALL {
         let tag = match language {

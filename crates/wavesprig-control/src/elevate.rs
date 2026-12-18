@@ -21,13 +21,13 @@ pub(crate) struct SystemLauncher;
 
 impl Launcher for SystemLauncher {
     fn reader_sid(&self) -> Result<String, PortError> {
-        current_user_sid().map_err(|e| port_error("read the current user SID", e))
+        current_user_sid().map_err(|e| port_error("read the current user SID", &e))
     }
 
     fn run_elevated(&self, args: &[String]) -> Result<ElevatedExit, PortError> {
         let program = std::env::current_exe().map_err(|e| io_error("locate the executable", &e))?;
         run_elevated(&program, args)
-            .map_err(|e| port_error(format!("start {}", program.display()), e))
+            .map_err(|e| port_error(format!("start {}", program.display()), &e))
     }
 
     fn last_operation(&self) -> Result<Option<Output>, PortError> {
@@ -102,7 +102,7 @@ fn arguments(
                 .map_err(|error| TaskOutcome::NoUserSid { error })?,
         ]),
         Action::Disable => {
-            args.extend(["disable".to_owned(), "--endpoint".to_owned(), endpoint()?])
+            args.extend(["disable".to_owned(), "--endpoint".to_owned(), endpoint()?]);
         }
         Action::Recover => args.push("recover".to_owned()),
         Action::RestartAudio => args.push("restart-audio".to_owned()),
@@ -297,7 +297,7 @@ mod tests {
         launcher.sid = Err(error.clone());
         for action in [Action::Enable, Action::Repair] {
             let (state, steps) = run_action(&launcher, action);
-            assert!(steps.is_empty());
+            assert_eq!(steps, []);
             assert_eq!(
                 finished(state),
                 TaskOutcome::NoUserSid {
@@ -305,7 +305,7 @@ mod tests {
                 }
             );
         }
-        assert!(launcher.calls().is_empty());
+        assert_eq!(launcher.calls(), Vec::<Vec<String>>::new());
         assert!(finished(run_action(&launcher, Action::Disable).0).succeeded());
     }
 

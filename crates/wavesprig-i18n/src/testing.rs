@@ -44,6 +44,7 @@ pub fn assert_consistent(assets: &dyn I18nAssets, domain: &str) {
     }
 }
 
+#[expect(clippy::panic, reason = "跨 crate 的测试断言需报告出错的资源路径")]
 fn shapes(assets: &dyn I18nAssets, domain: &str, language: Language) -> BTreeMap<String, Shape> {
     let path = format!("{}/{domain}.ftl", language.tag());
     let files = assets.get_files(&path);

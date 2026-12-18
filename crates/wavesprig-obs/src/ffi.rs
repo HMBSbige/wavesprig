@@ -7,7 +7,7 @@ macro_rules! opaque {
     ($($name:ident),*) => {
         $(
             #[repr(C)]
-            pub struct $name {
+            pub(crate) struct $name {
                 _private: [u8; 0],
             }
         )*
@@ -28,44 +28,44 @@ opaque!(
 /// 本插件不使用的回调，只占位。
 type Unused = Option<unsafe extern "C" fn()>;
 
-pub const LOG_ERROR: c_int = 100;
-pub const LOG_WARNING: c_int = 200;
-pub const LOG_INFO: c_int = 300;
+pub(crate) const LOG_ERROR: c_int = 100;
+pub(crate) const LOG_WARNING: c_int = 200;
+pub(crate) const LOG_INFO: c_int = 300;
 
 /// libobs ABI 基准版本：33.0.0。
-pub const LIBOBS_API_VER: u32 = 33 << 24;
+pub(crate) const LIBOBS_API_VER: u32 = 33 << 24;
 
-pub const OBS_SOURCE_TYPE_INPUT: c_int = 0;
-pub const OBS_SOURCE_AUDIO: u32 = 1 << 1;
-pub const OBS_SOURCE_DO_NOT_DUPLICATE: u32 = 1 << 7;
+pub(crate) const OBS_SOURCE_TYPE_INPUT: c_int = 0;
+pub(crate) const OBS_SOURCE_AUDIO: u32 = 1 << 1;
+pub(crate) const OBS_SOURCE_DO_NOT_DUPLICATE: u32 = 1 << 7;
 /// 监听设备与源的 `device_id` 相同时 libobs 不监听，避免把分流再送回同一设备形成回授。
-pub const OBS_SOURCE_DO_NOT_SELF_MONITOR: u32 = 1 << 9;
-pub const OBS_ICON_TYPE_AUDIO_OUTPUT: c_int = 5;
+pub(crate) const OBS_SOURCE_DO_NOT_SELF_MONITOR: u32 = 1 << 9;
+pub(crate) const OBS_ICON_TYPE_AUDIO_OUTPUT: c_int = 5;
 
-pub const SPEAKERS_STEREO: c_int = 2;
-pub const SPEAKERS_5POINT1: c_int = 6;
-pub const SPEAKERS_7POINT1: c_int = 8;
-pub const AUDIO_FORMAT_FLOAT_PLANAR: c_int = 8;
-pub const MAX_AV_PLANES: usize = 8;
+pub(crate) const SPEAKERS_STEREO: c_int = 2;
+pub(crate) const SPEAKERS_5POINT1: c_int = 6;
+pub(crate) const SPEAKERS_7POINT1: c_int = 8;
+pub(crate) const AUDIO_FORMAT_FLOAT_PLANAR: c_int = 8;
+pub(crate) const MAX_AV_PLANES: usize = 8;
 
-pub const OBS_COMBO_TYPE_LIST: c_int = 2;
-pub const OBS_EDITABLE_LIST_TYPE_STRINGS: c_int = 0;
-pub const OBS_GROUP_NORMAL: c_int = 1;
-pub const OBS_COMBO_FORMAT_STRING: c_int = 3;
-pub const OBS_TEXT_INFO: c_int = 3;
-pub const OBS_TEXT_INFO_NORMAL: c_int = 0;
-pub const OBS_TEXT_INFO_WARNING: c_int = 1;
-pub const OBS_TEXT_INFO_ERROR: c_int = 2;
+pub(crate) const OBS_COMBO_TYPE_LIST: c_int = 2;
+pub(crate) const OBS_EDITABLE_LIST_TYPE_STRINGS: c_int = 0;
+pub(crate) const OBS_GROUP_NORMAL: c_int = 1;
+pub(crate) const OBS_COMBO_FORMAT_STRING: c_int = 3;
+pub(crate) const OBS_TEXT_INFO: c_int = 3;
+pub(crate) const OBS_TEXT_INFO_NORMAL: c_int = 0;
+pub(crate) const OBS_TEXT_INFO_WARNING: c_int = 1;
+pub(crate) const OBS_TEXT_INFO_ERROR: c_int = 2;
 
-pub type ClickedFn =
+pub(crate) type ClickedFn =
     unsafe extern "C" fn(*mut ObsProperties, *mut ObsProperty, *mut c_void) -> bool;
-pub type ModifiedFn =
+pub(crate) type ModifiedFn =
     unsafe extern "C" fn(*mut ObsProperties, *mut ObsProperty, *mut ObsData) -> bool;
-pub type DestroyFn = unsafe extern "C" fn(*mut c_void);
+pub(crate) type DestroyFn = unsafe extern "C" fn(*mut c_void);
 
 #[repr(C)]
 #[derive(Default)]
-pub struct SourceInfo {
+pub(crate) struct SourceInfo {
     pub id: *const c_char,
     pub kind: c_int,
     pub output_flags: u32,
@@ -149,7 +149,7 @@ const _: () = {
 };
 
 #[repr(C)]
-pub struct SourceAudio {
+pub(crate) struct SourceAudio {
     pub data: [*const u8; MAX_AV_PLANES],
     pub frames: u32,
     pub speakers: c_int,
@@ -170,7 +170,7 @@ const _: () = {
 
 #[repr(C)]
 #[derive(Default)]
-pub struct AudioInfo {
+pub(crate) struct AudioInfo {
     pub samples_per_sec: u32,
     pub speakers: c_int,
 }
@@ -179,75 +179,86 @@ const _: () = assert!(size_of::<AudioInfo>() == 8);
 
 #[link(name = "obs", kind = "raw-dylib")]
 unsafe extern "C" {
-    pub fn blog(level: c_int, format: *const c_char, ...);
-    pub fn obs_register_source_s(info: *const SourceInfo, size: usize);
-    pub fn obs_source_output_audio(source: *mut ObsSource, audio: *const SourceAudio);
-    pub fn obs_get_audio_info(info: *mut AudioInfo) -> bool;
+    pub(crate) fn blog(level: c_int, format: *const c_char, ...);
+    pub(crate) fn obs_register_source_s(info: *const SourceInfo, size: usize);
+    pub(crate) fn obs_source_output_audio(source: *mut ObsSource, audio: *const SourceAudio);
+    pub(crate) fn obs_get_audio_info(info: *mut AudioInfo) -> bool;
 
-    pub fn obs_source_get_settings(source: *mut ObsSource) -> *mut ObsData;
-    pub fn obs_source_update(source: *mut ObsSource, settings: *mut ObsData);
-    pub fn obs_source_release(source: *mut ObsSource);
-    pub fn obs_source_showing(source: *mut ObsSource) -> bool;
-    pub fn obs_source_active(source: *mut ObsSource) -> bool;
-    pub fn obs_source_get_weak_source(source: *mut ObsSource) -> *mut ObsWeakSource;
-    pub fn obs_weak_source_get_source(weak: *mut ObsWeakSource) -> *mut ObsSource;
-    pub fn obs_weak_source_release(weak: *mut ObsWeakSource);
+    pub(crate) fn obs_source_get_settings(source: *mut ObsSource) -> *mut ObsData;
+    pub(crate) fn obs_source_update(source: *mut ObsSource, settings: *mut ObsData);
+    pub(crate) fn obs_source_release(source: *mut ObsSource);
+    pub(crate) fn obs_source_showing(source: *mut ObsSource) -> bool;
+    pub(crate) fn obs_source_active(source: *mut ObsSource) -> bool;
+    pub(crate) fn obs_source_get_weak_source(source: *mut ObsSource) -> *mut ObsWeakSource;
+    pub(crate) fn obs_weak_source_get_source(weak: *mut ObsWeakSource) -> *mut ObsSource;
+    pub(crate) fn obs_weak_source_release(weak: *mut ObsWeakSource);
 
-    pub fn obs_data_create() -> *mut ObsData;
-    pub fn obs_data_release(data: *mut ObsData);
-    pub fn obs_data_has_user_value(data: *mut ObsData, name: *const c_char) -> bool;
-    pub fn obs_data_unset_user_value(data: *mut ObsData, name: *const c_char);
-    pub fn obs_data_erase(data: *mut ObsData, name: *const c_char);
-    pub fn obs_data_get_string(data: *mut ObsData, name: *const c_char) -> *const c_char;
-    pub fn obs_data_get_int(data: *mut ObsData, name: *const c_char) -> i64;
-    pub fn obs_data_get_double(data: *mut ObsData, name: *const c_char) -> f64;
-    pub fn obs_data_get_bool(data: *mut ObsData, name: *const c_char) -> bool;
-    pub fn obs_data_get_array(data: *mut ObsData, name: *const c_char) -> *mut ObsDataArray;
-    pub fn obs_data_set_string(data: *mut ObsData, name: *const c_char, value: *const c_char);
-    pub fn obs_data_set_int(data: *mut ObsData, name: *const c_char, value: i64);
-    pub fn obs_data_set_double(data: *mut ObsData, name: *const c_char, value: f64);
-    pub fn obs_data_set_bool(data: *mut ObsData, name: *const c_char, value: bool);
-    pub fn obs_data_set_array(data: *mut ObsData, name: *const c_char, array: *mut ObsDataArray);
-    pub fn obs_data_set_default_string(
+    pub(crate) fn obs_data_create() -> *mut ObsData;
+    pub(crate) fn obs_data_release(data: *mut ObsData);
+    pub(crate) fn obs_data_has_user_value(data: *mut ObsData, name: *const c_char) -> bool;
+    pub(crate) fn obs_data_unset_user_value(data: *mut ObsData, name: *const c_char);
+    pub(crate) fn obs_data_erase(data: *mut ObsData, name: *const c_char);
+    pub(crate) fn obs_data_get_string(data: *mut ObsData, name: *const c_char) -> *const c_char;
+    pub(crate) fn obs_data_get_int(data: *mut ObsData, name: *const c_char) -> i64;
+    pub(crate) fn obs_data_get_double(data: *mut ObsData, name: *const c_char) -> f64;
+    pub(crate) fn obs_data_get_bool(data: *mut ObsData, name: *const c_char) -> bool;
+    pub(crate) fn obs_data_get_array(data: *mut ObsData, name: *const c_char) -> *mut ObsDataArray;
+    pub(crate) fn obs_data_set_string(
         data: *mut ObsData,
         name: *const c_char,
         value: *const c_char,
     );
-    pub fn obs_data_set_default_int(data: *mut ObsData, name: *const c_char, value: i64);
-    pub fn obs_data_set_default_double(data: *mut ObsData, name: *const c_char, value: f64);
-    pub fn obs_data_set_default_bool(data: *mut ObsData, name: *const c_char, value: bool);
-    pub fn obs_data_first(data: *mut ObsData) -> *mut ObsDataItem;
-    pub fn obs_data_item_next(item: *mut *mut ObsDataItem) -> bool;
-    pub fn obs_data_item_get_name(item: *mut ObsDataItem) -> *const c_char;
-    pub fn obs_data_array_create() -> *mut ObsDataArray;
-    pub fn obs_data_array_release(array: *mut ObsDataArray);
-    pub fn obs_data_array_count(array: *mut ObsDataArray) -> usize;
-    pub fn obs_data_array_item(array: *mut ObsDataArray, index: usize) -> *mut ObsData;
-    pub fn obs_data_array_push_back(array: *mut ObsDataArray, item: *mut ObsData) -> usize;
+    pub(crate) fn obs_data_set_int(data: *mut ObsData, name: *const c_char, value: i64);
+    pub(crate) fn obs_data_set_double(data: *mut ObsData, name: *const c_char, value: f64);
+    pub(crate) fn obs_data_set_bool(data: *mut ObsData, name: *const c_char, value: bool);
+    pub(crate) fn obs_data_set_array(
+        data: *mut ObsData,
+        name: *const c_char,
+        array: *mut ObsDataArray,
+    );
+    pub(crate) fn obs_data_set_default_string(
+        data: *mut ObsData,
+        name: *const c_char,
+        value: *const c_char,
+    );
+    pub(crate) fn obs_data_set_default_int(data: *mut ObsData, name: *const c_char, value: i64);
+    pub(crate) fn obs_data_set_default_double(data: *mut ObsData, name: *const c_char, value: f64);
+    pub(crate) fn obs_data_set_default_bool(data: *mut ObsData, name: *const c_char, value: bool);
+    pub(crate) fn obs_data_first(data: *mut ObsData) -> *mut ObsDataItem;
+    pub(crate) fn obs_data_item_next(item: *mut *mut ObsDataItem) -> bool;
+    pub(crate) fn obs_data_item_get_name(item: *mut ObsDataItem) -> *const c_char;
+    pub(crate) fn obs_data_array_create() -> *mut ObsDataArray;
+    pub(crate) fn obs_data_array_release(array: *mut ObsDataArray);
+    pub(crate) fn obs_data_array_count(array: *mut ObsDataArray) -> usize;
+    pub(crate) fn obs_data_array_item(array: *mut ObsDataArray, index: usize) -> *mut ObsData;
+    pub(crate) fn obs_data_array_push_back(array: *mut ObsDataArray, item: *mut ObsData) -> usize;
 
-    pub fn obs_properties_create() -> *mut ObsProperties;
-    pub fn obs_properties_set_param(
+    pub(crate) fn obs_properties_create() -> *mut ObsProperties;
+    pub(crate) fn obs_properties_set_param(
         props: *mut ObsProperties,
         param: *mut c_void,
         destroy: Option<DestroyFn>,
     );
-    pub fn obs_properties_get_param(props: *mut ObsProperties) -> *mut c_void;
-    pub fn obs_properties_get(props: *mut ObsProperties, name: *const c_char) -> *mut ObsProperty;
-    pub fn obs_properties_remove_by_name(props: *mut ObsProperties, name: *const c_char);
-    pub fn obs_properties_add_group(
+    pub(crate) fn obs_properties_get_param(props: *mut ObsProperties) -> *mut c_void;
+    pub(crate) fn obs_properties_get(
+        props: *mut ObsProperties,
+        name: *const c_char,
+    ) -> *mut ObsProperty;
+    pub(crate) fn obs_properties_remove_by_name(props: *mut ObsProperties, name: *const c_char);
+    pub(crate) fn obs_properties_add_group(
         props: *mut ObsProperties,
         name: *const c_char,
         description: *const c_char,
         kind: c_int,
         group: *mut ObsProperties,
     ) -> *mut ObsProperty;
-    pub fn obs_property_group_content(property: *mut ObsProperty) -> *mut ObsProperties;
-    pub fn obs_properties_add_bool(
+    pub(crate) fn obs_property_group_content(property: *mut ObsProperty) -> *mut ObsProperties;
+    pub(crate) fn obs_properties_add_bool(
         props: *mut ObsProperties,
         name: *const c_char,
         description: *const c_char,
     ) -> *mut ObsProperty;
-    pub fn obs_properties_add_int_slider(
+    pub(crate) fn obs_properties_add_int_slider(
         props: *mut ObsProperties,
         name: *const c_char,
         description: *const c_char,
@@ -255,7 +266,7 @@ unsafe extern "C" {
         max: c_int,
         step: c_int,
     ) -> *mut ObsProperty;
-    pub fn obs_properties_add_float_slider(
+    pub(crate) fn obs_properties_add_float_slider(
         props: *mut ObsProperties,
         name: *const c_char,
         description: *const c_char,
@@ -263,7 +274,7 @@ unsafe extern "C" {
         max: f64,
         step: f64,
     ) -> *mut ObsProperty;
-    pub fn obs_properties_add_editable_list(
+    pub(crate) fn obs_properties_add_editable_list(
         props: *mut ObsProperties,
         name: *const c_char,
         description: *const c_char,
@@ -271,36 +282,42 @@ unsafe extern "C" {
         filter: *const c_char,
         default_path: *const c_char,
     ) -> *mut ObsProperty;
-    pub fn obs_properties_add_list(
+    pub(crate) fn obs_properties_add_list(
         props: *mut ObsProperties,
         name: *const c_char,
         description: *const c_char,
         kind: c_int,
         format: c_int,
     ) -> *mut ObsProperty;
-    pub fn obs_properties_add_text(
+    pub(crate) fn obs_properties_add_text(
         props: *mut ObsProperties,
         name: *const c_char,
         description: *const c_char,
         kind: c_int,
     ) -> *mut ObsProperty;
-    pub fn obs_properties_add_button2(
+    pub(crate) fn obs_properties_add_button2(
         props: *mut ObsProperties,
         name: *const c_char,
         text: *const c_char,
         callback: ClickedFn,
         private: *mut c_void,
     ) -> *mut ObsProperty;
-    pub fn obs_property_name(property: *mut ObsProperty) -> *const c_char;
-    pub fn obs_property_set_description(property: *mut ObsProperty, description: *const c_char);
-    pub fn obs_property_set_visible(property: *mut ObsProperty, visible: bool);
-    pub fn obs_property_set_modified_callback(property: *mut ObsProperty, modified: ModifiedFn);
-    pub fn obs_property_int_set_suffix(property: *mut ObsProperty, suffix: *const c_char);
-    pub fn obs_property_float_set_suffix(property: *mut ObsProperty, suffix: *const c_char);
-    pub fn obs_property_text_set_info_type(property: *mut ObsProperty, kind: c_int);
-    pub fn obs_property_text_set_info_word_wrap(property: *mut ObsProperty, wrap: bool);
-    pub fn obs_property_list_clear(property: *mut ObsProperty);
-    pub fn obs_property_list_add_string(
+    pub(crate) fn obs_property_name(property: *mut ObsProperty) -> *const c_char;
+    pub(crate) fn obs_property_set_description(
+        property: *mut ObsProperty,
+        description: *const c_char,
+    );
+    pub(crate) fn obs_property_set_visible(property: *mut ObsProperty, visible: bool);
+    pub(crate) fn obs_property_set_modified_callback(
+        property: *mut ObsProperty,
+        modified: ModifiedFn,
+    );
+    pub(crate) fn obs_property_int_set_suffix(property: *mut ObsProperty, suffix: *const c_char);
+    pub(crate) fn obs_property_float_set_suffix(property: *mut ObsProperty, suffix: *const c_char);
+    pub(crate) fn obs_property_text_set_info_type(property: *mut ObsProperty, kind: c_int);
+    pub(crate) fn obs_property_text_set_info_word_wrap(property: *mut ObsProperty, wrap: bool);
+    pub(crate) fn obs_property_list_clear(property: *mut ObsProperty);
+    pub(crate) fn obs_property_list_add_string(
         property: *mut ObsProperty,
         name: *const c_char,
         value: *const c_char,

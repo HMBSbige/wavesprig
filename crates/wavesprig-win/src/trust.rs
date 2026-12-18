@@ -34,7 +34,9 @@ pub fn dll_signature(path: &Path) -> windows::core::Result<SignatureStatus> {
         dwUIChoice: WTD_UI_NONE,
         fdwRevocationChecks: WTD_REVOKE_NONE,
         dwUnionChoice: WTD_CHOICE_FILE,
-        Anonymous: WINTRUST_DATA_0 { pFile: &mut file },
+        Anonymous: WINTRUST_DATA_0 {
+            pFile: &raw mut file,
+        },
         dwStateAction: WTD_STATEACTION_VERIFY,
         dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE,
         ..Default::default()
@@ -45,15 +47,15 @@ pub fn dll_signature(path: &Path) -> windows::core::Result<SignatureStatus> {
         HRESULT(unsafe {
             WinVerifyTrust(
                 HWND(INVALID_HANDLE_VALUE.0),
-                &mut action,
-                (data as *mut WINTRUST_DATA).cast(),
+                &raw mut action,
+                std::ptr::from_mut(data).cast(),
             )
         })
     };
 
     let status = verify(&mut data);
     // 文件无法读取等系统错误（FACILITY_WIN32）不是签名结论。
-    let system_error = |e: HRESULT| e.0 as u32 & 0xffff_0000 == 0x8007_0000;
+    let system_error = |e: HRESULT| e.0.cast_unsigned() & 0xffff_0000 == 0x8007_0000;
     let result = match status {
         HRESULT(0) => Ok(chain_status(&data)),
         TRUST_E_NOSIGNATURE => {
@@ -110,8 +112,8 @@ fn chain_status(data: &WINTRUST_DATA) -> SignatureStatus {
         CertVerifyCertificateChainPolicy(
             CERT_CHAIN_POLICY_MICROSOFT_ROOT,
             chain,
-            &para,
-            &mut status,
+            &raw const para,
+            &raw mut status,
         )
     };
     if checked.as_bool() && status.dwError == 0 {

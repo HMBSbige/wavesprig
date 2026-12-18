@@ -2,13 +2,13 @@
 
 use std::collections::BTreeSet;
 use std::ffi::CString;
-use std::sync::{OnceLock, PoisonError, RwLock};
+use std::sync::{PoisonError, RwLock};
 use std::time::Duration;
 
 use i18n_embed_fl::fl;
 use rust_embed::RustEmbed;
 use wavesprig_core::{App, EndpointState, OutputLayout, StreamFormat};
-use wavesprig_i18n::{FluentLanguageLoader, Language};
+use wavesprig_i18n::{FluentLanguageLoader, Language, LanguageCache};
 use wavesprig_identify::CaptureMode;
 use wavesprig_messages::Messages;
 use wavesprig_session::{
@@ -25,7 +25,7 @@ use crate::scene::{self, DEFAULT_DEVICE, ScopeProblem};
 #[folder = "i18n"]
 struct Localizations;
 
-pub struct Texts {
+pub(crate) struct Texts {
     pub loader: FluentLanguageLoader,
     messages: Messages,
     pub source_name: CString,
@@ -33,16 +33,15 @@ pub struct Texts {
 }
 
 /// 每种语言只建一次且从不释放：交给 OBS 的 C 字符串在切换语言后仍然有效。
-static CACHE: [OnceLock<Texts>; Language::ALL.len()] =
-    [const { OnceLock::new() }; Language::ALL.len()];
+static CACHE: LanguageCache<Texts> = LanguageCache::new();
 static CURRENT: RwLock<Option<&'static Texts>> = RwLock::new(None);
 
-pub fn set_locale(locale: &str) {
+pub(crate) fn set_locale(locale: &str) {
     let texts = Texts::get(Language::negotiate([locale]));
     *CURRENT.write().unwrap_or_else(PoisonError::into_inner) = Some(texts);
 }
 
-pub fn current() -> &'static Texts {
+pub(crate) fn current() -> &'static Texts {
     CURRENT
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -51,18 +50,18 @@ pub fn current() -> &'static Texts {
 
 /// 按严重程度排序。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Severity {
+pub(crate) enum Severity {
     Normal,
     Warning,
     Error,
 }
 
 /// 下拉列表的一项：`(显示名, 设置值)`。
-pub type Item = (String, String);
+pub(crate) type Item = (String, String);
 
 impl Texts {
     fn get(language: Language) -> &'static Self {
-        CACHE[language as usize].get_or_init(|| Self::new(language))
+        CACHE.get_or_init(language, Self::new)
     }
 
     fn new(language: Language) -> Self {
@@ -80,7 +79,7 @@ impl Texts {
     }
 
     // 保留已选但不可用的端点，防止 OBS 自动选中默认设备。
-    pub fn device_items(&self, endpoints: &[EndpointInfo], saved: &str) -> Vec<Item> {
+    pub(crate) fn device_items(&self, endpoints: &[EndpointInfo], saved: &str) -> Vec<Item> {
         let mut items = vec![(
             fl!(self.loader, "default-device"),
             DEFAULT_DEVICE.to_owned(),
@@ -113,7 +112,7 @@ impl Texts {
     }
 
     /// 采集模式。保存的值无法识别时另列一项，免得 OBS 把它悄悄改成第一项（全部声音）。
-    pub fn mode_items(&self, saved: Option<&str>) -> Vec<Item> {
+    pub(crate) fn mode_items(&self, saved: Option<&str>) -> Vec<Item> {
         let mut items: Vec<_> = scene::MODES
             .iter()
             .map(|(mode, value)| {
@@ -132,7 +131,7 @@ impl Texts {
         items
     }
 
-    pub fn route_mode_items(&self) -> [Item; 2] {
+    pub(crate) fn route_mode_items(&self) -> [Item; 2] {
         [
             (
                 fl!(self.loader, "route-follow"),
@@ -145,7 +144,7 @@ impl Texts {
         ]
     }
 
-    pub fn layout_items(&self) -> [Item; 3] {
+    pub(crate) fn layout_items(&self) -> [Item; 3] {
         scene::LAYOUTS.map(|(layout, value)| {
             let label = match layout {
                 OutputLayout::Stereo => fl!(self.loader, "layout-stereo"),
@@ -156,7 +155,7 @@ impl Texts {
         })
     }
 
-    pub fn volume_follow_items(&self) -> [Item; 3] {
+    pub(crate) fn volume_follow_items(&self) -> [Item; 3] {
         scene::VOLUME_FOLLOWS.map(|(follow, value)| {
             let label = match follow {
                 VolumeFollow::Ignore => fl!(self.loader, "follow-ignore"),
@@ -167,7 +166,7 @@ impl Texts {
         })
     }
 
-    pub fn running_items(&self, apps: &[RunningApp], listed: &BTreeSet<App>) -> Vec<Item> {
+    pub(crate) fn running_items(&self, apps: &[RunningApp], listed: &BTreeSet<App>) -> Vec<Item> {
         let mut items = vec![(fl!(self.loader, "scope-running-pick"), String::new())];
         items.extend(apps.iter().filter(|a| !listed.contains(&a.app)).map(|a| {
             let name = self.messages.app_name(&a.app);
@@ -181,7 +180,7 @@ impl Texts {
         items
     }
 
-    pub fn stream_label(
+    pub(crate) fn stream_label(
         &self,
         source: AttributionStatus<'_>,
         format: StreamFormat,
@@ -232,7 +231,7 @@ impl Texts {
         )
     }
 
-    pub fn confirm_items<'a>(
+    pub(crate) fn confirm_items<'a>(
         &self,
         candidates: &'a Candidates,
         guess: Option<&App>,
@@ -270,14 +269,14 @@ impl Texts {
         items
     }
 
-    pub fn confirm_error(&self, error: &ConfirmError) -> String {
+    pub(crate) fn confirm_error(&self, error: &ConfirmError) -> String {
         match error {
             ConfirmError::NoStream(_) => fl!(self.loader, "confirm-ended"),
             ConfirmError::Save(e) => fl!(self.loader, "confirm-not-saved", error = e.to_string()),
         }
     }
 
-    pub fn status(
+    pub(crate) fn status(
         &self,
         status: Option<&SessionStatus>,
         problem: Option<&ScopeProblem>,

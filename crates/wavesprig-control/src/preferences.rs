@@ -51,7 +51,8 @@ pub(crate) fn load(path: &Path) -> Preferences {
 }
 
 pub(crate) fn save(path: &Path, preferences: &Preferences) -> Result<(), PortError> {
-    let json = serde_json::to_vec_pretty(preferences).expect("preferences are serializable");
+    let json = serde_json::to_vec_pretty(preferences)
+        .map_err(|e| PortError::other(format!("serialize preferences: {e}")))?;
     wavesprig_settings::write_atomic(path, &json)
         .map_err(|e| io_error(format!("write {}", path.display()), &e))
 }

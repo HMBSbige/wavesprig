@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 //! 界面只发命令、读取快照；控制线程负责系统访问和后台会话。
 
 mod controller;
@@ -43,6 +45,6 @@ pub fn system_languages() -> Vec<String> {
 fn start_error(error: wavesprig_session::StartError) -> PortError {
     match error {
         wavesprig_session::StartError::Os(error) => error,
-        other => PortError::other(other.to_string()),
+        wavesprig_session::StartError::SampleRate(_) => PortError::other(error.to_string()),
     }
 }

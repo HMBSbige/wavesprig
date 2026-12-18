@@ -220,7 +220,7 @@ impl ComponentRegistry for RegistryComponentRegistry {
                 properties: properties(apo.as_ref()),
             }))
         };
-        read().map_err(|e| port_error(format_args!("read registration of {name}"), e))
+        read().map_err(|e| port_error(format_args!("read registration of {name}"), &e))
     }
 
     fn write(
@@ -232,10 +232,10 @@ impl ComponentRegistry for RegistryComponentRegistry {
         match registration {
             Some(r) => self
                 .register(&name, r)
-                .map_err(|e| port_error(format_args!("register {name}"), e)),
+                .map_err(|e| port_error(format_args!("register {name}"), &e)),
             None => self
                 .unregister(&name)
-                .map_err(|e| port_error(format_args!("unregister {name}"), e)),
+                .map_err(|e| port_error(format_args!("unregister {name}"), &e)),
         }
     }
 
@@ -257,6 +257,6 @@ impl ComponentRegistry for RegistryComponentRegistry {
             }
             Ok(self.device_class_registration(&name)?.or(classes))
         };
-        find().map_err(|e| port_error(format_args!("find registration of {name}"), e))
+        find().map_err(|e| port_error(format_args!("find registration of {name}"), &e))
     }
 }

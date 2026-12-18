@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![cfg(loom)]
 
 mod common;

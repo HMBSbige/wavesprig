@@ -26,7 +26,7 @@ use crate::{guard, log, page, text};
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 注册源类型。只能在 `obs_module_load` 中调用。
-pub fn register() {
+pub(crate) fn register() {
     let info = ffi::SourceInfo {
         id: c"wavesprig_tap_audio".as_ptr(),
         kind: ffi::OBS_SOURCE_TYPE_INPUT,
@@ -47,17 +47,17 @@ pub fn register() {
         ..Default::default()
     };
     // SAFETY: libobs 按传入的大小复制结构，回调均为静态函数。
-    unsafe { ffi::obs_register_source_s(&info, std::mem::size_of_val(&info)) };
+    unsafe { ffi::obs_register_source_s(&raw const info, size_of_val(&info)) };
 }
 
 #[derive(Clone, Copy)]
-pub struct SourcePtr(*mut ObsSource);
+pub(crate) struct SourcePtr(*mut ObsSource);
 
 // SAFETY: libobs 允许跨线程投递；实例销毁前会停止会话并等待管理线程退出。
 unsafe impl Send for SourcePtr {}
 
 impl SourcePtr {
-    pub fn get(self) -> *mut ObsSource {
+    pub(crate) fn get(self) -> *mut ObsSource {
         self.0
     }
 }
@@ -71,7 +71,7 @@ struct Wanted {
 }
 
 #[derive(Default)]
-pub struct Shared {
+pub(crate) struct Shared {
     wanted: Mutex<(u64, Wanted)>,
     changed: Condvar,
     current: Mutex<Current>,
@@ -100,7 +100,7 @@ impl Shared {
     }
 
     // 已使用的源须等图形回调、管理线程和会话都处理完最新设置，才算就绪。
-    pub fn status(&self, used: bool) -> (Option<SessionStatus>, bool) {
+    pub(crate) fn status(&self, used: bool) -> (Option<SessionStatus>, bool) {
         if !used {
             return (None, true);
         }
@@ -127,7 +127,7 @@ impl Shared {
     }
 }
 
-pub struct Instance {
+pub(crate) struct Instance {
     pub source: SourcePtr,
     pub shared: Arc<Shared>,
     manager: Option<JoinHandle<()>>,
@@ -310,7 +310,7 @@ impl Manager {
     fn start(&mut self, shared: &Shared, config: &SourceConfig) {
         let mut info = ffi::AudioInfo::default();
         // SAFETY: 输出指针有效；音频子系统未初始化时返回 false。
-        let rate = if unsafe { ffi::obs_get_audio_info(&mut info) } {
+        let rate = if unsafe { ffi::obs_get_audio_info(&raw mut info) } {
             info.samples_per_sec
         } else {
             48_000
@@ -389,7 +389,7 @@ fn sink(
             timestamp: block.time.as_nanos(frequency),
         };
         // SAFETY: 源在实例释放（停止会话）前一直有效；各平面在调用期间有效，libobs 会复制数据。
-        unsafe { ffi::obs_source_output_audio(source.get(), &audio) };
+        unsafe { ffi::obs_source_output_audio(source.get(), &raw const audio) };
         Ok(())
     }
 }

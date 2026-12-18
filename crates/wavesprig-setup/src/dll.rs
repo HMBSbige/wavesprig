@@ -1,9 +1,9 @@
 use std::ffi::OsStr;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use crate::Failure;
+use sha2::digest::consts::U16;
 use sha2::{Digest, Sha256};
 use wavesprig_core::apo::APO_DLL_NAME;
 use wavesprig_deploy::helper::{Exit, Note};
@@ -11,11 +11,8 @@ use wavesprig_deploy::{DeployError, Deployer};
 use wavesprig_win::{check_apo, io_error, replace_dll};
 
 fn content_hash(data: &[u8]) -> String {
-    let mut hash = String::with_capacity(32);
-    for byte in &Sha256::digest(data)[..16] {
-        write!(hash, "{byte:02x}").unwrap();
-    }
-    hash
+    let (prefix, _) = Sha256::digest(data).split::<U16>();
+    format!("{:032x}", u128::from_be_bytes(prefix.into()))
 }
 
 fn is_hash_dir(name: &str) -> bool {
@@ -112,6 +109,11 @@ fn sweep(root: &Path, keep: &[&OsStr]) -> Vec<Note> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hash_directory_uses_the_sha256_prefix_including_leading_zeros() {
+        assert_eq!(content_hash(b"s"), "043a718774c572bd8a25adbeb1bfcd5c");
+    }
 
     #[test]
     fn install_validates_bytes_and_reuses_only_identical_content() {

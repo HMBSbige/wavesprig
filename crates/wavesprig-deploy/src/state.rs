@@ -37,10 +37,6 @@ impl Default for DeploymentState {
 }
 
 impl DeploymentState {
-    pub(crate) fn to_json(&self) -> String {
-        serde_json::to_string(self).expect("deployment state is serializable")
-    }
-
     pub fn from_json(text: &str) -> Result<Self, StateFormatError> {
         #[derive(Deserialize)]
         struct Header {
@@ -142,7 +138,7 @@ mod tests {
     fn requires_complete_transaction_state() {
         let json = r#"{"format":1,"endpoints":{},"components":{},"journal":null}"#;
         let state = DeploymentState::from_json(json).unwrap();
-        assert_eq!(state.to_json(), json);
+        assert_eq!(serde_json::to_string(&state).unwrap(), json);
         for field in ["endpoints", "components", "journal"] {
             let mut value: serde_json::Value = serde_json::from_str(json).unwrap();
             value.as_object_mut().unwrap().remove(field);

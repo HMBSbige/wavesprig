@@ -87,7 +87,7 @@ impl TestRoot {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 &HSTRING::from(sddl),
                 SDDL_REVISION_1,
-                &mut sd,
+                &raw mut sd,
                 None,
             )
             .unwrap();
@@ -235,13 +235,13 @@ fn seed_apo(root: &TestRoot, site: &str, clsid: &str, server: &str, p: &ApoPrope
     }
 }
 
-fn found(server: &str, p: ApoProperties) -> Option<ApoRegistration> {
-    Some(ApoRegistration {
+fn found(server: &str, p: ApoProperties) -> ApoRegistration {
+    ApoRegistration {
         server_path: expanded(server),
         server_present: true,
         properties: Some(p),
         hosts: None,
-    })
+    }
 }
 
 fn succeeded(status: &Status) -> (&Outcome, bool) {
@@ -369,7 +369,7 @@ fn writes_never_create_the_effect_store() {
     assert!(effects.write(EP, &key, Some(&FxValue::DWord(1))).is_err());
     assert!(root.open(&fx_path(EP)).is_none());
     assert_eq!(effects.read(EP, &key).unwrap(), None);
-    assert!(effects.endpoints().unwrap().is_empty());
+    assert_eq!(effects.endpoints().unwrap(), []);
 }
 
 #[test]
@@ -481,7 +481,7 @@ fn find_prefers_classes_then_chooses_among_device_class_instances() {
     root.restrict(r"DeviceClass\Properties", 0);
     assert_eq!(
         components.find(id).unwrap(),
-        found(PRESENT_TOO, properties("New"))
+        Some(found(PRESENT_TOO, properties("New")))
     );
 
     // 版本相同时取实例键名小的；相对路径不用。
@@ -498,7 +498,7 @@ fn find_prefers_classes_then_chooses_among_device_class_instances() {
         .unwrap();
     assert_eq!(
         components.find(id).unwrap(),
-        found(PRESENT, properties("Old"))
+        Some(found(PRESENT, properties("Old")))
     );
 
     seed_apo(
@@ -510,12 +510,12 @@ fn find_prefers_classes_then_chooses_among_device_class_instances() {
     );
     assert_eq!(
         components.find(id).unwrap(),
-        found(PRESENT, properties("Old"))
+        Some(found(PRESENT, properties("Old")))
     );
     seed_apo(&root, "Classes", clsid, PRESENT_TOO, &properties("Com"));
     assert_eq!(
         components.find(id).unwrap(),
-        found(PRESENT_TOO, properties("Com"))
+        Some(found(PRESENT_TOO, properties("Com")))
     );
 
     root.restrict(r"DeviceClass\Properties", KEY_ALL_ACCESS.0);
@@ -546,7 +546,7 @@ fn state_store_round_trip() {
     let root = TestRoot::new();
     let state = RegistryStateStore::new(&root.layout());
     assert_eq!(state.load_state().unwrap(), None);
-    assert!(state.readers().unwrap().is_empty());
+    assert_eq!(state.readers().unwrap(), []);
     state.save_state(None).unwrap();
     state.save_state(Some(r#"{"format":1}"#)).unwrap();
     assert_eq!(
@@ -563,7 +563,7 @@ fn state_store_round_trip() {
 
     state.set_reader(EP, None).unwrap();
     state.set_reader(EP, None).unwrap();
-    assert!(state.readers().unwrap().is_empty());
+    assert_eq!(state.readers().unwrap(), []);
     assert!(root.open(r"WaveSprig\Endpoints").is_some());
     state.save_state(None).unwrap();
     assert!(root.open(r"WaveSprig\Endpoints").is_none());

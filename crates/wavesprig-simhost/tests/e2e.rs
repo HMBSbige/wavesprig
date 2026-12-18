@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! 端到端：simhost 子进程经真实 DLL 写共享内存，本测试进程作为读者。
 
 use std::{

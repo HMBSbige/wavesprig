@@ -21,7 +21,7 @@ pub const WAV_HEADER_LEN: u64 = DATA_AT + 8;
 /// 写出到 `W`。调用 [`WavWriter::finish`] 收尾；未收尾即丢弃时尽力收尾并忽略错误。
 pub struct WavWriter<W: Write + Seek> {
     inner: Option<W>,
-    channels: usize,
+    block_align: u16,
     data_bytes: u64,
 }
 
@@ -31,6 +31,9 @@ impl<W: Write + Seek> WavWriter<W> {
         let channels = format.channels();
         let block_align = (channels * 4) as u16;
         let rate = format.sample_rate();
+        let byte_rate = rate
+            .checked_mul(u32::from(block_align))
+            .ok_or(io::ErrorKind::InvalidInput)?;
         let mut header = Vec::with_capacity(WAV_HEADER_LEN as usize);
         header.extend_from_slice(b"RIFF\0\0\0\0WAVE");
         header.extend_from_slice(b"JUNK");
@@ -41,7 +44,7 @@ impl<W: Write + Seek> WavWriter<W> {
         header.extend_from_slice(&WAVE_FORMAT_EXTENSIBLE.to_le_bytes());
         header.extend_from_slice(&(channels as u16).to_le_bytes());
         header.extend_from_slice(&rate.to_le_bytes());
-        header.extend_from_slice(&(rate * u32::from(block_align)).to_le_bytes());
+        header.extend_from_slice(&byte_rate.to_le_bytes());
         header.extend_from_slice(&block_align.to_le_bytes());
         header.extend_from_slice(&32_u16.to_le_bytes());
         header.extend_from_slice(&22_u16.to_le_bytes());
@@ -56,46 +59,71 @@ impl<W: Write + Seek> WavWriter<W> {
         inner.write_all(&header)?;
         Ok(Self {
             inner: Some(inner),
-            channels,
+            block_align,
             data_bytes: 0,
         })
     }
 
     /// 帧交错采样，长度须为声道数的整数倍。
     pub fn write(&mut self, samples: &[f32]) -> io::Result<()> {
-        debug_assert_eq!(samples.len() % self.channels, 0);
-        let inner = self.inner.as_mut().expect("writer already finished");
-        let mut bytes = [0u8; 4096];
-        for chunk in samples.chunks(bytes.len() / 4) {
-            for (b, x) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
-                b.copy_from_slice(&x.to_le_bytes());
-            }
-            inner.write_all(&bytes[..chunk.len() * 4])?;
+        let bytes = size_of_val(samples);
+        if !bytes.is_multiple_of(usize::from(self.block_align)) {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        self.data_bytes += samples.len() as u64 * 4;
-        Ok(())
+        self.append(bytes as u64, |inner| {
+            let mut buf = [[0; 4]; 1024];
+            for chunk in samples.chunks(buf.len()) {
+                #[expect(clippy::indexing_slicing, reason = "按缓冲区长度分块，每个采样占一项")]
+                let output = &mut buf[..chunk.len()];
+                for (b, x) in output.iter_mut().zip(chunk) {
+                    *b = x.to_le_bytes();
+                }
+                inner.write_all(output.as_flattened())?;
+            }
+            Ok(())
+        })
     }
 
     /// 写 `frames` 帧静音，用于按时间补齐缺口。
     pub fn write_silence(&mut self, frames: u64) -> io::Result<()> {
         const ZEROS: [u8; 4096] = [0; 4096];
-        let inner = self.inner.as_mut().expect("writer already finished");
-        let bytes = frames * self.channels as u64 * 4;
-        let mut left = bytes;
-        while left > 0 {
-            let n = left.min(ZEROS.len() as u64) as usize;
-            inner.write_all(&ZEROS[..n])?;
-            left -= n as u64;
-        }
-        self.data_bytes += bytes;
+        let bytes = frames
+            .checked_mul(u64::from(self.block_align))
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        self.append(bytes, |inner| {
+            let mut left = bytes;
+            while left > 0 {
+                let n = left.min(ZEROS.len() as u64) as usize;
+                #[expect(clippy::indexing_slicing, reason = "n 不超过静音缓冲区长度")]
+                inner.write_all(&ZEROS[..n])?;
+                left -= n as u64;
+            }
+            Ok(())
+        })
+    }
+
+    fn append(
+        &mut self,
+        bytes: u64,
+        write: impl FnOnce(&mut W) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let total = self
+            .data_bytes
+            .checked_add(bytes)
+            .filter(|&n| n <= u64::MAX - WAV_HEADER_LEN)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        #[expect(clippy::expect_used, reason = "只有消耗 self 的 finish 才会取出写入器")]
+        write(self.inner.as_mut().expect("writer already finished"))?;
+        self.data_bytes = total;
         Ok(())
     }
 
     pub fn frames(&self) -> u64 {
-        self.data_bytes / (self.channels as u64 * 4)
+        self.data_bytes / u64::from(self.block_align)
     }
 
     /// 回填尺寸并返回底层写入器。
+    #[expect(clippy::expect_used, reason = "finish 消耗 self，写入器只能取出一次")]
     pub fn finish(mut self) -> io::Result<W> {
         self.finalize()?;
         Ok(self.inner.take().expect("writer already finished"))
@@ -187,6 +215,40 @@ mod tests {
             );
         }
         assert!(data[60 * 4..].iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    fn rejects_byte_rate_overflow_before_writing_header() {
+        let format = StreamFormat::new(u32::MAX / 8 + 1, 2, ChannelMask::STEREO).unwrap();
+        let mut file = Cursor::new(Vec::new());
+        assert!(
+            matches!(WavWriter::new(&mut file, format), Err(e) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(file.position(), 0);
+    }
+
+    #[test]
+    fn rejects_incomplete_frames_and_oversized_writes_before_appending() {
+        let format = StreamFormat::new(48_000, 2, ChannelMask::STEREO).unwrap();
+        let mut w = WavWriter::new(Cursor::new(Vec::new()), format).unwrap();
+        assert_eq!(
+            w.write(&[1.0]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            w.write_silence(u64::MAX / 8 + 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(w.frames(), 0);
+
+        let max_frames = (u64::MAX - WAV_HEADER_LEN) / 8;
+        w.data_bytes = max_frames * 8;
+        assert_eq!(
+            w.write(&[0.0; 2]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(w.frames(), max_frames);
+        assert_eq!(w.finish().unwrap().position(), WAV_HEADER_LEN);
     }
 
     #[test]

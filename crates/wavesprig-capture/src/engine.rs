@@ -9,7 +9,7 @@ use wavesprig_dsp::{
 use wavesprig_transport::STREAM_SLOTS;
 
 use crate::hub::{HubLink, HubState, Selection};
-use crate::source::{Read, Source, Start, StreamInfo, StreamSource};
+use crate::source::{Read, Source, Start, StreamInfo, StreamSource, block_samples};
 use crate::stream::{Stream, StreamCounters, StreamSetup, StreamState, Timeline};
 
 const GAIN_RAMP: Duration = Duration::from_millis(20);
@@ -96,15 +96,19 @@ impl<'a> AudioBlock<'a> {
         self.planar
     }
 
+    #[expect(clippy::indexing_slicing, reason = "总线按声道分块，声道号已检查")]
     pub fn channel(&self, channel: usize) -> &'a [f32] {
+        assert!(channel < self.channels(), "channel out of bounds");
         &self.planar[channel * self.frames..][..self.frames]
     }
 
     pub fn write_interleaved(&self, out: &mut [f32]) {
+        assert!(out.len() >= self.planar.len(), "output buffer too small");
         let channels = self.channels();
         for (c, samples) in self.planar.chunks_exact(self.frames).enumerate() {
-            for (j, &x) in samples.iter().enumerate() {
-                out[j * channels + c] = x;
+            let output = out.iter_mut().skip(c).step_by(channels);
+            for (y, &x) in output.zip(samples) {
+                *y = x;
             }
         }
     }
@@ -240,14 +244,13 @@ impl<S: Source> Engine<S> {
     pub fn next_block(&mut self, now: Qpc) -> Option<AudioBlock<'_>> {
         self.now = now;
         let now = now.ticks();
-        let epoch = match self.epoch {
-            Some(epoch) => epoch,
-            None => {
-                // 首块立即到期。
-                let block = self.timeline.block as f64 * self.timeline.ticks_per_frame;
-                self.timeline.origin = -(self.mix_delay() + block).round();
-                *self.epoch.insert(now)
-            }
+        let epoch = if let Some(epoch) = self.epoch {
+            epoch
+        } else {
+            // 首块立即到期。
+            let block = self.timeline.block as f64 * self.timeline.ticks_per_frame;
+            self.timeline.origin = -(self.mix_delay() + block).round();
+            *self.epoch.insert(now)
         };
         let relative = (i128::from(now) - i128::from(epoch)) as f64;
         self.pump(now, epoch);
@@ -297,11 +300,10 @@ impl<S: Source> Engine<S> {
         }
 
         for s in &mut self.streams {
-            let channels = s.info.format.channels();
             while let Some(reader) = s.reader.as_mut() {
                 match reader.read(&mut self.read_buf) {
                     Read::Block(header) => {
-                        let samples = &self.read_buf[..header.frames as usize * channels];
+                        let samples = block_samples(&self.read_buf, &header, s.info.format);
                         let time = (i128::from(header.qpc.ticks()) - i128::from(epoch)) as f64;
                         s.ingest(&header, samples, time);
                     }
@@ -316,13 +318,12 @@ impl<S: Source> Engine<S> {
 
     fn add_stream(&mut self, info: StreamInfo, reader: S::Stream) {
         let input_rate = info.format.sample_rate();
-        let kernel = match self.kernels.iter().find(|(r, _)| *r == input_rate) {
-            Some((_, k)) => Arc::clone(k),
-            None => {
-                let k = Arc::new(SincKernel::new(input_rate, self.timeline.rate));
-                self.kernels.push((input_rate, Arc::clone(&k)));
-                k
-            }
+        let kernel = if let Some((_, k)) = self.kernels.iter().find(|(r, _)| *r == input_rate) {
+            Arc::clone(k)
+        } else {
+            let k = Arc::new(SincKernel::new(input_rate, self.timeline.rate));
+            self.kernels.push((input_rate, Arc::clone(&k)));
+            k
         };
         let required = reader.max_block_samples();
         if self.read_buf.len() < required {

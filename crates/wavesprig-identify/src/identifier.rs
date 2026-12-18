@@ -249,7 +249,7 @@ impl<K: Copy + Eq + Hash> Identifier<K> {
             return;
         }
         self.starts
-            .scanned(started, self.streams.values().map(|s| &s.track));
+            .scanned(started, &self.streams.values().map(|s| &s.track));
         self.pending.push_back(Pending {
             seq: self.next_seq,
             started,
@@ -348,7 +348,7 @@ impl<K: Copy + Eq + Hash> Identifier<K> {
     /// 启动对照要求提前枚举会话的时刻。
     pub fn scan_due(&self) -> Option<Qpc> {
         self.starts
-            .scan_due(self.streams.values().map(|s| &s.track))
+            .scan_due(&self.streams.values().map(|s| &s.track))
             .map(Qpc::from_ticks)
     }
 

@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! 排除规则：典型场景与随机世界中的安全性（从不排掉真实来源、从不确认错误的应用）。
 
 mod common;
@@ -124,18 +126,19 @@ fn short_stops_and_repeated_readings_do_not_exclude() {
 
 #[test]
 fn active_exclusion_needs_continuous_sound_around_every_snapshot() {
-    let sessions = || {
-        vec![
-            session(1, Some(app("a.exe")), Active),
-            session(2, Some(app("b.exe")), Inactive),
-        ]
-    };
     #[derive(Clone, Copy, Debug)]
     enum Interruption {
         SilentFlag,
         BelowThreshold,
         Missed,
     }
+
+    let sessions = || {
+        vec![
+            session(1, Some(app("a.exe")), Active),
+            session(2, Some(app("b.exe")), Inactive),
+        ]
+    };
     for (opened, start, end, interrupt) in [
         (0, 950, 1800, None),
         (0, 800, 1695, None),
@@ -350,13 +353,13 @@ fn levels_are_needed_only_while_undecided_and_sounding() {
     let ids = [1, 2, 3].map(SessionId::new);
     assert_eq!(id.needs_levels(), ids);
     id.advance(ms(2700));
-    assert!(id.needs_levels().is_empty());
+    assert_eq!(id.needs_levels(), []);
     play(&mut id, 1, 2700, 2800, 0.5);
     id.advance(ms(2800));
     assert_eq!(id.needs_levels(), ids);
     id.confirm(1, Some(a));
     id.advance(ms(2810));
-    assert!(id.needs_levels().is_empty());
+    assert_eq!(id.needs_levels(), []);
 }
 
 #[derive(Clone, Copy, Debug)]

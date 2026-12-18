@@ -63,4 +63,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          components: clippy
+      - run: cargo clippy --package wavesprig-transport --test loom --release --locked
       - run: cargo test --package wavesprig-transport --test loom --release --locked

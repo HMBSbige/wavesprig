@@ -58,6 +58,10 @@ impl Shared {
     }
 
     fn write_error(&self, index: usize, error: &std::io::Error) -> RecordingError {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "索引由 add_file 返回，所有写入线程退出前 files 只追加"
+        )]
         self.update(|s| file_error("write", &s.files[index], error))
     }
 
@@ -96,7 +100,7 @@ impl Track {
         self.writer
             .write(samples)
             .map_err(|e| shared.write_error(self.index, &e))?;
-        shared.update(|s| s.bytes += std::mem::size_of_val(samples) as u64);
+        shared.update(|s| s.bytes += size_of_val(samples) as u64);
         Ok(())
     }
 
@@ -255,16 +259,17 @@ fn write_mix(rx: &Receiver<MixChunk>, path: &Path, shared: &Shared) {
     let result = (|| {
         for chunk in rx {
             let frames = (chunk.samples.len() / chunk.format.channels()) as i64;
-            if let Some((current, format, next)) = &mut track {
-                if *format == chunk.format {
-                    if chunk.frame > *next {
-                        current.silence(shared, (chunk.frame - *next) as u64)?;
-                    }
-                    current.write(shared, &chunk.samples)?;
-                    *next = chunk.frame + frames;
-                    continue;
+            if let Some((current, format, next)) = &mut track
+                && *format == chunk.format
+            {
+                if chunk.frame > *next {
+                    current.silence(shared, chunk.frame.abs_diff(*next))?;
                 }
-                let (done, ..) = track.take().expect("matched above");
+                current.write(shared, &chunk.samples)?;
+                *next = chunk.frame + frames;
+                continue;
+            }
+            if let Some((done, ..)) = track.take() {
                 done.finish(shared)?;
                 part += 1;
             }
@@ -449,9 +454,9 @@ mod tests {
             push(&mut live, 0.5);
         }
         let (files, _) = finish(recorder);
-        assert_eq!(files.len(), 1, "{:?}", files);
+        assert_eq!(files.len(), 1, "{files:?}");
         let samples = read_wav(&files[0]).2;
-        assert!(!samples.is_empty() && samples.iter().all(|&x| x == 0.5));
+        assert!(!samples.is_empty() && samples.iter().all(|&x| matches!(x, 0.5)));
     }
 
     /// 本进程 `Local\` 命名空间中的测试端点；`tag` 区分同时运行的测试。
@@ -493,13 +498,18 @@ mod tests {
         *chosen.lock().unwrap() = only_a;
         run(1.0, 0.5);
         let (files, _) = finish(recorder);
-        assert_eq!(files.len(), 2, "{:?}", files);
+        assert_eq!(files.len(), 2, "{files:?}");
         let first = read_wav(&files[0]).2;
         let second = read_wav(&files[1]).2;
         // 移出与选入时正在读的块可能各多录或少录一块，但不会录到另一条流或移出期间的数据。
-        assert!(first.contains(&0.25) && first.iter().all(|&x| x == 0.25 || x == 0.75));
-        assert!(second.contains(&1.0) && second.iter().all(|&x| x == 1.0 || x == 0.75));
-        assert!(first.iter().chain(&second).filter(|&&x| x == 0.75).count() <= 2 * 2 * 480);
+        assert!(first.contains(&0.25) && first.iter().all(|&x| matches!(x, 0.25 | 0.75)));
+        assert!(second.contains(&1.0) && second.iter().all(|&x| matches!(x, 1.0 | 0.75)));
+        let extra = first
+            .iter()
+            .chain(&second)
+            .filter(|&&x| matches!(x, 0.75))
+            .count();
+        assert!(extra <= 2 * 2 * 480, "{extra}");
     }
 
     #[test]

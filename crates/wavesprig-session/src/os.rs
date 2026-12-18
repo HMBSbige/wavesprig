@@ -15,32 +15,32 @@ fn raw(handle: &OwnedHandle) -> HANDLE {
 }
 
 /// 手动重置的无名事件。
-pub struct Event(OwnedHandle);
+pub(crate) struct Event(OwnedHandle);
 
 impl Event {
-    pub fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         // SAFETY: 无名事件，不需要安全属性；新句柄交由 OwnedHandle 关闭。
         unsafe {
             CreateEventW(None, true, false, None).map(|h| Self(OwnedHandle::from_raw_handle(h.0)))
         }
     }
 
-    pub fn set(&self) {
+    pub(crate) fn set(&self) {
         // SAFETY: self 持有有效的事件句柄。
         let _ = unsafe { SetEvent(raw(&self.0)) };
     }
 
-    pub fn reset(&self) {
+    pub(crate) fn reset(&self) {
         // SAFETY: self 持有有效的事件句柄。
         let _ = unsafe { ResetEvent(raw(&self.0)) };
     }
 }
 
 /// 一次性相对定时器，避免系统时间调整影响唤醒。
-pub struct Timer(OwnedHandle);
+pub(crate) struct Timer(OwnedHandle);
 
 impl Timer {
-    pub fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         // SAFETY: 无名定时器不需要安全属性，新句柄由 OwnedHandle 独占。
         unsafe {
             CreateWaitableTimerExW(
@@ -54,11 +54,11 @@ impl Timer {
     }
 
     /// 等待 `delay` 到期或 `stop` 置位；后者返回 `true`。
-    pub fn wait(&self, delay: Duration, stop: &Event) -> Result<bool> {
+    pub(crate) fn wait(&self, delay: Duration, stop: &Event) -> Result<bool> {
         // 负值表示相对时间，单位 100 ns。
         let due = -i64::try_from(delay.as_nanos() / 100).unwrap_or(i64::MAX);
         // SAFETY: 句柄有效；不使用完成例程。
-        unsafe { SetWaitableTimer(raw(&self.0), &due, 0, None, None, false) }?;
+        unsafe { SetWaitableTimer(raw(&self.0), &raw const due, 0, None, None, false) }?;
         let handles = [raw(&stop.0), raw(&self.0)];
         // SAFETY: 两个句柄在等待期间都有效。
         let result = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
@@ -70,13 +70,13 @@ impl Timer {
     }
 }
 
-pub struct Mmcss(HANDLE);
+pub(crate) struct Mmcss(HANDLE);
 
 impl Mmcss {
-    pub fn join() -> Result<Self> {
+    pub(crate) fn join() -> Result<Self> {
         let mut index = 0;
         // SAFETY: 任务名是系统预置的以 NUL 结尾的字符串，输出指针有效。
-        unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut index) }.map(Self)
+        unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &raw mut index) }.map(Self)
     }
 }
 
@@ -88,10 +88,10 @@ impl Drop for Mmcss {
 }
 
 /// 初始化成功（含 S_FALSE）才在同一线程上配对注销。
-pub struct ComApartment(bool);
+pub(crate) struct ComApartment(bool);
 
 impl ComApartment {
-    pub fn multithreaded() -> Self {
+    pub(crate) fn multithreaded() -> Self {
         // SAFETY: 在本线程初始化 COM，不传保留参数。
         Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
     }

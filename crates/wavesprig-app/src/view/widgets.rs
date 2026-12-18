@@ -111,13 +111,13 @@ pub(super) fn fields(id: &str) -> egui::Grid {
 pub(super) const FIELD_SPACING: f32 = 10.0;
 
 // 标题与右侧多行内容的首行对齐。
-pub(super) fn field_title(ui: &mut Ui, title: &str) {
+pub(super) fn field_title(ui: &mut Ui, title: impl Into<String>) {
     let p = Palette::of(ui);
     ui.vertical(|ui| ui.label(RichText::new(title).color(p.weak)));
 }
 
 pub(super) fn field(ui: &mut Ui, title: String, value: impl Into<egui::WidgetText>) {
-    field_title(ui, &title);
+    field_title(ui, title);
     ui.label(value);
     ui.end_row();
 }

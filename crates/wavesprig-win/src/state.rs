@@ -32,7 +32,7 @@ impl RegistryStateStore {
 
     fn read_string(&self, path: &str, name: &str) -> Result<Option<String>, PortError> {
         read_registry_string(self.hive, RegistryView::Native, path, name)
-            .map_err(|e| port_error(format_args!(r"read {path}\{name}"), e))
+            .map_err(|e| port_error(format_args!(r"read {path}\{name}"), &e))
     }
 
     fn clear_state(&self) -> Result<(), PortError> {
@@ -57,14 +57,14 @@ impl RegistryStateStore {
             }
             Ok(())
         };
-        clear().map_err(|e| port_error(context(), e))
+        clear().map_err(|e| port_error(context(), &e))
     }
 
     fn write_string(&self, path: &str, name: &str, value: &str) -> Result<(), PortError> {
         let context = || format!(r"write {path}\{name}");
         create(self.hive, path, KEY_SET_VALUE)
             .and_then(|key| key.set_string(name, value))
-            .map_err(|e| port_error(context(), e))
+            .map_err(|e| port_error(context(), &e))
     }
 }
 
@@ -89,36 +89,34 @@ impl StateStore for RegistryStateStore {
 
     fn set_reader(&self, endpoint: EndpointId, sid: Option<&str>) -> Result<(), PortError> {
         let parent = self.endpoints_path();
-        match sid {
-            Some(sid) => self.write_string(&format!(r"{parent}\{endpoint}"), READER_SID, sid),
-            None => {
-                let context = || format!(r"delete {parent}\{endpoint}");
-                let Some(key) = open_optional(
-                    self.hive,
-                    &parent,
-                    DELETE | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE,
-                )
-                .map_err(|e| port_error(context(), e))?
-                else {
-                    return Ok(());
-                };
-                absent_as_none(key.remove_tree(endpoint.to_string()))
-                    .map(drop)
-                    .map_err(|e| port_error(context(), e))
-            }
+        if let Some(sid) = sid {
+            return self.write_string(&format!(r"{parent}\{endpoint}"), READER_SID, sid);
         }
+        let context = || format!(r"delete {parent}\{endpoint}");
+        let Some(key) = open_optional(
+            self.hive,
+            &parent,
+            DELETE | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE,
+        )
+        .map_err(|e| port_error(context(), &e))?
+        else {
+            return Ok(());
+        };
+        absent_as_none(key.remove_tree(endpoint.to_string()))
+            .map(drop)
+            .map_err(|e| port_error(context(), &e))
     }
 
     fn readers(&self) -> Result<Vec<EndpointId>, PortError> {
         let path = self.endpoints_path();
         let context = || format!("enumerate {path}");
         let Some(key) = open_optional(self.hive, &path, KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE)
-            .map_err(|e| port_error(context(), e))?
+            .map_err(|e| port_error(context(), &e))?
         else {
             return Ok(Vec::new());
         };
         let mut readers = Vec::new();
-        for name in key.keys().map_err(|e| port_error(context(), e))? {
+        for name in key.keys().map_err(|e| port_error(context(), &e))? {
             if let Ok(endpoint) = name.parse::<EndpointId>()
                 && self.reader(endpoint)?.is_some()
             {

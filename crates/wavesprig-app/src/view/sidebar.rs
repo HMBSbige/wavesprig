@@ -129,49 +129,51 @@ pub(super) fn show(
             }
         });
 
-    let mut language = None;
-    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        language = language_picker(ui, l);
-        ui.add_space(4.0);
-        for (page, label) in [
-            (Page::Recovery, t!(l, "nav-recovery")),
-            (Page::Obs, t!(l, "nav-obs")),
-        ] {
-            let selected = state.page == page;
-            let response = nav_row(ui, selected, 38.0, &label, |painter, rect, p| {
-                let color = if selected { p.accent } else { p.weak };
-                let c = pos2(rect.left() + 6.0, rect.center().y);
-                let stroke = Stroke::new(1.6, color);
-                painter.circle_stroke(c, 5.5, stroke);
-                if page == Page::Recovery {
-                    for delta in [vec2(3.0, 0.0), vec2(0.0, 3.0)] {
-                        painter.line_segment([c - delta, c + delta], stroke);
+    let language = ui
+        .with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let language = language_picker(ui, l);
+            ui.add_space(4.0);
+            for (page, label) in [
+                (Page::Recovery, t!(l, "nav-recovery")),
+                (Page::Obs, t!(l, "nav-obs")),
+            ] {
+                let selected = state.page == page;
+                let response = nav_row(ui, selected, 38.0, &label, |painter, rect, p| {
+                    let color = if selected { p.accent } else { p.weak };
+                    let c = pos2(rect.left() + 6.0, rect.center().y);
+                    let stroke = Stroke::new(1.6, color);
+                    painter.circle_stroke(c, 5.5, stroke);
+                    if page == Page::Recovery {
+                        for delta in [vec2(3.0, 0.0), vec2(0.0, 3.0)] {
+                            painter.line_segment([c - delta, c + delta], stroke);
+                        }
+                    } else {
+                        painter.circle_filled(c, 2.8, color);
                     }
-                } else {
-                    painter.circle_filled(c, 2.8, color);
+                    painter.text(
+                        pos2(rect.left() + 22.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &label,
+                        FontId::proportional(14.0),
+                        p.strong,
+                    );
+                });
+                if response.clicked() {
+                    state.page = page;
                 }
-                painter.text(
-                    pos2(rect.left() + 22.0, rect.center().y),
-                    Align2::LEFT_CENTER,
-                    &label,
-                    FontId::proportional(14.0),
-                    p.strong,
-                );
-            });
-            if response.clicked() {
-                state.page = page;
             }
-        }
-        ui.separator();
-    });
-    if let Some(choice) = language {
-        locale.set_choice(choice);
-        out.push(Command::SetLanguage(choice.map(|l| l.tag().to_owned())));
+            ui.separator();
+            language
+        })
+        .inner;
+    if language != l.choice() {
+        locale.set_choice(language);
+        out.push(Command::SetLanguage(language.map(|l| l.tag().to_owned())));
     }
 }
 
-fn language_picker(ui: &mut Ui, l: &Locale) -> Option<Option<Language>> {
+fn language_picker(ui: &mut Ui, l: &Locale) -> Option<Language> {
     let name = |choice: Option<Language>| match choice {
         Some(language) => language.native_name().to_owned(),
         None => t!(l, "language-system"),
@@ -191,5 +193,5 @@ fn language_picker(ui: &mut Ui, l: &Locale) -> Option<Option<Language>> {
             .response
             .labelled_by(label.id);
     });
-    (choice != l.choice()).then_some(choice)
+    choice
 }

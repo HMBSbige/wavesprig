@@ -3,6 +3,8 @@
 use std::f64::consts::PI;
 use std::sync::Arc;
 
+use crate::planar_capacity;
+
 const PASSBAND_HZ: f64 = 20_000.0;
 /// 过渡带半宽的下限（占较低采样率的比例）；采样率低于约 44 kHz 时通带随之收窄。
 const MIN_HALF_TRANSITION: f64 = 0.04;
@@ -33,7 +35,7 @@ impl SincKernel {
         let transition = 2.0 * PI * 2.0 * half_transition_hz / input;
         // Kaiser 估算：阶数约为 (A - 7.95) / (2.285 Δω)。
         let order = (STOPBAND_DB - 7.95) / (2.285 * transition);
-        let half = ((order.ceil() as usize + 2) / 2).clamp(1, MAX_HALF_LEN);
+        let half = (order.ceil() as usize / 2 + 1).min(MAX_HALF_LEN);
         let phases = (PHASES_AT_NYQUIST * 2.0 * cutoff).ceil().max(1.0) as usize;
         let beta = 0.1102 * (STOPBAND_DB - 8.7);
         let i0_beta = bessel_i0(beta);
@@ -88,9 +90,20 @@ impl Interpolator {
         output: PlanarMut<'_>,
         frames: usize,
     ) {
+        if frames == 0 || input.channels == 0 {
+            return;
+        }
+        let PlanarMut { data, stride } = output;
+        assert!(frames <= planar_capacity(data.len(), input.channels, stride));
         let kernel = &self.kernel;
         let taps = 2 * kernel.half;
         let phases = kernel.phases as f64;
+        let available = planar_capacity(input.data.len(), input.channels, input.stride);
+        let centers = kernel.half - 1..available.saturating_sub(kernel.half);
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "核表末尾有额外一行，输入窗口中心和输出帧数均已检查"
+        )]
         for j in 0..frames {
             let x = start + j as f64 * step;
             let whole = x.floor();
@@ -102,11 +115,15 @@ impl Interpolator {
             for ((c, &a), &b) in self.coefs.iter_mut().zip(lo).zip(hi) {
                 *c = a + frac * (b - a);
             }
-            let first = usize::try_from(whole as i64 - kernel.half as i64 + 1)
-                .expect("interpolation window starts before the input");
+            let center = whole as usize;
+            assert!(
+                whole >= 0.0 && centers.contains(&center),
+                "interpolation window outside input"
+            );
+            let first = center - centers.start;
             for ch in 0..input.channels {
                 let window = &input.data[ch * input.stride + first..][..taps];
-                output.data[ch * output.stride + j] = dot(&self.coefs, window);
+                data[ch * stride + j] = dot(&self.coefs, window);
             }
         }
     }
@@ -132,8 +149,8 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     let (a8, a_rest) = a.as_chunks::<8>();
     let (b8, b_rest) = b.as_chunks::<8>();
     for (x, y) in a8.iter().zip(b8) {
-        for k in 0..8 {
-            acc[k] += x[k] * y[k];
+        for ((sum, x), y) in acc.iter_mut().zip(x).zip(y) {
+            *sum += x * y;
         }
     }
     let tail: f32 = a_rest.iter().zip(b_rest).map(|(x, y)| x * y).sum();
@@ -156,7 +173,7 @@ fn bessel_i0(x: f64) -> f64 {
     let mut term = 1.0;
     let mut sum = 1.0;
     for k in 1..200 {
-        term *= quarter_sq / (k * k) as f64;
+        term *= quarter_sq / f64::from(k * k);
         sum += term;
         if term < sum * 1e-17 {
             break;
@@ -273,7 +290,7 @@ mod tests {
         let half = kernel.half_len();
         let mut interpolator = Interpolator::new(kernel);
         let input: Vec<f32> = (0..40_000)
-            .map(|k| (2.0 * PI * 30_000.0 * k as f64 / 96_000.0).sin() as f32)
+            .map(|k| (2.0 * PI * 30_000.0 * f64::from(k) / 96_000.0).sin() as f32)
             .collect();
         let mut output = vec![0.0; 4800];
         interpolator.render(

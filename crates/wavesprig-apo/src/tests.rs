@@ -228,11 +228,11 @@ fn class_object_and_factory_contract() {
     // SAFETY: 参数有效。
     unsafe {
         assert_eq!(
-            DllGetClassObject(&other, &IClassFactory::IID, &mut out),
+            DllGetClassObject(&raw const other, &IClassFactory::IID, &raw mut out),
             CLASS_E_CLASSNOTAVAILABLE
         );
         assert_eq!(
-            DllGetClassObject(ptr::null(), &IClassFactory::IID, &mut out),
+            DllGetClassObject(ptr::null(), &IClassFactory::IID, &raw mut out),
             E_POINTER
         );
         assert_eq!(
@@ -240,7 +240,11 @@ fn class_object_and_factory_contract() {
             E_POINTER
         );
         assert_eq!(
-            DllGetClassObject(&crate::com::CLSID, &IAudioProcessingObject::IID, &mut out),
+            DllGetClassObject(
+                &crate::com::CLSID,
+                &IAudioProcessingObject::IID,
+                &raw mut out
+            ),
             E_NOINTERFACE
         );
     }

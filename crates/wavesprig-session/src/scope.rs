@@ -35,7 +35,7 @@ pub(crate) enum Posted {
 }
 
 impl Posted {
-    pub const NOTHING: Self = Self::Streams {
+    pub(crate) const NOTHING: Self = Self::Streams {
         endpoint: None,
         keys: BTreeSet::new(),
     };
@@ -51,7 +51,7 @@ impl Posted {
         }
     }
 
-    pub fn selection(&self, endpoint: Option<EndpointId>) -> Selection {
+    pub(crate) fn selection(&self, endpoint: Option<EndpointId>) -> Selection {
         match self {
             Self::All => Selection::All,
             Self::Streams {
@@ -75,7 +75,7 @@ struct ScopeState {
 }
 
 impl Scope {
-    pub fn new(scope: &CaptureScope) -> Arc<Self> {
+    pub(crate) fn new(scope: &CaptureScope) -> Arc<Self> {
         let posted = (0, Posted::initial(scope));
         let this = Arc::new(Self {
             mailbox: Mailbox::default(),
@@ -89,7 +89,7 @@ impl Scope {
         this
     }
 
-    pub fn set(
+    pub(crate) fn set(
         &self,
         scope: &CaptureScope,
         generation: u64,
@@ -116,11 +116,11 @@ impl Scope {
         }
     }
 
-    pub fn selection(&self, endpoint: Option<EndpointId>) -> Selection {
+    pub(crate) fn selection(&self, endpoint: Option<EndpointId>) -> Selection {
         lock(&self.state).posted.1.selection(endpoint)
     }
 
-    pub fn status(&self) -> ScopeStatus {
+    pub(crate) fn status(&self) -> ScopeStatus {
         lock(&self.state).status.clone()
     }
 

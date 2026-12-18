@@ -10,10 +10,10 @@ use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE};
 pub(crate) struct Machine(Option<String>);
 
 impl Machine {
-    pub const SYSTEM: Self = Self(None);
+    pub(crate) const SYSTEM: Self = Self(None);
 
     #[cfg(test)]
-    pub fn under(root: &str) -> Self {
+    pub(crate) fn under(root: &str) -> Self {
         Self(Some(root.to_owned()))
     }
 
@@ -25,7 +25,7 @@ impl Machine {
     }
 
     /// 拒绝自身和其他代理，防止循环托管或重复分流。
-    pub fn hosted(&self, proxy: GUID) -> Result<GUID, String> {
+    pub(crate) fn hosted(&self, proxy: GUID) -> Result<GUID, String> {
         let text = self
             .open(&class_key(proxy))
             .and_then(|key| key.get_string(HOSTS_VALUE))
@@ -45,7 +45,7 @@ impl Machine {
         Ok(hosted)
     }
 
-    pub fn device_class_server(&self, clsid: GUID) -> Option<PathBuf> {
+    pub(crate) fn device_class_server(&self, clsid: GUID) -> Option<PathBuf> {
         let class = self.open(APO_DEVICE_CLASS_KEY).ok()?;
         let server = wavesprig_registration::device_class_server(&class, &format!("{{{clsid:?}}}"))
             .ok()??;

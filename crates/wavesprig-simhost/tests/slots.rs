@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use std::{collections::HashMap, env};
 
 use wavesprig_core::{EndpointId, StreamKey};

@@ -29,7 +29,7 @@ pub(crate) struct Dacl {
 }
 
 impl Dacl {
-    pub fn descriptor(&self) -> Result<Owned<HLOCAL>> {
+    pub(crate) fn descriptor(&self) -> Result<Owned<HLOCAL>> {
         let mut sddl = String::from("D:P");
         for (sids, access) in [(&self.full, FULL_ACCESS), (&self.read, READ_ACCESS)] {
             for sid in sids {
@@ -42,7 +42,7 @@ impl Dacl {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 &HSTRING::from(sddl),
                 SDDL_REVISION_1,
-                &mut sd,
+                &raw mut sd,
                 None,
             )
         }?;
@@ -54,7 +54,7 @@ impl Dacl {
 fn sid_to_string(sid: PSID) -> Result<String> {
     let mut text = PWSTR::null();
     // SAFETY: sid 来自仍存活的系统缓冲区，输出指针有效。
-    unsafe { ConvertSidToStringSidW(sid, &mut text) }?;
+    unsafe { ConvertSidToStringSidW(sid, &raw mut text) }?;
     // SAFETY: 转换成功，字符串由调用方以 LocalFree 释放。
     let _free = unsafe { Owned::new(HLOCAL(text.0.cast())) };
     // SAFETY: API 返回以 NUL 结尾的宽字符串。
@@ -68,7 +68,7 @@ pub(crate) fn canonical_sid(text: &str) -> Option<String> {
     }
     let mut sid = PSID::default();
     // SAFETY: 输入不含内嵌 NUL，输出指针有效。
-    unsafe { ConvertStringSidToSidW(&HSTRING::from(text), &mut sid) }.ok()?;
+    unsafe { ConvertStringSidToSidW(&HSTRING::from(text), &raw mut sid) }.ok()?;
     // SAFETY: 转换成功，SID 由调用方以 LocalFree 释放。
     let _free = unsafe { Owned::new(HLOCAL(sid.0)) };
     sid_to_string(sid).ok()
@@ -81,10 +81,10 @@ pub(crate) struct Identity {
 }
 
 impl Identity {
-    pub fn current() -> Result<Self> {
+    pub(crate) fn current() -> Result<Self> {
         let mut token = HANDLE::default();
         // SAFETY: 当前进程伪句柄始终有效，输出指针有效。
-        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }?;
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) }?;
         // SAFETY: OpenProcessToken 返回独占句柄。
         let token = unsafe { Owned::new(token) };
         Ok(Self {
@@ -93,7 +93,7 @@ impl Identity {
         })
     }
 
-    pub fn trusts(&self, owner: &str) -> bool {
+    pub(crate) fn trusts(&self, owner: &str) -> bool {
         [SYSTEM_SID, &self.user, &self.owner].contains(&owner)
     }
 }
@@ -102,7 +102,7 @@ impl Identity {
 fn token_sid(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Result<String> {
     let mut len = 0;
     // SAFETY: 不传缓冲时 API 只写 `len`。
-    let _ = unsafe { GetTokenInformation(token, class, None, 0, &mut len) };
+    let _ = unsafe { GetTokenInformation(token, class, None, 0, &raw mut len) };
     let mut buffer = vec![0u64; (len as usize).div_ceil(8)];
     // SAFETY: 缓冲至少 `len` 字节且按 8 字节对齐。
     unsafe {
@@ -111,7 +111,7 @@ fn token_sid(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Result<String> {
             class,
             Some(buffer.as_mut_ptr().cast()),
             len,
-            &mut len,
+            &raw mut len,
         )
     }?;
     // SAFETY: 两种结构都以指向同一缓冲内 SID 的指针开头。
@@ -128,11 +128,11 @@ pub(crate) fn owner_of(handle: HANDLE) -> Result<String> {
             handle,
             SE_KERNEL_OBJECT,
             OWNER_SECURITY_INFORMATION,
-            Some(&mut owner),
+            Some(&raw mut owner),
             None,
             None,
             None,
-            Some(&mut sd),
+            Some(&raw mut sd),
         )
     }
     .ok()?;
@@ -150,7 +150,7 @@ pub(crate) mod inspect {
 
     use super::*;
 
-    pub fn dacl_of(handle: HANDLE) -> Result<(bool, Vec<(String, u32)>)> {
+    pub(crate) fn dacl_of(handle: HANDLE) -> Result<(bool, Vec<(String, u32)>)> {
         let mut dacl: *mut ACL = std::ptr::null_mut();
         let mut sd = PSECURITY_DESCRIPTOR::default();
         // SAFETY: 输出指针有效，dacl 借用返回的描述符。
@@ -161,9 +161,9 @@ pub(crate) mod inspect {
                 DACL_SECURITY_INFORMATION,
                 None,
                 None,
-                Some(&mut dacl),
+                Some(&raw mut dacl),
                 None,
-                Some(&mut sd),
+                Some(&raw mut sd),
             )
         }
         .ok()?;
@@ -171,7 +171,7 @@ pub(crate) mod inspect {
         let _free = unsafe { Owned::new(HLOCAL(sd.0)) };
         let (mut control, mut revision) = (0u16, 0u32);
         // SAFETY: `sd` 有效。
-        unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) }?;
+        unsafe { GetSecurityDescriptorControl(sd, &raw mut control, &raw mut revision) }?;
         assert!(!dacl.is_null());
         // SAFETY: 对象有 DACL 时 `dacl` 指向 `sd` 内的 ACL。
         let count = unsafe { (*dacl).AceCount };
@@ -179,7 +179,7 @@ pub(crate) mod inspect {
         for i in 0..u32::from(count) {
             let mut ace = std::ptr::null_mut();
             // SAFETY: 下标在 AceCount 内。
-            unsafe { GetAce(dacl, i, &mut ace) }?;
+            unsafe { GetAce(dacl, i, &raw mut ace) }?;
             // SAFETY: 本模块只创建允许项，其 SID 紧随掩码存放。
             let ace = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
             assert_eq!(ace.Header.AceType, 0, "只应有允许项");

@@ -56,6 +56,10 @@ pub enum Tone {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "音效开关、待处理事务、音频保护和旁路观测彼此独立，允许同时成立"
+)]
 pub(crate) struct Inputs<'a> {
     pub(crate) state: Option<EndpointState>,
     pub(crate) deployment: &'a Deployment,
@@ -154,12 +158,11 @@ impl Health {
     pub fn tone(&self) -> Tone {
         match self {
             Self::Receiving { .. } => Tone::Good,
-            Self::Waiting => Tone::Info,
             Self::NotEnabled {
                 deployment: Deployment::Unsupported { .. },
             }
             | Self::Unavailable { .. } => Tone::Neutral,
-            Self::NotEnabled { .. } => Tone::Info,
+            Self::Waiting | Self::NotEnabled { .. } => Tone::Info,
             Self::Overridden | Self::EffectsDisabled | Self::Unrecorded | Self::Bypassed { .. } => {
                 Tone::Warning
             }
@@ -480,11 +483,11 @@ mod tests {
             .actions(deployment)
         };
         assert_eq!(not_enabled(&Deployment::Ready), [Enable]);
-        assert!(
+        assert_eq!(
             not_enabled(&Deployment::Unsupported {
                 reasons: Vec::new()
-            })
-            .is_empty()
+            }),
+            []
         );
     }
 }

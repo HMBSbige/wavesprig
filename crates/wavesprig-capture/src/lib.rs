@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! 从 Hub 逐流读取原始采样，或按调用方提供的 QPC 时钟对齐、混音并输出。
 
 mod engine;

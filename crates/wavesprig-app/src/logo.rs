@@ -1,6 +1,7 @@
 use eframe::egui::{ColorImage, Context, IconData, Id, TextureHandle, TextureOptions};
 use eframe::icon_data::from_png_bytes;
 
+#[expect(clippy::expect_used, reason = "图标随程序嵌入，界面渲染测试覆盖解码")]
 pub fn icon() -> IconData {
     from_png_bytes(include_bytes!("../../../assets/icon.png")).expect("图标是有效的 PNG")
 }

@@ -119,8 +119,8 @@ impl Endpoints {
         // SAFETY: 枚举器与回调对象有效；回调在 Drop 中注销。
         unsafe {
             self.enumerator
-                .RegisterEndpointNotificationCallback(&client)?
-        };
+                .RegisterEndpointNotificationCallback(&client)?;
+        }
         Ok(EndpointWatcher {
             enumerator: self.enumerator.clone(),
             client,
@@ -266,7 +266,7 @@ struct NotificationClient {
     callback: Box<dyn Fn(EndpointEvent) + Send + Sync>,
 }
 
-fn parse_device(id: &PCWSTR) -> Option<EndpointId> {
+fn parse_device(id: PCWSTR) -> Option<EndpointId> {
     if id.is_null() {
         return None;
     }
@@ -276,21 +276,21 @@ fn parse_device(id: &PCWSTR) -> Option<EndpointId> {
 
 impl IMMNotificationClient_Impl for NotificationClient_Impl {
     fn OnDeviceStateChanged(&self, id: &PCWSTR, state: DEVICE_STATE) -> windows::core::Result<()> {
-        if let Some(id) = parse_device(id) {
+        if let Some(id) = parse_device(*id) {
             (self.callback)(EndpointEvent::StateChanged(id, endpoint_state(state)));
         }
         Ok(())
     }
 
     fn OnDeviceAdded(&self, id: &PCWSTR) -> windows::core::Result<()> {
-        if let Some(id) = parse_device(id) {
+        if let Some(id) = parse_device(*id) {
             (self.callback)(EndpointEvent::Added(id));
         }
         Ok(())
     }
 
     fn OnDeviceRemoved(&self, id: &PCWSTR) -> windows::core::Result<()> {
-        if let Some(id) = parse_device(id) {
+        if let Some(id) = parse_device(*id) {
             (self.callback)(EndpointEvent::Removed(id));
         }
         Ok(())
@@ -303,13 +303,13 @@ impl IMMNotificationClient_Impl for NotificationClient_Impl {
         id: &PCWSTR,
     ) -> windows::core::Result<()> {
         if flow == eRender && role == eConsole {
-            (self.callback)(EndpointEvent::DefaultChanged(parse_device(id)));
+            (self.callback)(EndpointEvent::DefaultChanged(parse_device(*id)));
         }
         Ok(())
     }
 
     fn OnPropertyValueChanged(&self, id: &PCWSTR, key: &PROPERTYKEY) -> windows::core::Result<()> {
-        if let Some(id) = parse_device(id) {
+        if let Some(id) = parse_device(*id) {
             (self.callback)(EndpointEvent::PropertyChanged(id, *key));
         }
         Ok(())
@@ -357,7 +357,7 @@ impl VolumeWatcher {
         // SAFETY: 接口有效，只读查询，输出指针有效。
         unsafe {
             self.volume
-                .GetVolumeRange(&mut min_db, &mut max_db, &mut step_db)?;
+                .GetVolumeRange(&raw mut min_db, &raw mut max_db, &raw mut step_db)?;
             Ok(VolumeLevel {
                 db: self.volume.GetMasterVolumeLevel()?,
                 max_db,

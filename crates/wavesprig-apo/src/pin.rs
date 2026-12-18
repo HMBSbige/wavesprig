@@ -38,7 +38,10 @@ pub(crate) struct Pins {
 impl Pins {
     /// # Safety
     /// 实例范围在返回值存活期间有效，且独占它覆盖的页。
-    pub unsafe fn acquire(instance: *const u8, len: usize) -> (Self, Vec<(&'static str, Error)>) {
+    pub(crate) unsafe fn acquire(
+        instance: *const u8,
+        len: usize,
+    ) -> (Self, Vec<(&'static str, Error)>) {
         let mut errors = Vec::new();
         let instance = if fault::hit(Fault::InstanceLock) {
             Err(Error::from_hresult(E_FAIL))
@@ -98,7 +101,7 @@ fn lock_image() -> Result<PageLock> {
         GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             PCWSTR(lock_image as *const u16),
-            &mut module,
+            &raw mut module,
         )
     }?;
     let mut info = MODULEINFO::default();
@@ -107,7 +110,7 @@ fn lock_image() -> Result<PageLock> {
         K32GetModuleInformation(
             GetCurrentProcess(),
             module,
-            &mut info,
+            &raw mut info,
             size_of::<MODULEINFO>() as u32,
         )
     }

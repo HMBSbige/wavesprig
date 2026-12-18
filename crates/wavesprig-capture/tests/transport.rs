@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! 走真实 wavesprig-transport（堆内存 Hub）的写者与读者。
 
 use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};

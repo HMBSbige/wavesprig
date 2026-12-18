@@ -22,7 +22,7 @@ fn uncompressed(media: &IAudioMediaType) -> Option<UNCOMPRESSEDAUDIOFORMAT> {
     }
     let mut format = UNCOMPRESSEDAUDIOFORMAT::default();
     // SAFETY: 媒体类型有效，输出缓冲区与结构同长。
-    unsafe { media.GetUncompressedAudioFormat(&mut format) }.ok()?;
+    unsafe { media.GetUncompressedAudioFormat(&raw mut format) }.ok()?;
     Some(format)
 }
 
@@ -95,7 +95,7 @@ pub(crate) struct Connection {
 impl Connection {
     /// # Safety
     /// `descriptor` 为空或指向有效的连接描述。
-    pub unsafe fn read(descriptor: *const APO_CONNECTION_DESCRIPTOR) -> Option<Self> {
+    pub(crate) unsafe fn read(descriptor: *const APO_CONNECTION_DESCRIPTOR) -> Option<Self> {
         // SAFETY: 由调用方保证。
         let descriptor = unsafe { descriptor.as_ref() }?;
         Some(Self {
@@ -106,7 +106,7 @@ impl Connection {
 }
 
 impl Layout {
-    pub fn new(input: &Connection, output: &Connection) -> Self {
+    pub(crate) fn new(input: &Connection, output: &Connection) -> Self {
         let max_frames = input.max_frames.min(output.max_frames);
         let frame = |c: &Connection| c.format.as_ref().and_then(frame_bytes);
         let transfer = match (frame(input), frame(output)) {
@@ -115,7 +115,7 @@ impl Layout {
                 if i == o
                     && i.get()
                         .checked_mul(max_frames as usize)
-                        .is_some_and(|n| n <= isize::MAX as usize) =>
+                        .is_some_and(|n| isize::try_from(n).is_ok()) =>
             {
                 Transfer::Bytes(i)
             }

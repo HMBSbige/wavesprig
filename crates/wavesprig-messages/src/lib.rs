@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! 应用、安装程序和 OBS 共用的领域文案。
 
 use std::borrow::Borrow;

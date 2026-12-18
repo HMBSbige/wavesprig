@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 mod common;
 
 use std::collections::BTreeSet;
@@ -10,8 +12,8 @@ use wavesprig_deploy::memory::{Fault, MemorySystem};
 use wavesprig_deploy::ports::{AudioService, EffectStore, PortError, ServiceControl};
 use wavesprig_deploy::{
     APO_CLSID, Assessment, AudioProcess, ComponentRegistration, Conflict, DeployError, Deployer,
-    FxSnapshot, FxValue, LFX, Merge, Outcome, PropertyKey, Reason, Report, RetainReason, Retained,
-    SFX_MODES, Status, chain_clsids, pid, proxy_clsid,
+    DeploymentState, FxSnapshot, FxValue, LFX, Merge, Outcome, PropertyKey, Reason, Report,
+    RetainReason, Retained, SFX_MODES, Status, chain_clsids, pid, proxy_clsid,
 };
 
 fn enable(system: &MemorySystem, endpoint: EndpointId) -> Report {
@@ -704,7 +706,7 @@ fn unknown_removal_process_heals_after_restart() {
         succeeded(&uninstall(&system)),
         (Outcome::Uninstalled { retained: None, .. }, true)
     ));
-    assert_eq!(deployment(&system.world()), Default::default());
+    assert_eq!(deployment(&system.world()), DeploymentState::default());
 }
 
 fn not_restarted() -> Outcome {

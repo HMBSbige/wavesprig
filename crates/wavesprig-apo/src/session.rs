@@ -17,7 +17,6 @@ use windows::Win32::Media::Audio::Apo::{
 };
 
 use crate::{
-    fault::{self, Fault},
     format::{Layout, Transfer},
     guard,
 };
@@ -47,7 +46,7 @@ pub(crate) struct Tap {
 
 impl Tap {
     /// 必须先解锁再发布结束。槽可立即复用，VirtualUnlock 不计嵌套，晚解锁会误解新流的锁。
-    pub fn end(self, now: Qpc) {
+    pub(crate) fn end(self, now: Qpc) {
         drop(self.lock);
         self.stream.end(now);
     }
@@ -67,7 +66,7 @@ pub(crate) struct SessionCell {
 unsafe impl Sync for SessionCell {}
 
 impl SessionCell {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             state: AtomicU8::new(UNLOCKED),
             session: UnsafeCell::new(None),
@@ -75,14 +74,14 @@ impl SessionCell {
     }
 
     /// 未锁定或并发回调时立即放弃。
-    pub fn enter(&self) -> Option<Entered<'_>> {
+    pub(crate) fn enter(&self) -> Option<Entered<'_>> {
         self.state
             .compare_exchange(READY, BUSY, Ordering::Acquire, Ordering::Relaxed)
             .ok()?;
         Some(Entered(self))
     }
 
-    pub fn replace(&self, next: Option<Session>) -> Option<Session> {
+    pub(crate) fn replace(&self, next: Option<Session>) -> Option<Session> {
         let mut current = self.state.load(Ordering::Relaxed);
         loop {
             if current == BUSY {
@@ -138,7 +137,7 @@ impl Session {
     /// # Safety
     /// `input` 与 `output` 指向有效且不重叠的连接属性（签名为 'ACP2' 时为 V2 结构）；
     /// 非空缓冲至少容纳 `LockForProcess` 时声明的最大帧数。路由须为 [`Route::Passthrough`]。
-    pub unsafe fn process(
+    pub(crate) unsafe fn process(
         &mut self,
         qpc: Qpc,
         input: *const APO_CONNECTION_PROPERTY,
@@ -189,7 +188,7 @@ impl Session {
     /// # Safety
     /// `input` 指向有效的连接属性（签名为 'ACP2' 时为 V2 结构）；有效块的缓冲至少容纳锁定时
     /// 输入连接声明的最大帧数。
-    pub unsafe fn tap(
+    pub(crate) unsafe fn tap(
         &mut self,
         qpc: Qpc,
         input: *const APO_CONNECTION_PROPERTY,
@@ -219,9 +218,11 @@ impl Session {
         let stream = &mut tap.stream;
         // push 会自行记录坏块；只有 panic 才停止本次会话的分流，解锁时补记诊断。
         tap.failed = !guard::realtime(false, || {
-            if fault::hit(Fault::TapPanic) {
-                panic!("injected tap panic");
-            }
+            #[cfg(test)]
+            assert!(
+                !crate::fault::hit(crate::fault::Fault::TapPanic),
+                "injected tap panic"
+            );
             // SAFETY: 有效块的帧数不超过输入缓冲容量，分流格式为 float32，
             // 因此可读 `frames * channels` 个采样。
             let _ = unsafe { stream.push(samples, block) };

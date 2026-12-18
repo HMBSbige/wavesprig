@@ -178,7 +178,7 @@ impl HubWriter {
         now: Qpc,
     ) -> Option<StreamWriter> {
         let w = self.write;
-        let slot = &self.mapped.hub().slots[index];
+        let slot = self.mapped.hub().slot(index);
         let generation = observed.next_generation();
         let claiming = State::new(Status::Claiming, generation, self.host.pid);
         // Acquire：与前任结束时的 Release 配对，本代写入在修改序上位于前任之后。
@@ -350,7 +350,7 @@ impl StreamWriter {
     }
 
     fn shared(&self) -> &Slot {
-        &self.mapped.hub().slots[self.key.slot]
+        self.mapped.hub().slot(self.key.slot)
     }
 
     fn ring(&self) -> &[Word32] {
@@ -412,7 +412,7 @@ impl StreamWriter {
         if block.engine_time.is_some() {
             bits |= flags::ENGINE_TIME;
         }
-        let d = &slot.blocks[(self.next_block % BLOCKS_PER_STREAM as u64) as usize];
+        let d = slot.descriptor(self.next_block);
         d.frame_position
             .store(w, self.frame_position, Ordering::Relaxed);
         d.ring_position.store(w, ring_start, Ordering::Relaxed);
@@ -435,7 +435,7 @@ impl StreamWriter {
         self.discontinuity = true;
         self.dropped_blocks = self.dropped_blocks.wrapping_add(1);
         let hub = self.mapped.hub();
-        let control = &hub.slots[self.key.slot].control;
+        let control = &hub.slot(self.key.slot).control;
         control
             .dropped_blocks
             .store(self.write, self.dropped_blocks, Ordering::Relaxed);

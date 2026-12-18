@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! 部署规划只依赖效果快照和注册目录；事务、恢复和音频保护经 ports 访问系统。
 
 mod catalog;

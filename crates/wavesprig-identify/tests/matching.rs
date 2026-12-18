@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! 电平匹配：合成的语音、音乐、游戏包络，加增益、延迟、压缩、漏采、噪声与一会话多流。
 mod common;
 
@@ -29,7 +31,7 @@ enum Content {
 fn envelope(content: Content, periods: usize, rng: &mut Prng) -> Vec<f32> {
     let mut env = vec![0f32; periods];
     match content {
-        Content::Speech => {
+        Speech => {
             let mut p = rng.below(0, 50) as usize;
             while p < periods {
                 let phrase_end = p + rng.below(100, 400) as usize;
@@ -49,7 +51,7 @@ fn envelope(content: Content, periods: usize, rng: &mut Prng) -> Vec<f32> {
                 p += rng.below(20, 120) as usize;
             }
         }
-        Content::Music => {
+        Music => {
             let beat = rng.below(40, 67) as usize;
             let phase = rng.below(0, beat as u64) as usize;
             let base = rng.range(-16.0, -8.0) as f32;
@@ -62,7 +64,7 @@ fn envelope(content: Content, periods: usize, rng: &mut Prng) -> Vec<f32> {
                 *v = lin(base + drift - 5.0 + accent);
             }
         }
-        Content::Game => {
+        Game => {
             let ambient = rng.range(-42.0, -30.0) as f32;
             let mut p = 0;
             loop {
@@ -80,8 +82,8 @@ fn envelope(content: Content, periods: usize, rng: &mut Prng) -> Vec<f32> {
                 *v = lin(ambient + rng.range(-2.0, 2.0) as f32).max(*v);
             }
         }
-        Content::Tone => env.fill(lin(-18.0)),
-        Content::Beep => {
+        Tone => env.fill(lin(-18.0)),
+        Beep => {
             let phase = rng.below(0, 100) as usize;
             for (p, v) in env.iter_mut().enumerate() {
                 *v = if (p + phase) % 100 < 50 {
@@ -91,7 +93,7 @@ fn envelope(content: Content, periods: usize, rng: &mut Prng) -> Vec<f32> {
                 };
             }
         }
-        Content::Silence => {}
+        Silence => {}
     }
     for v in &mut env {
         if *v > 0.0 {

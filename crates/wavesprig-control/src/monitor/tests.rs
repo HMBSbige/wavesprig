@@ -226,7 +226,7 @@ fn capture_state_follows_the_selection_and_the_rule() {
         }
     );
     assert_eq!(shown[1].source, Source::Unknown);
-    assert!(shown[0].stats.as_ref().is_some_and(|s| s.drift_ppm == 1.5));
+    assert_eq!(shown[0].stats.as_ref().map(|s| s.drift_ppm), Some(1.5));
     assert!(shown[1].stats.is_none());
 
     // 逐流选择不按应用判定：未勾选即不在范围。

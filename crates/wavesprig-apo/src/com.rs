@@ -330,7 +330,7 @@ unsafe extern "system" fn get_registration_properties(
 fn registration(clsid: GUID) -> APO_REG_PROPERTIES {
     let mut properties = APO_REG_PROPERTIES {
         clsid,
-        Flags: APO_FLAG(apo::APO_FLAGS as i32),
+        Flags: APO_FLAG(apo::APO_FLAGS.cast_signed()),
         u32MajorVersion: apo::APO_MAJOR_VERSION,
         u32MinorVersion: apo::APO_MINOR_VERSION,
         u32MinInputConnections: 1,
@@ -349,8 +349,8 @@ fn registration(clsid: GUID) -> APO_REG_PROPERTIES {
 
 /// 截断到缓冲容量并保留结尾的 NUL。
 fn copy_wide(buffer: &mut [u16], text: &str) {
-    let capacity = buffer.len() - 1;
-    for (slot, unit) in buffer[..capacity].iter_mut().zip(text.encode_utf16()) {
+    let capacity = buffer.len().saturating_sub(1);
+    for (slot, unit) in buffer.iter_mut().take(capacity).zip(text.encode_utf16()) {
         *slot = unit;
     }
 }
@@ -550,8 +550,8 @@ unsafe extern "system" fn apo_process(
             unsafe {
                 child
                     .rt
-                    .APOProcess(input_count, inputs, output_count, outputs)
-            };
+                    .APOProcess(input_count, inputs, output_count, outputs);
+            }
         }
         // SAFETY: 引擎提供连接属性和满足锁定容量的缓冲区。
         None => guard::realtime((), || unsafe { object.effect.process(qpc, input, output) }),
@@ -702,6 +702,10 @@ unsafe extern "system" fn create_instance(
         // SAFETY: `this` 是存活的工厂。
         let class = &unsafe { factory(this) }.class;
         let layout = Layout::new::<Object>();
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "alloc 按 Object 的布局分配，保证页对齐"
+        )]
         // SAFETY: 布局大小非零。
         let object = unsafe { alloc::alloc(layout) }.cast::<Object>();
         if object.is_null() {
@@ -750,7 +754,7 @@ unsafe extern "system" fn create_instance(
         }
         // SAFETY: `inner` 是刚创建的对象；查询后释放初始引用，失败时对象随之销毁。
         unsafe {
-            let result = inner_query(inner, &iid, out);
+            let result = inner_query(inner, &raw const iid, out);
             inner_release(inner);
             result
         }
@@ -763,11 +767,12 @@ unsafe fn host(object: *mut Object, clsid: GUID, hosted: GUID, machine: &Machine
     // SAFETY: 中继是本对象内的有效 IUnknown；子 APO 存活期间对象不会释放。
     let created = unsafe {
         let relay = object.byte_add(RELAY).cast::<c_void>();
-        Child::create(
-            machine,
-            hosted,
-            IUnknown::from_raw_borrowed(&relay).expect("relay is non-null"),
-        )
+        #[expect(
+            clippy::expect_used,
+            reason = "relay 是存活 Object 内的接口地址，必定非空"
+        )]
+        let controller = IUnknown::from_raw_borrowed(&relay).expect("relay is non-null");
+        Child::create(machine, hosted, controller)
     };
     // SAFETY: 由调用方保证；创建期间子 APO 只经中继读取对象，此时已返回。
     let object = unsafe { &mut *object };

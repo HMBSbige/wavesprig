@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! 每端点分流设置与流来源确认的持久化。
 
 use std::collections::BTreeMap;
@@ -159,7 +161,7 @@ trait Document: Default + Serialize + serde::de::DeserializeOwned {
         };
         // 先检查版本，避免把未知格式当作损坏文件重建。
         let document: serde_json::Value = serde_json::from_slice(&bytes).map_err(corrupt)?;
-        let version = &document["version"];
+        let version = document.get("version").unwrap_or(&serde_json::Value::Null);
         if *version != Self::VERSION {
             return Err(SettingsError::UnsupportedVersion {
                 path: path.to_owned(),

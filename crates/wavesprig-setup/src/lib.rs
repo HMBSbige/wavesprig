@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod dll;
 mod inspect;
 mod text;
@@ -17,6 +19,8 @@ use wavesprig_win::{
     RegistryComponentRegistry, RegistryEffectStore, RegistryLayout, RegistryStateStore,
     dll_signature, is_elevated, port_error, program_files, validate_reader_sid,
 };
+
+use text::Texts;
 
 #[derive(Parser)]
 #[command(
@@ -117,42 +121,55 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>, apo: &[u8]) -> ExitCo
         protection: RegistryAudioProtection::new(&layout),
     };
     match cli {
-        Cli::Status { json } => read_only(setup.status(json)),
-        Cli::Plan { endpoint, json } => read_only(setup.plan(endpoint, json)),
+        Cli::Status { json } => read_only(setup.status(), json, Texts::status),
+        Cli::Plan { endpoint, json } => read_only(setup.plan(endpoint), json, Texts::plan),
         Cli::Write(command) => {
             let output = setup.write(command);
-            println!("{}", json(&output));
-            ExitCode::from(output.exit.code())
+            print_json(&output, output.exit)
         }
     }
 }
 
-fn json(value: &impl serde::Serialize) -> String {
-    serde_json::to_string_pretty(value).expect("output serializes")
+fn print_json(value: &impl serde::Serialize, exit: Exit) -> ExitCode {
+    match serde_json::to_string_pretty(value) {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::from(exit.code())
+        }
+        Err(error) => {
+            eprintln!("cannot serialize setup output: {error}");
+            ExitCode::from(Exit::Failed.code())
+        }
+    }
 }
 
-fn read_only(result: Result<String, Failure>) -> ExitCode {
+fn read_only<T: serde::Serialize>(
+    result: Result<T, Failure>,
+    json: bool,
+    render: fn(&Texts, &T) -> String,
+) -> ExitCode {
     match result {
-        Ok(text) => {
-            println!("{text}");
+        Ok(view) if json => print_json(&view, Exit::Success),
+        Ok(view) => {
+            println!("{}", render(&Texts::system(), &view));
             ExitCode::SUCCESS
         }
         Err(Failure(exit, error)) => {
-            eprintln!("{}", text::Texts::system().read_failed(&error));
+            eprintln!("{}", Texts::system().read_failed(&error));
             ExitCode::from(exit.code())
         }
     }
 }
 
 fn setup_lock() -> Result<NamedMutex, Failure> {
-    if !is_elevated().map_err(|e| Failure(Exit::Failed, port_error("query elevation", e)))? {
+    if !is_elevated().map_err(|e| Failure(Exit::Failed, port_error("query elevation", &e)))? {
         return Err(Failure(
             Exit::NotElevated,
             PortError::other("this command must run in an elevated process"),
         ));
     }
     NamedMutex::acquire(r"Global\WaveSprig.Setup", Duration::from_secs(30))
-        .map_err(|e| Failure(Exit::Failed, port_error("acquire the setup mutex", e)))?
+        .map_err(|e| Failure(Exit::Failed, port_error("acquire the setup mutex", &e)))?
         .ok_or_else(|| {
             Failure(
                 Exit::Busy,
@@ -219,7 +236,7 @@ impl Setup<'_> {
             audio_process_protected,
             signature: dll_signature(&installed.path).map_err(|e| {
                 *notes = dll::cleanup(&self.deployer, root, false);
-                Failure(Exit::Failed, port_error("check the DLL signature", e))
+                Failure(Exit::Failed, port_error("check the DLL signature", &e))
             })?,
         };
         let info = InstallInfo {
@@ -235,7 +252,7 @@ impl Setup<'_> {
     fn execute(&self, command: Mutation, output: &mut Output) -> Result<(), Failure> {
         let root = program_files()
             .map(|path| path.join(r"WaveSprig\apo"))
-            .map_err(|e| port_error("locate Program Files", e));
+            .map_err(|e| port_error("locate Program Files", &e));
         let mut install = || {
             let root = root
                 .as_deref()

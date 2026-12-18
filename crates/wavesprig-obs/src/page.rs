@@ -93,7 +93,7 @@ fn retire(observer: Observer) {
     }
 }
 
-pub fn build(instance: Option<&Instance>) -> *mut ObsProperties {
+pub(crate) fn build(instance: Option<&Instance>) -> *mut ObsProperties {
     let page = Box::new(Page {
         texts: text::current(),
         shared: instance.map(|i| Arc::clone(&i.shared)),
@@ -412,7 +412,7 @@ impl Page {
         let endpoints = Endpoints::new().and_then(|e| e.list()).unwrap_or_else(|e| {
             log(
                 ffi::LOG_WARNING,
-                &port_error("list playback devices", e).to_string(),
+                &port_error("list playback devices", &e).to_string(),
             );
             Vec::new()
         });
@@ -546,7 +546,7 @@ impl Page {
     }
 
     fn sync(&self, props: *mut ObsProperties, settings: Option<Data>, deadline: Instant) {
-        let raw = settings.map(Data::raw).unwrap_or_default();
+        let raw = settings.map_or_default(Data::raw);
         let config = scene::parse(&raw);
         let mode = raw.mode();
         let listed = matches!(mode, Some(CaptureMode::Include | CaptureMode::Exclude));
@@ -748,8 +748,7 @@ fn confirmed_value(stream: &ObservedStream) -> Value {
         stream
             .attribution
             .user_confirmed()
-            .map(ToString::to_string)
-            .unwrap_or_default(),
+            .map_or_default(ToString::to_string),
     )
 }
 

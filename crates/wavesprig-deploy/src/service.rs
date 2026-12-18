@@ -121,7 +121,7 @@ pub enum DeployError {
         conflict: Box<Conflict>,
         rollback: Rollback,
     },
-    #[error("storage access failed: {error}{}", rollback.as_ref().map(rollback_note).unwrap_or_default())]
+    #[error("storage access failed: {error}{}", rollback.as_ref().map_or_default(rollback_note))]
     Store {
         error: PortError,
         rollback: Option<Rollback>,
@@ -344,7 +344,7 @@ impl<'a> Deployer<'a> {
         server_path: &str,
     ) -> Report {
         self.run(Command::Enable, Some(endpoint), |state| {
-            self.enable_steps(state, endpoint, reader_sid, env, server_path)
+            self.enable_steps(state, endpoint, reader_sid, *env, server_path)
         })
     }
 
@@ -375,7 +375,7 @@ impl<'a> Deployer<'a> {
     /// 更新已有注册，不改动效果链。
     pub fn update(&self, env: &Environment, server_path: &str) -> Report {
         self.run(Command::Update, None, |state| {
-            check_environment(env)?;
+            check_environment(*env)?;
             let (_, mut catalog) = self.complete_scan(state, [])?;
             let components = registrations(state, &catalog, self.ports.components)?;
             let registered = !components.is_empty();
@@ -514,7 +514,11 @@ impl<'a> Deployer<'a> {
         let ours = our_clsids(ours, [&state, &next], &steps);
         state.journal = Some(Journal { operation, steps });
         self.save(&state)?;
-        let Journal { steps, .. } = state.journal.take().unwrap();
+        #[expect(
+            clippy::expect_used,
+            reason = "刚设置的日志只经 save 共享借用，仍在 state 中"
+        )]
+        let Journal { steps, .. } = state.journal.take().expect("journal set before save");
 
         // 回滚也可能移除刚加入的条目。清除日志失败时下次可重复回滚。
         let mut restore = |attempted: &[Step], rollback: &Rollback| {
@@ -526,7 +530,7 @@ impl<'a> Deployer<'a> {
             }
         };
         if let Err((failure, rollback, attempted)) = txn::execute(self.ports, &steps) {
-            restore(&steps[..attempted], &rollback);
+            restore(attempted, &rollback);
             return Err(match failure {
                 Failure::Conflict(conflict) => DeployError::Conflict { conflict, rollback },
                 Failure::Port(error) => DeployError::Store {
@@ -551,8 +555,12 @@ impl<'a> Deployer<'a> {
     }
 
     fn save(&self, state: &DeploymentState) -> Result<(), PortError> {
-        let json = (*state != DeploymentState::default()).then(|| state.to_json());
-        self.ports.state.save_state(json.as_deref())
+        if *state == DeploymentState::default() {
+            return self.ports.state.save_state(None);
+        }
+        let json = serde_json::to_string(state)
+            .map_err(|e| PortError::other(format!("cannot serialize deployment state: {e}")))?;
+        self.ports.state.save_state(Some(&json))
     }
 
     fn applied_entry(&self, steps: &[Step], ours: &BTreeSet<Uuid>) -> Result<bool, PortError> {
@@ -582,7 +590,7 @@ impl<'a> Deployer<'a> {
         state: &DeploymentState,
         endpoint: EndpointId,
         reader_sid: &str,
-        env: &Environment,
+        env: Environment,
         server_path: &str,
     ) -> Result<Change, DeployError> {
         check_environment(env)?;
@@ -592,7 +600,7 @@ impl<'a> Deployer<'a> {
         let existing = state.endpoints.get(&endpoint);
         let refused = |reasons| DeployError::Refused { reasons };
         let (record, changes, entries) =
-            match (existing, plan::assess(&snapshot, existing, env, &catalog)) {
+            match (existing, plan::assess(&snapshot, existing, &env, &catalog)) {
                 (Some(record), Assessment::Enabled) => (
                     EndpointRecord {
                         reader_sid: reader_sid.to_owned(),
@@ -603,7 +611,7 @@ impl<'a> Deployer<'a> {
                 ),
                 (Some(record), _) => {
                     let (plan, changes) =
-                        plan::plan_repair(&snapshot, record, env, &catalog).map_err(refused)?;
+                        plan::plan_repair(&snapshot, record, &env, &catalog).map_err(refused)?;
                     (plan.record(reader_sid), changes, plan.entries)
                 }
                 (None, Assessment::Ready { plan }) => {
@@ -824,8 +832,8 @@ fn our_clsids<'s>(
     known
 }
 
-fn check_environment(env: &Environment) -> Result<(), DeployError> {
-    let reasons = plan::environment_reasons(env);
+fn check_environment(env: Environment) -> Result<(), DeployError> {
+    let reasons = plan::environment_reasons(&env);
     if reasons.is_empty() {
         Ok(())
     } else {

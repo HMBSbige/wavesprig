@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 mod common;
 
 use std::collections::BTreeMap;
@@ -401,7 +403,9 @@ fn disable_restores_original_or_reverts_only_our_entries() {
             match recased.values.get_mut(&key) {
                 Some(FxValue::String(text)) => text.make_ascii_lowercase(),
                 Some(FxValue::MultiString(list)) => {
-                    list.iter_mut().for_each(|s| s.make_ascii_lowercase())
+                    for text in list {
+                        text.make_ascii_lowercase();
+                    }
                 }
                 _ => {}
             }

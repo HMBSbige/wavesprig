@@ -22,13 +22,13 @@ fn sample(n: u64, channel: usize) -> f32 {
 
 fn fake_host(endpoint: EndpointId, stop: Arc<AtomicBool>) -> thread::JoinHandle<u64> {
     let sid = wavesprig_win::current_user_sid().unwrap();
-    let (_hub, writer) = open_writer(endpoint, [sid]).unwrap();
+    let (hub, writer) = open_writer(endpoint, [sid]).unwrap();
     let format = StreamFormat::new(RATE, 2, ChannelMask::STEREO).unwrap();
     let mut stream = writer
         .open_stream(format, qpc_now(), is_process_alive)
         .unwrap();
     thread::spawn(move || {
-        let _keep = (_hub, writer);
+        let _keep = (hub, writer);
         let start = Instant::now();
         let mut frames = 0u64;
         let mut buffer = vec![0.0f32; BLOCK * 2];
@@ -74,7 +74,7 @@ fn monitor_levels_and_both_recordings_from_a_fake_host() {
     let stop = Arc::new(AtomicBool::new(false));
     let host = fake_host(endpoint, Arc::clone(&stop));
 
-    let controller = Controller::start(test_config(&temp), || {});
+    let controller = Controller::start(test_config(&temp), || {}).unwrap();
     controller.send(Command::StartMonitor(endpoint));
     assert!(
         wait_for(Duration::from_secs(10), || {

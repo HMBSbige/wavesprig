@@ -27,8 +27,9 @@ fn observation_lists_streams_levels_and_apps() {
     let (s0, s1) = (host.open(0), host.open(1));
     host.level(0, 0.5);
     let stream = wait_until("峰值", 3 * SECOND, || {
-        observed(&observer, s0).filter(|s| s.peak == 0.5)
+        observed(&observer, s0).filter(|s| s.peak > 0.0)
     });
+    assert_eq!(stream.peak, 0.5);
     assert!(stream.open && stream.receiving && stream.audible);
     // 静音块同样算正在接收，但不算出过声。
     let silent = observed(&observer, s1).unwrap();
@@ -45,7 +46,7 @@ fn observation_lists_streams_levels_and_apps() {
             active: true
         })
     );
-    assert!(observation.errors.is_empty());
+    assert_eq!(observation.errors, []);
 
     host.close(1);
     let closed = wait_until("流结束", SECOND, || {
@@ -304,7 +305,7 @@ fn identification_falls_back_without_notifications() {
             by: wavesprig_identify::ConfirmedBy::Exclusion
         }
     );
-    assert!(observer.snapshot().errors.is_empty());
+    assert_eq!(observer.snapshot().errors, []);
 }
 
 #[test]

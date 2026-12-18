@@ -365,9 +365,13 @@ impl Recording {
             self.first_time = block.time.ticks();
             self.channels = vec![Vec::new(); block.channels()];
         }
-        let expected = self.first_time as i128
-            + ((block.frame - self.first_frame) as i128 * FREQ as i128).div_euclid(48_000);
-        assert_eq!(block.time.ticks() as i128, expected, "时间戳必须严格线性");
+        let expected = i128::from(self.first_time)
+            + (i128::from(block.frame - self.first_frame) * i128::from(FREQ)).div_euclid(48_000);
+        assert_eq!(
+            i128::from(block.time.ticks()),
+            expected,
+            "时间戳必须严格线性"
+        );
         for (c, ch) in self.channels.iter_mut().enumerate() {
             ch.extend_from_slice(block.channel(c));
         }
@@ -871,7 +875,7 @@ fn hub_loss_and_host_restart_are_recovered() {
         ),
         "{status:?}"
     );
-    assert!(status.streams.is_empty());
+    assert_eq!(status.streams, []);
     let quiet = rec.range(T0 + 1.6 * FREQ as f64, 0.3);
     assert!(rec.channels[0][quiet].iter().all(|&x| x == 0.0));
 
@@ -906,7 +910,7 @@ fn hub_loss_and_host_restart_are_recovered() {
             ..
         }
     ));
-    assert!(status.streams.is_empty());
+    assert_eq!(status.streams, []);
 }
 
 const RESTARTED: ProcessIdentity = ProcessIdentity {
@@ -973,7 +977,7 @@ fn short_sound_that_ended_while_waiting_is_recorded() {
         (4700..=4800).contains(&(last + 1 - first)),
         "{first}..{last}"
     );
-    assert!(waited == run(true));
+    assert_eq!(waited, run(true));
 }
 
 fn hub_with_residue(sim_hub: &mut Hub) {
@@ -1193,6 +1197,30 @@ fn limiter_caps_peaks_and_settings_change_smoothly() {
 }
 
 #[test]
+fn increasing_latency_preserves_audio_across_the_ring_boundary() {
+    let render = |extra: Duration| {
+        let mut mix = MixConfig::default();
+        let mut sim = Sim::new(mix);
+        sim.add(stereo_tone(0, 0.0, 997.0, 0.5));
+        sim.run(0.62, Duration::from_millis(5), |_| {});
+        mix.latency += extra;
+        sim.engine.set_mix(mix);
+        let mut rec = Recording::default();
+        sim.record(0.72 + extra.as_secs_f64(), &mut rec);
+        rec.channels
+    };
+    let expected = render(Duration::ZERO);
+    let grown = render(Duration::from_millis(60));
+    assert_eq!(grown.len(), expected.len());
+    for (channel, reference) in grown.iter().zip(&expected) {
+        assert_eq!(channel.len(), reference.len());
+        for (frame, (actual, wanted)) in channel.iter().zip(reference).enumerate() {
+            assert_eq!(actual, wanted, "frame {frame}");
+        }
+    }
+}
+
+#[test]
 fn layout_change_keeps_timeline_and_audio() {
     let mut sim = Sim::new(MixConfig::default());
     sim.add(
@@ -1409,7 +1437,7 @@ fn stream_selected_soon_after_it_appears_keeps_its_head() {
         sim.add(first_sound(0, origin));
         if let Some(delay) = delay {
             sim.record(0.5 + delay, &mut rec);
-            assert!(sim.hub.borrow().attached.is_empty());
+            assert_eq!(sim.hub.borrow().attached, []);
             let key = key_of(&sim, 0);
             sim.engine.set_selection(Selection::Streams([key].into()));
         }
@@ -1518,7 +1546,7 @@ fn skipping_over_a_silent_discontinuity_switches_at_the_block_boundary() {
     sim.add(device);
     sim.run(0.3, Duration::from_millis(5), |_| {});
     sim.run(1.3, Duration::from_secs(1), |b| {
-        assert!(b.planar().iter().all(|&v| v == 0.0))
+        assert!(b.planar().iter().all(|&v| v == 0.0));
     });
     assert_eq!(status_of(&sim).counters.reanchors, 1);
 }

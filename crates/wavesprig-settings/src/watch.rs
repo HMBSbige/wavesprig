@@ -52,13 +52,13 @@ pub(crate) struct FileWatch {
 }
 
 impl FileWatch {
-    pub fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         let last = stamp(&path);
         let digest = digest(&read(&path));
         Self { path, last, digest }
     }
 
-    pub fn poll<T: Document>(&mut self) -> Option<Result<T, SettingsError>> {
+    pub(crate) fn poll<T: Document>(&mut self) -> Option<Result<T, SettingsError>> {
         let now = stamp(&self.path);
         let same = now == self.last;
         if same && !now.is_some_and(Stamp::racy) {
