@@ -7,9 +7,7 @@ use std::path::Path;
 
 use wavesprig_deploy::ports::{ModuleProbe, PortError};
 use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
-use windows::Win32::Storage::FileSystem::{
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
-};
+use windows::Win32::Storage::FileSystem::FILE_WRITE_DATA;
 
 use crate::error::io_error;
 
@@ -17,10 +15,7 @@ use crate::error::io_error;
 pub struct LoadedModules;
 
 fn mapped_as_image(path: &Path) -> io::Result<bool> {
-    let opened = OpenOptions::new()
-        .access_mode(FILE_WRITE_DATA.0)
-        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
-        .open(path);
+    let opened = OpenOptions::new().access_mode(FILE_WRITE_DATA.0).open(path);
     match opened {
         Ok(_) => Ok(false),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),

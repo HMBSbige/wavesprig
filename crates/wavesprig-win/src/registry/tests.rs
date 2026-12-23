@@ -3,17 +3,12 @@
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, RandomState};
 
-use crate::{
-    Hive, LoadedModules, RegistryAudioProtection, RegistryComponentRegistry, RegistryEffectStore,
-    RegistryLayout, RegistryStateStore, current_user_sid,
-};
+use crate::{Hive, LoadedModules, RegistryStore, current_user_sid};
 use uuid::Uuid;
 use wavesprig_core::EndpointId;
 use wavesprig_deploy::helper::{Action, Exit, Note, Output};
 use wavesprig_deploy::memory::MemorySystem;
-use wavesprig_deploy::ports::{
-    AudioProtection, ComponentRegistry, EffectStore, ServiceControl, StateStore,
-};
+use wavesprig_deploy::ports::{AudioProtection, ComponentRegistry, EffectStore, StateStore};
 use wavesprig_deploy::{
     APO_CLSID, ApoProperties, ApoRegistration, Assessment, ComponentRegistration, Deployer,
     Environment, FxValue, Outcome, PropertyKey, SignatureStatus, Status, format_clsid, kind,
@@ -51,9 +46,9 @@ impl TestRoot {
         Self { base }
     }
 
-    fn layout(&self) -> RegistryLayout {
+    fn store(&self) -> RegistryStore {
         let base = &self.base;
-        RegistryLayout {
+        RegistryStore {
             hive: Hive::CurrentUser,
             render: format!(r"{base}\Render"),
             state: format!(r"{base}\WaveSprig"),
@@ -254,7 +249,7 @@ fn succeeded(status: &Status) -> (&Outcome, bool) {
 #[test]
 fn deploy_round_trip_against_real_registry() {
     let root = TestRoot::new();
-    let layout = root.layout();
+    let store = root.store();
     seed(&root, EP, &single_sfx_raw());
     root.key(r"DeviceClass\0001")
         .set_string("DriverVersion", "2024.7.60.8851")
@@ -268,13 +263,11 @@ fn deploy_round_trip_against_real_registry() {
     );
     let before = raw_values(&root.open(&fx_path(EP)).unwrap());
 
-    let effects = RegistryEffectStore::new(&layout);
-    let state = RegistryStateStore::new(&layout);
-    let components = RegistryComponentRegistry::new(&layout);
+    let components: &dyn ComponentRegistry = &store;
     let audio = MemorySystem::default();
-    let deployer = Deployer::new(&effects, &state, &components, &audio);
+    let deployer = Deployer::new(&store, &store, &store, &audio);
 
-    assert_eq!(effects.endpoints().unwrap(), vec![EP]);
+    assert_eq!(store.endpoints().unwrap(), vec![EP]);
     let hosted = parse_clsid(SINGLE_SFX_APO).unwrap();
     let proxy = proxy_clsid(hosted);
     assert!(matches!(
@@ -293,7 +286,7 @@ fn deploy_round_trip_against_real_registry() {
         );
     }
     assert!(!fx.contains_key("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},13"));
-    assert_eq!(state.reader(EP).unwrap().as_deref(), Some(READER));
+    assert_eq!(store.reader(EP).unwrap().as_deref(), Some(READER));
     let expected = ComponentRegistration::proxy(DLL, hosted, &properties("HeadsetSFX"));
     assert_eq!(components.read(proxy).unwrap(), Some(expected.clone()));
     assert_eq!(components.read(APO_CLSID).unwrap(), None);
@@ -311,12 +304,10 @@ fn deploy_round_trip_against_real_registry() {
     let report = deployer.disable(EP);
     succeeded(&report.result);
     assert_eq!(raw_values(&root.open(&fx_path(EP)).unwrap()), before);
-    assert_eq!(state.reader(EP).unwrap(), None);
+    assert_eq!(store.reader(EP).unwrap(), None);
     assert!(root.open(&format!(r"WaveSprig\Endpoints\{EP}")).is_none());
     assert_eq!(components.read(proxy).unwrap(), Some(expected));
-    audio
-        .restart_audio(std::time::Duration::from_secs(60))
-        .unwrap();
+    audio.restart_audio();
     let report = deployer.uninstall(&LoadedModules);
     assert_eq!(
         succeeded(&report.result),
@@ -352,16 +343,16 @@ fn deploy_round_trip_against_real_registry() {
         service: None,
         notes: vec![Note::CleanupDeferred],
     };
-    output.save(&state).unwrap();
-    assert_eq!(Output::load(&state).unwrap(), Some(output));
+    output.save(&store).unwrap();
+    assert_eq!(Output::load(&store).unwrap(), Some(output));
 }
 
 #[test]
 fn writes_never_create_the_effect_store() {
     let root = TestRoot::new();
-    let layout = root.layout();
+    let store = root.store();
     root.key(&format!(r"Render\{EP}\Properties"));
-    let effects = RegistryEffectStore::new(&layout);
+    let effects: &dyn EffectStore = &store;
     let key = PropertyKey::fx(pid::COMPOSITE_SFX);
 
     let snapshot = effects.snapshot(EP).unwrap();
@@ -375,7 +366,7 @@ fn writes_never_create_the_effect_store() {
 #[test]
 fn snapshot_reads_types_and_disable_flag() {
     let root = TestRoot::new();
-    let layout = root.layout();
+    let store = root.store();
     let mut values = single_sfx_raw();
     values.push((
         "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},7",
@@ -384,7 +375,7 @@ fn snapshot_reads_types_and_disable_flag() {
     ));
     values.push(("NotAPropertyKey", Type::String, wide("x\0")));
     seed(&root, EP, &values);
-    let effects = RegistryEffectStore::new(&layout);
+    let effects: &dyn EffectStore = &store;
 
     let snapshot = effects.snapshot(EP).unwrap();
     assert!(snapshot.store_present && !snapshot.sysfx_disabled);
@@ -415,7 +406,8 @@ fn snapshot_reads_types_and_disable_flag() {
 #[test]
 fn component_registration_overwrites_and_reads_partial_state() {
     let root = TestRoot::new();
-    let components = RegistryComponentRegistry::new(&root.layout());
+    let store = root.store();
+    let components: &dyn ComponentRegistry = &store;
     let mut wide_registration = registration();
     wide_registration
         .properties
@@ -460,7 +452,8 @@ fn component_registration_overwrites_and_reads_partial_state() {
 #[test]
 fn find_prefers_classes_then_chooses_among_device_class_instances() {
     let root = TestRoot::new();
-    let components = RegistryComponentRegistry::new(&root.layout());
+    let store = root.store();
+    let components: &dyn ComponentRegistry = &store;
     let clsid = SINGLE_SFX_APO;
     let id = parse_clsid(clsid).unwrap();
     assert_eq!(components.find(id).unwrap(), None);
@@ -524,10 +517,10 @@ fn find_prefers_classes_then_chooses_among_device_class_instances() {
 #[test]
 fn effect_writes_need_only_set_value_access() {
     let root = TestRoot::new();
-    let layout = root.layout();
+    let store = root.store();
     seed(&root, EP, &single_sfx_raw());
     root.restrict(&fx_path(EP), (KEY_QUERY_VALUE | KEY_SET_VALUE).0);
-    let effects = RegistryEffectStore::new(&layout);
+    let effects: &dyn EffectStore = &store;
     let key = PropertyKey::fx(pid::COMPOSITE_SFX);
     let value = FxValue::MultiString(vec![SINGLE_SFX_APO.into()]);
 
@@ -544,7 +537,7 @@ fn effect_writes_need_only_set_value_access() {
 #[test]
 fn state_store_round_trip() {
     let root = TestRoot::new();
-    let state = RegistryStateStore::new(&root.layout());
+    let state = root.store();
     assert_eq!(state.load_state().unwrap(), None);
     assert_eq!(state.readers().unwrap(), []);
     state.save_state(None).unwrap();
@@ -573,7 +566,7 @@ fn state_store_round_trip() {
 #[test]
 fn audio_protection_is_read_conservatively() {
     let root = TestRoot::new();
-    let protection = RegistryAudioProtection::new(&root.layout());
+    let protection = root.store();
     assert!(protection.protected().unwrap(), "缺少策略键视为开启");
     let policy = root.key("Audio");
     for (ty, bytes, protected) in [
@@ -591,7 +584,7 @@ fn audio_protection_is_read_conservatively() {
 #[test]
 fn audio_protection_writes_need_only_set_value_access() {
     let root = TestRoot::new();
-    let protection = RegistryAudioProtection::new(&root.layout());
+    let protection = root.store();
     assert!(protection.set_protected(false).is_err(), "不创建策略键");
     assert!(root.open("Audio").is_none());
 
@@ -637,20 +630,18 @@ fn audio_protection_writes_need_only_set_value_access() {
 
 #[test]
 fn real_system_is_readable_without_elevation() {
-    let layout = RegistryLayout::system();
-    let effects = RegistryEffectStore::new(&layout);
-    let endpoints = effects.endpoints().unwrap();
+    let store = RegistryStore::system();
+    let endpoints = store.endpoints().unwrap();
     if endpoints.is_empty() {
         eprintln!("no playback endpoints; effect snapshots skipped");
     }
     for endpoint in endpoints {
-        let snapshot = effects.snapshot(endpoint).unwrap();
+        let snapshot = store.snapshot(endpoint).unwrap();
         assert!(snapshot.store_present);
     }
-    RegistryAudioProtection::new(&layout).protected().unwrap();
-    RegistryStateStore::new(&layout).load_state().unwrap();
-    let components = RegistryComponentRegistry::new(&layout);
-    components.read(APO_CLSID).unwrap();
+    store.protected().unwrap();
+    store.load_state().unwrap();
+    ComponentRegistry::read(&store, APO_CLSID).unwrap();
     // 设备类下有普通用户无权打开的子键，查找须跳过而不是失败。
-    components.find(Uuid::from_u128(1)).unwrap();
+    store.find(Uuid::from_u128(1)).unwrap();
 }

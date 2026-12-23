@@ -66,7 +66,7 @@ impl Setup<'_> {
             components,
             pending: state.journal.map(|j| j.operation),
             last_operation: self
-                .state
+                .registry
                 .last_operation()
                 .map_err(|e| Failure(Exit::Store, e))?
                 .and_then(|json| Output::from_json(&json).ok()),

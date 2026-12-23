@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use common::*;
 use uuid::Uuid;
+use wavesprig_deploy::memory::MemorySystem;
 use wavesprig_deploy::{
     APO_CLSID, ApoRegistration, Assessment, COMPOSITE_SFX, Catalog, ComponentRegistration,
     EffectChange, EndpointRecord, Environment, FxSnapshot, FxValue, LFX, Merge, PropertyKey,
@@ -22,13 +23,17 @@ fn with(mut snapshot: FxSnapshot, edit: impl FnOnce(&mut FxSnapshot)) -> FxSnaps
     snapshot
 }
 
-fn catalog_with(snapshot: &FxSnapshot, components: &[ComponentRegistration]) -> Catalog {
+fn registry(components: &[ComponentRegistration]) -> MemorySystem {
     let system = system([]);
     system.external(|w| {
-        for c in components {
-            w.components.insert(c.clsid, c.clone());
-        }
+        w.components
+            .extend(components.iter().map(|c| (c.clsid, c.clone())));
     });
+    system
+}
+
+fn catalog_with(snapshot: &FxSnapshot, components: &[ComponentRegistration]) -> Catalog {
+    let system = registry(components);
     let mut catalog = Catalog::read(components, [snapshot], &system).unwrap();
     catalog.look_up_hosted(&system).unwrap();
     catalog
@@ -465,13 +470,8 @@ fn disable_after_overwrite_puts_back_only_remaining_entries() {
 #[test]
 fn repair_replans_from_the_current_chain() {
     let registered = |snapshot: &FxSnapshot, components: &[ComponentRegistration]| {
-        let system = system([]);
-        system.external(|w| {
-            w.apos.insert(id(OTHER), original("NewSFX"));
-            for c in components {
-                w.components.insert(c.clsid, c.clone());
-            }
-        });
+        let system = registry(components);
+        system.external(|w| _ = w.apos.insert(id(OTHER), original("NewSFX")));
         let mut catalog = Catalog::read(components, [snapshot], &system).unwrap();
         catalog.look_up_hosted(&system).unwrap();
         catalog
@@ -596,16 +596,7 @@ fn orphan_proxies_are_recognized_from_hosts() {
     for original in [sfx_list(), single_sfx(), legacy()] {
         let (after, _, components) = enabled(&original);
         let catalog = catalog_with(&after, &components);
-        let unrecorded = Catalog::read([], [&after], &{
-            let system = system([]);
-            system.external(|w| {
-                for c in &components {
-                    w.components.insert(c.clsid, c.clone());
-                }
-            });
-            system
-        })
-        .unwrap();
+        let unrecorded = Catalog::read([], [&after], &registry(&components)).unwrap();
         for catalog in [&catalog, &unrecorded] {
             assert!(wavesprig_deploy::contains_entry(&after, catalog));
             let record = adopt(&after, catalog, READER);
@@ -624,22 +615,16 @@ fn orphan_proxies_are_recognized_from_hosts() {
             hosts: Some(Uuid::from_u128(7)),
             ..proxy.clone()
         };
-        let system = system([]);
-        system.external(|w| _ = w.components.insert(forged.clsid, forged.clone()));
-        let catalog = Catalog::read([], [&after], &system).unwrap();
-        assert!(!catalog.is_ours(forged.clsid));
+        let clsid = forged.clsid;
+        let catalog = Catalog::read([], [&after], &registry(&[forged])).unwrap();
+        assert!(!catalog.is_ours(clsid));
     }
 }
 
 #[test]
 fn snapshot_from_raw_registry_bytes() {
-    let wide = |s: &str| {
-        s.encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<u8>>()
-    };
-    let sfx = wide(&format!("{SINGLE_SFX_APO}\0"));
-    let modes = wide(&format!("{DEFAULT_MODE}\0\0"));
+    let sfx = sz(SINGLE_SFX_APO).to_raw();
+    let modes = multi(&[DEFAULT_MODE]).to_raw();
     let raw: Vec<(&str, u32, &[u8])> = vec![
         ("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5", kind::SZ, &sfx),
         (

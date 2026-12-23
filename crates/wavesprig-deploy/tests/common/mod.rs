@@ -10,8 +10,8 @@ use wavesprig_core::EndpointId;
 use wavesprig_deploy::memory::{MemorySystem, World};
 use wavesprig_deploy::{
     APO_CLSID, ApoProperties, ApoRegistration, ComponentRegistration, Deployer, DeploymentState,
-    ENTRY_KEYS, Environment, FxSnapshot, FxValue, IID_AUDIO_PROCESSING_OBJECT, LFX, PropertyKey,
-    SignatureStatus, chain_clsids, format_clsid, parse_clsid, pid, proxy_clsid,
+    ENTRY_KEYS, Environment, FxSnapshot, FxValue, LFX, PropertyKey, SignatureStatus, chain_clsids,
+    format_clsid, parse_clsid, pid, proxy_clsid,
 };
 
 const PID_UI: u32 = 3;
@@ -96,15 +96,8 @@ pub(crate) fn original(name: &str) -> ApoRegistration {
         properties: Some(ApoProperties {
             friendly_name: name.into(),
             copyright: "Copyright (c) Vendor".into(),
-            major_version: 1,
-            minor_version: 0,
             flags: 4,
-            min_input_connections: 1,
-            max_input_connections: 1,
-            min_output_connections: 1,
-            max_output_connections: 1,
-            max_instances: u32::MAX,
-            interfaces: vec![IID_AUDIO_PROCESSING_OBJECT],
+            ..ComponentRegistration::wavesprig("").properties
         }),
         hosts: None,
     }

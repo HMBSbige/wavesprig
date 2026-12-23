@@ -1,43 +1,43 @@
-use std::time::Duration;
+use windows::Win32::Media::KernelStreaming::KSDATAFORMAT_SUBTYPE_PCM;
+use windows::core::GUID;
 
 use super::*;
 
-fn extensible(rate: u32, channels: u16, subtype: GUID) -> Vec<u8> {
-    let mut bytes = vec![0u8; 40];
-    bytes[0..2].copy_from_slice(&WAVE_FORMAT_EXTENSIBLE.to_le_bytes());
-    bytes[2..4].copy_from_slice(&channels.to_le_bytes());
-    bytes[4..8].copy_from_slice(&rate.to_le_bytes());
-    bytes[14..16].copy_from_slice(&32u16.to_le_bytes());
-    bytes[16..18].copy_from_slice(&22u16.to_le_bytes());
-    bytes[24..28].copy_from_slice(&subtype.data1.to_le_bytes());
-    bytes[28..30].copy_from_slice(&subtype.data2.to_le_bytes());
-    bytes[30..32].copy_from_slice(&subtype.data3.to_le_bytes());
-    bytes[32..40].copy_from_slice(&subtype.data4);
-    bytes
+fn extensible(rate: u32, channels: u16, subtype: GUID) -> WAVEFORMATEXTENSIBLE {
+    WAVEFORMATEXTENSIBLE {
+        Format: WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_EXTENSIBLE as u16,
+            nChannels: channels,
+            nSamplesPerSec: rate,
+            wBitsPerSample: 32,
+            cbSize: 22,
+            ..Default::default()
+        },
+        SubFormat: subtype,
+        ..Default::default()
+    }
 }
 
-const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+fn parse(format: &WAVEFORMATEXTENSIBLE) -> Option<DeviceFormat> {
+    // SAFETY: 指针覆盖整个扩展格式，cbSize 不超过 22。
+    unsafe { DeviceFormat::parse(std::ptr::from_ref(format).cast()) }
+}
 
 #[test]
 fn accepts_only_float_mix_formats() {
-    let surround = DeviceFormat::parse(&extensible(44_100, 6, SUBTYPE_FLOAT)).unwrap();
-    assert_eq!(
-        surround,
-        DeviceFormat {
-            rate: 44_100,
-            channels: 6,
-        }
-    );
-    assert_eq!(
-        DeviceFormat::parse(&extensible(48_000, 2, SUBTYPE_PCM)),
-        None
-    );
-    let mut float = extensible(48_000, 2, SUBTYPE_FLOAT);
-    float[0..2].copy_from_slice(&WAVE_FORMAT_IEEE_FLOAT.to_le_bytes());
-    assert_eq!(DeviceFormat::parse(&float[..18]).unwrap().channels, 2);
-    float[14..16].copy_from_slice(&16u16.to_le_bytes());
-    assert_eq!(DeviceFormat::parse(&float[..18]), None);
-    assert_eq!(DeviceFormat::parse(&float[..10]), None);
+    let format = |rate, channels| Some(DeviceFormat { rate, channels });
+    let mut surround = extensible(44_100, 6, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
+    assert_eq!(parse(&surround), format(44_100, 6));
+    surround.Format.cbSize = 0;
+    assert_eq!(parse(&surround), None, "缺少扩展字段");
+
+    let mut plain = extensible(48_000, 2, KSDATAFORMAT_SUBTYPE_PCM);
+    assert_eq!(parse(&plain), None);
+    plain.Format.wFormatTag = WAVE_FORMAT_IEEE_FLOAT as u16;
+    plain.Format.cbSize = 0;
+    assert_eq!(parse(&plain), format(48_000, 2));
+    plain.Format.wBitsPerSample = 16;
+    assert_eq!(parse(&plain), None);
 }
 
 #[test]
@@ -91,31 +91,4 @@ fn queue_primes_fills_underruns_with_silence_and_catches_up() {
     assert_eq!(queue.samples.len(), 30);
     let out = queue.render(&mut buffer, 4);
     assert_front(out, 0.75);
-}
-
-#[test]
-#[ignore = "在默认播放设备上实际出声"]
-fn plays_a_tone_on_the_default_endpoint() {
-    let endpoints = Endpoints::new().unwrap();
-    let endpoint = endpoints.default_endpoint().unwrap().unwrap();
-    assert!(
-        raw_supported(&endpoints, endpoint).unwrap(),
-        "端点不支持 RAW"
-    );
-    let player = Player::start(endpoint, "WaveSprig").unwrap();
-    let rate = player.sample_rate();
-    let feed = player.feed();
-    let block = rate as usize / 100;
-    for n in 0..100 {
-        let samples = (0..block)
-            .flat_map(|i| {
-                let t = (n * block + i) as f32 / rate as f32;
-                let x = 0.1 * (std::f32::consts::TAU * 440.0 * t).sin();
-                [x, x]
-            })
-            .collect();
-        feed.push(samples);
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(player.failure().is_none(), "{:?}", player.failure());
 }

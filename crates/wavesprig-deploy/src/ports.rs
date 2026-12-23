@@ -1,8 +1,6 @@
 //! 部署领域访问外部存储与系统服务的端口。
 
 use std::collections::BTreeMap;
-use std::fmt;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -13,7 +11,8 @@ use crate::key::PropertyKey;
 use crate::snapshot::FxSnapshot;
 use crate::value::FxValue;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("{message}{}", code.map_or_default(|code| format!(" (0x{code:08X})")))]
 pub struct PortError {
     pub kind: PortErrorKind,
     /// HRESULT，Win32 错误按 HRESULT_FROM_WIN32 换算。
@@ -21,18 +20,6 @@ pub struct PortError {
     pub code: Option<u32>,
     pub message: String,
 }
-
-impl fmt::Display for PortError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)?;
-        match self.code {
-            Some(code) => write!(f, " (0x{code:08X})"),
-            None => Ok(()),
-        }
-    }
-}
-
-impl std::error::Error for PortError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -117,11 +104,6 @@ pub trait AudioProtection {
     fn protected(&self) -> Result<bool, PortError>;
     /// 关闭即写入 DWORD 1；开启即删除该值，恢复 Windows 默认。
     fn set_protected(&self, protected: bool) -> Result<(), PortError>;
-}
-
-pub trait ServiceControl {
-    /// 失败时另给一个 timeout 尽力恢复原有服务。
-    fn restart_audio(&self, timeout: Duration) -> Result<ServiceReport, PortError>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

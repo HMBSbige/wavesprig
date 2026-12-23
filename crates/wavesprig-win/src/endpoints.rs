@@ -17,12 +17,11 @@ use windows::Win32::Media::Audio::{
     IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
     MMDeviceEnumerator, PKEY_AudioEngine_DeviceFormat, eConsole, eRender,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, STGM_READ};
-use windows::Win32::System::Variant::{VT_BLOB, VT_LPWSTR};
+use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
+use windows::Win32::System::Com::{CLSCTX_ALL, STGM_READ};
+use windows::Win32::System::Variant::VT_BLOB;
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
-use windows::core::{HSTRING, PCWSTR, implement};
-
-const WAVE_FORMAT_EXTENSIBLE: u16 = 0xfffe;
+use windows::core::{HSTRING, PCWSTR, create_instance, implement};
 
 fn ensure_mta() -> windows::core::Result<()> {
     static MTA: OnceLock<windows::core::Result<()>> = OnceLock::new();
@@ -65,9 +64,9 @@ pub struct VolumeLevel {
 pub enum EndpointEvent {
     Added(EndpointId),
     Removed(EndpointId),
-    StateChanged(EndpointId, Option<EndpointState>),
+    StateChanged(EndpointId),
     DefaultChanged(Option<EndpointId>),
-    PropertyChanged(EndpointId, PROPERTYKEY),
+    PropertyChanged(EndpointId),
 }
 
 pub struct Endpoints {
@@ -77,9 +76,9 @@ pub struct Endpoints {
 impl Endpoints {
     pub fn new() -> windows::core::Result<Self> {
         ensure_mta()?;
-        // SAFETY: MTA 已保持；按系统注册的 CLSID 创建枚举器。
-        let enumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
-        Ok(Self { enumerator })
+        Ok(Self {
+            enumerator: create_instance(&MMDeviceEnumerator)?,
+        })
     }
 
     pub fn list(&self) -> windows::core::Result<Vec<EndpointInfo>> {
@@ -193,8 +192,9 @@ fn describe(
     let string = |key| {
         store
             .as_ref()
-            .and_then(|s| string_property(s, key))
-            .unwrap_or_default()
+            // SAFETY: 属性存储和键有效。
+            .and_then(|s| unsafe { s.GetValue(key) }.ok())
+            .map_or_default(|value| value.to_string())
     };
     Ok(Some(EndpointInfo {
         id,
@@ -204,22 +204,6 @@ fn describe(
         is_default: default == Some(id),
         mix_format: store.as_ref().and_then(mix_format),
     }))
-}
-
-fn string_property(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
-    // SAFETY: 属性存储和键有效。
-    let value = unsafe { store.GetValue(key) }.ok()?;
-    if value.vt() != VT_LPWSTR {
-        return None;
-    }
-    // SAFETY: VT_LPWSTR 的非空指针在 value 存活期间指向 NUL 结尾的宽字符串。
-    unsafe {
-        let text = value.Anonymous.Anonymous.Anonymous.pwszVal;
-        if text.is_null() {
-            return None;
-        }
-        text.to_string().ok()
-    }
 }
 
 fn mix_format(store: &IPropertyStore) -> Option<StreamFormat> {
@@ -242,13 +226,13 @@ fn mix_format(store: &IPropertyStore) -> Option<StreamFormat> {
 }
 
 fn parse_wave_format(bytes: &[u8]) -> Option<StreamFormat> {
-    let u16_at = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
-    let u32_at = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let u16_at = |at| Some(u16::from_le_bytes(*bytes.get(at..)?.first_chunk()?));
+    let u32_at = |at| Some(u32::from_le_bytes(*bytes.get(at..)?.first_chunk()?));
     let tag = u16_at(0)?;
     let channels = u16_at(2)?;
     let rate = u32_at(4)?;
     let extra = u16_at(16)?;
-    let mask = if tag == WAVE_FORMAT_EXTENSIBLE && extra >= 22 {
+    let mask = if u32::from(tag) == WAVE_FORMAT_EXTENSIBLE && extra >= 22 {
         u32_at(20)?
     } else {
         0
@@ -280,9 +264,9 @@ fn parse_device(id: PCWSTR) -> Option<EndpointId> {
 }
 
 impl IMMNotificationClient_Impl for NotificationClient_Impl {
-    fn OnDeviceStateChanged(&self, id: &PCWSTR, state: DEVICE_STATE) -> windows::core::Result<()> {
+    fn OnDeviceStateChanged(&self, id: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> {
         if let Some(id) = parse_device(*id) {
-            (self.callback)(EndpointEvent::StateChanged(id, endpoint_state(state)));
+            (self.callback)(EndpointEvent::StateChanged(id));
         }
         Ok(())
     }
@@ -313,9 +297,9 @@ impl IMMNotificationClient_Impl for NotificationClient_Impl {
         Ok(())
     }
 
-    fn OnPropertyValueChanged(&self, id: &PCWSTR, key: &PROPERTYKEY) -> windows::core::Result<()> {
+    fn OnPropertyValueChanged(&self, id: &PCWSTR, _: &PROPERTYKEY) -> windows::core::Result<()> {
         if let Some(id) = parse_device(*id) {
-            (self.callback)(EndpointEvent::PropertyChanged(id, *key));
+            (self.callback)(EndpointEvent::PropertyChanged(id));
         }
         Ok(())
     }

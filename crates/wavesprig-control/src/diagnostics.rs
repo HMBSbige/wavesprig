@@ -20,18 +20,16 @@ struct Redactor {
 
 impl Redactor {
     fn from_env() -> Self {
-        let var = |name| std::env::var(name).ok().filter(|v: &String| v.len() >= 2);
+        let var = |name| std::env::var(name).ok();
         Self::new(var("USERPROFILE").as_deref(), var("USERNAME").as_deref())
     }
 
     fn new(profile: Option<&str>, user: Option<&str>) -> Self {
-        let mut needles = Vec::new();
-        if let Some(profile) = profile.filter(|s| !s.is_empty()) {
-            needles.push((profile.to_owned(), "%USERPROFILE%"));
-        }
-        if let Some(user) = user.filter(|s| !s.is_empty()) {
-            needles.push((user.to_owned(), "<user>"));
-        }
+        // 太短的查找串会误伤正文，不替换。
+        let needles = [(profile, "%USERPROFILE%"), (user, "<user>")]
+            .into_iter()
+            .filter_map(|(needle, mask)| Some((needle.filter(|s| s.len() >= 2)?.to_owned(), mask)))
+            .collect();
         Self { needles }
     }
 
@@ -392,8 +390,7 @@ pub(crate) fn export(snapshot: &Snapshot, dir: &Path) -> Result<ReportView, Port
         serde_json::to_string_pretty(&json_report(snapshot, &redactor)).map_err(report_error)?;
     std::fs::create_dir_all(dir)
         .map_err(|e| io_error(format_args!("create {}", dir.display()), &e))?;
-    let [y, mo, d, h, mi, s] = wavesprig_win::local_time();
-    let stem = format!("wavesprig-diagnostics-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}");
+    let stem = format!("wavesprig-diagnostics-{}", wavesprig_win::local_timestamp());
     let text_path = dir.join(format!("{stem}.txt"));
     let json_path = dir.join(format!("{stem}.json"));
     for (path, content) in [(&text_path, &text), (&json_path, &json)] {

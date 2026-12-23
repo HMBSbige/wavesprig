@@ -87,37 +87,21 @@ impl EnablePlan {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum Reason {
+    #[error("endpoint has no effect store (FxProperties)")]
     NoEffectStore,
+    #[error("audio enhancements are disabled")]
     SystemEffectsDisabled,
+    #[error("unrecognized value for {key} (type {kind})")]
     UnrecognizedValue { key: PropertyKey, kind: u32 },
+    #[error("APO DLL signature is invalid")]
     SignatureInvalid,
+    #[error("protected audio process requires a Microsoft signature; DLL is {signature}")]
     SignatureRejected { signature: SignatureStatus },
+    #[error("effect {} to host is not registered or its DLL is missing", format_clsid(*clsid))]
     HostedEffectMissing { clsid: Uuid },
-}
-
-impl fmt::Display for Reason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoEffectStore => f.write_str("endpoint has no effect store (FxProperties)"),
-            Self::SystemEffectsDisabled => f.write_str("audio enhancements are disabled"),
-            Self::UnrecognizedValue { key, kind } => {
-                write!(f, "unrecognized value for {key} (type {kind})")
-            }
-            Self::SignatureInvalid => f.write_str("APO DLL signature is invalid"),
-            Self::SignatureRejected { signature } => write!(
-                f,
-                "protected audio process requires a Microsoft signature; DLL is {signature}"
-            ),
-            Self::HostedEffectMissing { clsid } => write!(
-                f,
-                "effect {} to host is not registered or its DLL is missing",
-                format_clsid(*clsid)
-            ),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,7 +247,7 @@ pub enum Merge {
     RevertEntries,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisablePlan {
     pub merge: Merge,
     pub changes: Vec<EffectChange>,
@@ -302,24 +286,19 @@ pub fn plan_disable(
 
 /// 先写回原有效果、后删除，原有效果在任何中间状态都不会从链中消失；新建的组合列表先于为它补的处理模式删除。
 fn restore(snapshot: &FxSnapshot, record: &EndpointRecord) -> Vec<EffectChange> {
-    let mut changes: Vec<_> = record
-        .original
-        .iter()
-        .filter_map(|(key, original)| {
-            let current = snapshot.get(key);
+    [LFX, SFX, COMPOSITE_SFX, SFX_MODES]
+        .into_iter()
+        .filter_map(|key| {
+            let original = record.original.get(&key)?;
+            let current = snapshot.get(&key);
             (current != original.as_ref()).then(|| EffectChange {
-                key: *key,
+                key,
                 old: current.cloned(),
                 new: original.clone(),
             })
         })
-        .collect();
-    let order = |key: &PropertyKey| RESTORE_ORDER.iter().position(|k| k == key);
-    changes.sort_unstable_by_key(|c| (order(&c.key).unwrap_or(usize::MAX), c.key));
-    changes
+        .collect()
 }
-
-const RESTORE_ORDER: [PropertyKey; 4] = [LFX, SFX, COMPOSITE_SFX, SFX_MODES];
 
 pub fn adopt(snapshot: &FxSnapshot, catalog: &Catalog, reader_sid: &str) -> EndpointRecord {
     let original: BTreeMap<_, _> = revert_entries(snapshot, catalog, None)
@@ -413,16 +392,6 @@ fn drift(snapshot: &FxSnapshot, record: &EndpointRecord) -> Vec<Diff> {
         .collect()
 }
 
-pub(crate) fn has_entry(
-    key: &PropertyKey,
-    value: Option<&FxValue>,
-    is_ours: impl Fn(Uuid) -> bool,
-) -> bool {
-    value
-        .and_then(|value| entry_texts(key, value))
-        .is_some_and(|texts| texts.iter().any(|t| parse_clsid(t).is_some_and(&is_ours)))
-}
-
 // 只有整个值都是合法 CLSID 时才忽略大小写，异常值严格按原样比较。
 fn equivalent(key: &PropertyKey, a: Option<&FxValue>, b: Option<&FxValue>) -> bool {
     if a == b {
@@ -451,15 +420,14 @@ impl<'a> Layout<'a> {
         let mut errors = Vec::new();
         let mut single = |key: PropertyKey| {
             let value = snapshot.get(&key)?;
-            if let Some(id) = value.as_str().and_then(parse_clsid) {
-                Some(id)
-            } else {
+            let id = value.as_str().and_then(parse_clsid);
+            if id.is_none() {
                 errors.push(Reason::UnrecognizedValue {
                     key,
                     kind: value.kind(),
                 });
-                None
             }
+            id
         };
         let lfx = single(LFX);
         let sfx = single(SFX);
@@ -467,18 +435,16 @@ impl<'a> Layout<'a> {
 
         let mut list = |key: PropertyKey, clsids: bool| {
             let value = snapshot.get(&key)?;
-            if let Some(list) = value
+            let list = value
                 .as_multi()
-                .filter(|l| !clsids || l.iter().all(|t| parse_clsid(t).is_some()))
-            {
-                Some(list)
-            } else {
+                .filter(|l| !clsids || l.iter().all(|t| parse_clsid(t).is_some()));
+            if list.is_none() {
                 errors.push(Reason::UnrecognizedValue {
                     key,
                     kind: value.kind(),
                 });
-                None
             }
+            list
         };
         let composite_sfx = list(COMPOSITE_SFX, true);
         let other_lists =

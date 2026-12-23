@@ -1,4 +1,3 @@
-use std::mem::size_of;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -17,7 +16,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
-use windows::core::{GUID, HSTRING, Owned, PCWSTR, PWSTR};
+use windows::core::{GUID, HSTRING, Owned, PWSTR};
 
 pub(super) fn process_token() -> windows::core::Result<Owned<HANDLE>> {
     let mut token = Owned::default();
@@ -87,11 +86,14 @@ pub fn music_folder() -> windows::core::Result<PathBuf> {
     known_folder(&FOLDERID_Music)
 }
 
-/// 本地时间：年、月、日、时、分、秒。
-pub fn local_time() -> [u16; 6] {
+/// 本地时间，形如 `20260131-235959`，可用于文件名。
+pub fn local_timestamp() -> String {
     // SAFETY: 只填写返回的结构体。
     let t = unsafe { GetLocalTime() };
-    [t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond]
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
 }
 
 pub fn ui_languages() -> windows::core::Result<Vec<String>> {
@@ -120,7 +122,7 @@ pub fn ui_languages() -> windows::core::Result<Vec<String>> {
 pub fn activate_window(title: &str) {
     // SAFETY: 标题为以 NUL 结尾的宽字符串；窗口句柄只用于本次调用，失效时各函数返回失败。
     unsafe {
-        let Ok(window) = FindWindowW(PCWSTR::null(), &HSTRING::from(title)) else {
+        let Ok(window) = FindWindowW(None, &HSTRING::from(title)) else {
             return;
         };
         if IsIconic(window).as_bool() {

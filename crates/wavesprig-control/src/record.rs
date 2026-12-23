@@ -160,11 +160,7 @@ impl Recorder {
         mix: Option<Receiver<MixChunk>>,
         raw: Option<SelectionSource>,
     ) -> Result<Self, RecordingError> {
-        let [year, month, day, hour, minute, second] = wavesprig_win::local_time();
-        let folder = unique_dir(
-            dir,
-            &format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}"),
-        )?;
+        let folder = unique_dir(dir, &wavesprig_win::local_timestamp())?;
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Shared::default();
         let spawn = |name: &str, body: Box<dyn FnOnce() + Send>| {

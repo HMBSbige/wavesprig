@@ -2,6 +2,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use uuid::fmt::Braced;
 use uuid::{Uuid, uuid};
 
 /// 属性键，对应注册表值名 `{属性集 GUID},PID`。
@@ -85,9 +86,7 @@ pub const SFX_MODES: PropertyKey = PropertyKey::new(MODE_SET, 5);
 pub const ENTRY_KEYS: [PropertyKey; 3] = [LFX, SFX, COMPOSITE_SFX];
 
 pub fn parse_clsid(text: &str) -> Option<Uuid> {
-    text.starts_with('{')
-        .then(|| Uuid::try_parse(text).ok())
-        .flatten()
+    text.parse().ok().map(Braced::into_uuid)
 }
 
 /// 新写入列表时采用与系统一致的大写花括号形式。

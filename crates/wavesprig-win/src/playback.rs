@@ -9,32 +9,22 @@ use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use wavesprig_core::EndpointId;
-use windows::Win32::Foundation::{E_UNEXPECTED, HANDLE, PROPERTYKEY, WAIT_FAILED, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{E_UNEXPECTED, HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_RAW_MODE_UNSUPPORTED, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_NOPERSIST, AUDCLNT_STREAMOPTIONS_RAW,
     AudioClientProperties, IAudioClient2, IAudioRenderClient, IAudioSessionControl, IMMDevice,
-    WAVEFORMATEX,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
+use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
+use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
+use windows::Win32::Storage::EnhancedStorage::PKEY_Devices_AudioDevice_RawProcessingSupported;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree, STGM_READ};
-use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, SetEvent,
-    WaitForMultipleObjects,
-};
-use windows::Win32::System::Variant::VT_BOOL;
-use windows::core::{GUID, HSTRING, w};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
+use windows::core::{HSTRING, h};
 
 use crate::endpoints::Endpoints;
-
-/// System.Devices.AudioDevice.RawProcessingSupported。
-const RAW_PROCESSING_SUPPORTED: PROPERTYKEY = PROPERTYKEY {
-    fmtid: GUID::from_u128(0x8943b373_388c_4395_b557_bc6dbaffafdb),
-    pid: 2,
-};
-
-const SUBTYPE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
-const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
-const WAVE_FORMAT_EXTENSIBLE: u16 = 0xfffe;
+use crate::mmcss::Mmcss;
 
 // 100 ns 为单位。
 const BUFFER_HNS: i64 = 200_000;
@@ -69,16 +59,13 @@ fn raw_client(device: &IMMDevice) -> windows::core::Result<Option<IAudioClient2>
 }
 
 fn declares_raw(device: &IMMDevice) -> bool {
-    // SAFETY: 设备有效；属性存储以只读打开。
-    let Ok(store) = (unsafe { device.OpenPropertyStore(STGM_READ) }) else {
-        return false;
+    // SAFETY: 设备有效；属性存储以只读打开，键为常量。
+    let value = unsafe {
+        device
+            .OpenPropertyStore(STGM_READ)
+            .and_then(|store| store.GetValue(&PKEY_Devices_AudioDevice_RawProcessingSupported))
     };
-    // SAFETY: 属性存储有效，键为常量。
-    let Ok(value) = (unsafe { store.GetValue(&RAW_PROCESSING_SUPPORTED) }) else {
-        return false;
-    };
-    // SAFETY: 仅在 VT_BOOL 时读取 boolVal。
-    value.vt() == VT_BOOL && unsafe { value.Anonymous.Anonymous.Anonymous.boolVal.as_bool() }
+    value.is_ok_and(|value| bool::try_from(&value).unwrap_or(false))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -181,25 +168,6 @@ fn event() -> windows::core::Result<OwnedHandle> {
     }
 }
 
-struct Mmcss(HANDLE);
-
-impl Mmcss {
-    fn join() -> Option<Self> {
-        let mut index = 0;
-        // SAFETY: 任务名为常量宽字符串，输出指针有效。
-        unsafe { AvSetMmThreadCharacteristicsW(w!("Playback"), &raw mut index) }
-            .ok()
-            .map(Self)
-    }
-}
-
-impl Drop for Mmcss {
-    fn drop(&mut self) {
-        // SAFETY: 句柄来自本线程的 AvSetMmThreadCharacteristicsW。
-        _ = unsafe { AvRevertMmThreadCharacteristics(self.0) };
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DeviceFormat {
     rate: u32,
@@ -207,29 +175,25 @@ struct DeviceFormat {
 }
 
 impl DeviceFormat {
-    fn parse(bytes: &[u8]) -> Option<Self> {
-        let u16_at = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
-        let u32_at = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
-        let (tag, channels, rate, bits) = (u16_at(0)?, u16_at(2)?, u32_at(4)?, u16_at(14)?);
-        match tag {
-            WAVE_FORMAT_IEEE_FLOAT => {}
-            WAVE_FORMAT_EXTENSIBLE if u16_at(16)? >= 22 => {
-                let subtype = GUID::from_values(
-                    u32_at(24)?,
-                    u16_at(28)?,
-                    u16_at(30)?,
-                    bytes.get(32..40)?.try_into().ok()?,
-                );
-                if subtype != SUBTYPE_FLOAT {
-                    return None;
-                }
+    /// # Safety
+    /// `mix` 指向有效的格式，其后还有 `cbSize` 字节可读。
+    unsafe fn parse(mix: *const WAVEFORMATEX) -> Option<Self> {
+        // SAFETY: 由调用方保证；结构按 1 字节对齐。
+        let format = unsafe { *mix };
+        let float = match u32::from(format.wFormatTag) {
+            WAVE_FORMAT_IEEE_FLOAT => true,
+            WAVE_FORMAT_EXTENSIBLE if format.cbSize >= 22 => {
+                // SAFETY: cbSize 表明其后有完整的扩展字段。
+                let subtype = unsafe { (*mix.cast::<WAVEFORMATEXTENSIBLE>()).SubFormat };
+                subtype == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
             }
-            _ => return None,
-        }
-        (bits == 32 && channels > 0 && rate > 0).then_some(Self {
-            rate,
-            channels: channels.into(),
-        })
+            _ => false,
+        };
+        (float && format.wBitsPerSample == 32 && format.nChannels > 0 && format.nSamplesPerSec > 0)
+            .then_some(Self {
+                rate: format.nSamplesPerSec,
+                channels: format.nChannels.into(),
+            })
     }
 }
 
@@ -254,7 +218,7 @@ impl Queue {
     fn push(&mut self, stereo: &[f32]) {
         self.samples.extend(stereo.as_chunks::<2>().0);
         if self.samples.len() > self.max {
-            self.samples.drain(..self.samples.len() - self.start);
+            self.samples.retain_back(self.start);
         }
     }
 
@@ -294,7 +258,7 @@ fn run(
     ready: &Started,
     failure: &OnceLock<windows::core::Error>,
 ) {
-    let _mmcss = Mmcss::join();
+    let _mmcss = Mmcss::join(h!("Playback"));
     let device = match Device::open(endpoint, name) {
         Ok(device) => device,
         Err(e) => {
@@ -323,15 +287,10 @@ impl Device {
         let endpoints = Endpoints::new()?;
         let client =
             raw_client(&endpoints.device(endpoint)?)?.ok_or(PlayerError::RawUnsupported)?;
-        // SAFETY: 混音格式由系统以 CoTaskMemAlloc 分配，按其声明的长度读取，用完释放。
+        // SAFETY: 混音格式由系统以 CoTaskMemAlloc 分配，长度与其声明一致，用完释放。
         let format = unsafe {
             let mix = client.GetMixFormat()?;
-            let extra = (*mix).cbSize;
-            let bytes = std::slice::from_raw_parts(
-                mix.cast::<u8>(),
-                size_of::<WAVEFORMATEX>() + usize::from(extra),
-            );
-            let result = match DeviceFormat::parse(bytes) {
+            let result = match DeviceFormat::parse(mix) {
                 Some(format) => client
                     .Initialize(
                         AUDCLNT_SHAREMODE_SHARED,

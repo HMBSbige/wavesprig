@@ -11,13 +11,7 @@ use windows::Win32::System::Registry::{KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, 
 use windows_registry::Key;
 
 use crate::error::port_error;
-use crate::registry::{DELETE, Hive, RegistryLayout, absent_as_none, create, open_optional};
-
-pub struct RegistryComponentRegistry {
-    hive: Hive,
-    classes: Site,
-    device_class: String,
-}
+use crate::registry::{DELETE, RegistryStore, absent_as_none, create, open, open_optional};
 
 struct Site {
     clsid: String,
@@ -55,20 +49,13 @@ impl Site {
 
 const INTERFACE_PREFIX: &str = "APOInterface";
 
-impl RegistryComponentRegistry {
-    pub fn new(layout: &RegistryLayout) -> Self {
-        Self {
-            hive: layout.hive,
-            classes: Site::classes(&layout.classes),
-            device_class: layout.device_class.clone(),
-        }
-    }
-
+impl RegistryStore {
     fn register(&self, name: &str, r: &ComponentRegistration) -> windows_registry::Result<()> {
+        let site = Site::classes(&self.classes);
         let p = &r.properties;
         let apo = create(
             self.hive,
-            &self.classes.properties(name),
+            &site.properties(name),
             KEY_SET_VALUE | KEY_QUERY_VALUE,
         )?;
         apo.set_string("FriendlyName", &p.friendly_name)?;
@@ -103,27 +90,28 @@ impl RegistryComponentRegistry {
             apo.remove_value(value)?;
         }
 
-        let class = create(self.hive, &self.classes.class(name), KEY_SET_VALUE)?;
+        let class = create(self.hive, &site.class(name), KEY_SET_VALUE)?;
         class.set_string("", &p.friendly_name)?;
         match r.hosts {
             Some(hosted) => class.set_string(HOSTS_VALUE, format_clsid(hosted))?,
             None => _ = absent_as_none(class.remove_value(HOSTS_VALUE))?,
         }
         // 服务器路径最后写入：它出现时注册的其余部分已经齐全。
-        let server = create(self.hive, &self.classes.server(name), KEY_SET_VALUE)?;
+        let server = create(self.hive, &site.server(name), KEY_SET_VALUE)?;
         server.set_string("ThreadingModel", &r.threading_model)?;
         server.set_expand_string("", &r.server_path)
     }
 
     fn unregister(&self, name: &str) -> windows_registry::Result<()> {
-        for parent in [&self.classes.clsid, &self.classes.apo] {
-            if let Some(key) = open_optional(
+        let site = Site::classes(&self.classes);
+        for parent in [&site.clsid, &site.apo] {
+            let removed = open(
                 self.hive,
                 parent,
                 DELETE | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE,
-            )? {
-                absent_as_none(key.remove_tree(name))?;
-            }
+            )
+            .and_then(|key| key.remove_tree(name));
+            absent_as_none(removed)?;
         }
         Ok(())
     }
@@ -201,13 +189,14 @@ fn properties(apo: Option<&Key>) -> ApoProperties {
     }
 }
 
-impl ComponentRegistry for RegistryComponentRegistry {
+impl ComponentRegistry for RegistryStore {
     fn read(&self, clsid: Uuid) -> Result<Option<ComponentRegistration>, PortError> {
         let name = format_clsid(clsid);
+        let site = Site::classes(&self.classes);
         let read = || -> windows_registry::Result<Option<ComponentRegistration>> {
-            let server = self.open(&self.classes.server(&name))?;
-            let apo = self.open(&self.classes.properties(&name))?;
-            let class = self.open(&self.classes.class(&name))?;
+            let server = self.open(&site.server(&name))?;
+            let apo = self.open(&site.properties(&name))?;
+            let class = self.open(&site.class(&name))?;
             if server.is_none() && apo.is_none() && class.is_none() {
                 return Ok(None);
             }
@@ -241,15 +230,12 @@ impl ComponentRegistry for RegistryComponentRegistry {
 
     fn find(&self, clsid: Uuid) -> Result<Option<ApoRegistration>, PortError> {
         let name = format_clsid(clsid);
+        let site = Site::classes(&self.classes);
         let find = || -> windows_registry::Result<Option<ApoRegistration>> {
             let classes = self
-                .open(&self.classes.server(&name))?
+                .open(&site.server(&name))?
                 .map(|server| {
-                    self.apo_registration(
-                        &self.classes,
-                        &name,
-                        server_path(&server).unwrap_or_default(),
-                    )
+                    self.apo_registration(&site, &name, server_path(&server).unwrap_or_default())
                 })
                 .transpose()?;
             if classes.as_ref().is_some_and(|r| r.server_present) {

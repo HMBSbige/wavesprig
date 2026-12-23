@@ -2,13 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::iter::once;
-use std::mem::size_of;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use wavesprig_deploy::ports::{
-    AudioService, PortError, PortErrorKind, ServiceControl, ServiceFailure, ServiceReport,
-    ServiceState, ServiceStep,
+    AudioService, PortError, PortErrorKind, ServiceFailure, ServiceReport, ServiceState,
+    ServiceStep,
 };
 use windows::Win32::Foundation::{
     E_UNEXPECTED, ERROR_MORE_DATA, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
@@ -19,8 +18,8 @@ use windows::Win32::System::Services::{
     QueryServiceStatusEx, SC_HANDLE, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_ACTIVE,
     SERVICE_CONTINUE_PENDING, SERVICE_CONTROL_STOP, SERVICE_ENUMERATE_DEPENDENTS,
     SERVICE_PAUSE_PENDING, SERVICE_PAUSED, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
-    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP,
-    SERVICE_STOP_PENDING, SERVICE_STOPPED, StartServiceW,
+    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_PROCESS,
+    SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, StartServiceW,
 };
 use windows::core::{HSTRING, Owned};
 
@@ -28,60 +27,37 @@ use crate::error::port_error;
 
 const AUDIO_SERVICE: &str = "AudioSrv";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    Stopped,
-    StartPending,
-    StopPending,
-    Running,
-    ContinuePending,
-    PausePending,
-    Paused,
-}
-
-impl Phase {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Stopped => "stopped",
-            Self::StartPending => "start pending",
-            Self::StopPending => "stop pending",
-            Self::Running => "running",
-            Self::ContinuePending => "continue pending",
-            Self::PausePending => "pause pending",
-            Self::Paused => "paused",
-        }
-    }
-
-    fn report(self) -> ServiceState {
-        match self {
-            Self::Running => ServiceState::Running,
-            Self::Stopped => ServiceState::Stopped,
-            Self::Paused => ServiceState::Unknown,
-            _ => ServiceState::Pending,
-        }
+fn state_name(state: SERVICE_STATUS_CURRENT_STATE) -> &'static str {
+    match state {
+        SERVICE_STOPPED => "stopped",
+        SERVICE_START_PENDING => "start pending",
+        SERVICE_STOP_PENDING => "stop pending",
+        SERVICE_RUNNING => "running",
+        SERVICE_CONTINUE_PENDING => "continue pending",
+        SERVICE_PAUSE_PENDING => "pause pending",
+        SERVICE_PAUSED => "paused",
+        _ => "in an unknown state",
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Observed {
-    phase: Phase,
-    wait_hint: Duration,
-    exit_code: u32,
+fn reported_state(state: SERVICE_STATUS_CURRENT_STATE) -> ServiceState {
+    match state {
+        SERVICE_RUNNING => ServiceState::Running,
+        SERVICE_STOPPED => ServiceState::Stopped,
+        SERVICE_START_PENDING
+        | SERVICE_STOP_PENDING
+        | SERVICE_CONTINUE_PENDING
+        | SERVICE_PAUSE_PENDING => ServiceState::Pending,
+        _ => ServiceState::Unknown,
+    }
 }
 
-#[derive(Debug)]
-enum Refusal {
-    NotActive,
-    /// 启动请求：已有实例，包括仍在停止中的实例。
-    AlreadyRunning,
-    Busy,
-    Other(PortError),
-}
-
+/// 查询与请求之间状态可能已变，请求因此未被接受时不算错误，由调用方按新状态处理。
 trait Service {
-    fn query(&self) -> Result<Observed, PortError>;
-    fn stop(&self) -> Result<(), Refusal>;
-    fn start(&self) -> Result<(), Refusal>;
+    fn query(&self) -> Result<SERVICE_STATUS_PROCESS, PortError>;
+    fn stop(&self) -> Result<(), PortError>;
+    /// 启动请求是否被接受。
+    fn start(&self) -> Result<bool, PortError>;
 }
 
 trait Clock {
@@ -101,16 +77,20 @@ impl Clock for SystemClock {
     }
 }
 
-fn pause(clock: &dyn Clock, observed: Observed, deadline: Instant) -> Result<(), PortError> {
+fn pause(
+    clock: &dyn Clock,
+    status: &SERVICE_STATUS_PROCESS,
+    deadline: Instant,
+) -> Result<(), PortError> {
     let now = clock.now();
     if now >= deadline {
         return Err(PortError::new(
             PortErrorKind::Timeout,
-            format!("timed out while {}", observed.phase.name()),
+            format!("timed out while {}", state_name(status.dwCurrentState)),
         ));
     }
-    let interval =
-        (observed.wait_hint / 10).clamp(Duration::from_millis(100), Duration::from_secs(1));
+    let interval = (Duration::from_millis(status.dwWaitHint.into()) / 10)
+        .clamp(Duration::from_millis(100), Duration::from_secs(1));
     clock.sleep(interval.min(deadline - now));
     Ok(())
 }
@@ -121,19 +101,13 @@ fn ensure_stopped(
     deadline: Instant,
 ) -> Result<(), PortError> {
     loop {
-        let observed = service.query()?;
-        match observed.phase {
-            Phase::Stopped => return Ok(()),
-            Phase::Running | Phase::Paused => match service.stop() {
-                Ok(()) | Err(Refusal::NotActive | Refusal::Busy) => {}
-                Err(Refusal::AlreadyRunning) => {
-                    return Err(PortError::other("service refused to stop"));
-                }
-                Err(Refusal::Other(e)) => return Err(e),
-            },
+        let status = service.query()?;
+        match status.dwCurrentState {
+            SERVICE_STOPPED => return Ok(()),
+            SERVICE_RUNNING | SERVICE_PAUSED => service.stop()?,
             _ => {}
         }
-        pause(clock, observed, deadline)?;
+        pause(clock, &status, deadline)?;
     }
 }
 
@@ -144,29 +118,21 @@ fn ensure_running(
 ) -> Result<(), PortError> {
     let mut started = false;
     loop {
-        let observed = service.query()?;
-        match observed.phase {
-            Phase::Running => return Ok(()),
-            Phase::Stopped if started => {
-                let exit = observed.exit_code;
+        let status = service.query()?;
+        match status.dwCurrentState {
+            SERVICE_RUNNING => return Ok(()),
+            SERVICE_STOPPED if started => {
+                let exit = status.dwWin32ExitCode;
                 return Err(
                     PortError::other(format!("stopped after starting, exit code {exit}"))
                         .with_code(WIN32_ERROR(exit).to_hresult().0.cast_unsigned()),
                 );
             }
-            Phase::Stopped => match service.start() {
-                Ok(()) => started = true,
-                // 查询与启动之间状态变了，下一轮按新状态处理。
-                Err(Refusal::AlreadyRunning | Refusal::Busy) => {}
-                Err(Refusal::NotActive) => {
-                    return Err(PortError::other("service refused to start"));
-                }
-                Err(Refusal::Other(e)) => return Err(e),
-            },
-            Phase::Paused => return Err(PortError::other("service is paused")),
+            SERVICE_STOPPED => started = service.start()?,
+            SERVICE_PAUSED => return Err(PortError::other("service is paused")),
             _ => {}
         }
-        pause(clock, observed, deadline)?;
+        pause(clock, &status, deadline)?;
     }
 }
 
@@ -210,7 +176,7 @@ fn restart(
         .map(|(name, service)| {
             let state = service
                 .query()
-                .map_or(ServiceState::Unknown, |o| o.phase.report());
+                .map_or(ServiceState::Unknown, |s| reported_state(s.dwCurrentState));
             (name.to_owned(), state)
         })
         .collect::<BTreeMap<_, _>>();
@@ -285,50 +251,32 @@ impl ServiceHandle {
     }
 }
 
-fn refusal(request: &str, e: &windows::core::Error) -> Refusal {
-    match e.code() {
-        c if c == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => Refusal::NotActive,
-        c if c == ERROR_SERVICE_ALREADY_RUNNING.to_hresult() => Refusal::AlreadyRunning,
-        c if c == ERROR_SERVICE_CANNOT_ACCEPT_CTRL.to_hresult() => Refusal::Busy,
-        _ => Refusal::Other(port_error(request, e)),
-    }
-}
-
 impl Service for ServiceHandle {
-    fn query(&self) -> Result<Observed, PortError> {
-        let status = self.status().map_err(|e| port_error("query status", &e))?;
-        let phase = match status.dwCurrentState {
-            SERVICE_STOPPED => Phase::Stopped,
-            SERVICE_START_PENDING => Phase::StartPending,
-            SERVICE_STOP_PENDING => Phase::StopPending,
-            SERVICE_RUNNING => Phase::Running,
-            SERVICE_CONTINUE_PENDING => Phase::ContinuePending,
-            SERVICE_PAUSE_PENDING => Phase::PausePending,
-            SERVICE_PAUSED => Phase::Paused,
-            other => {
-                return Err(PortError::other(format!(
-                    "unknown service state {}",
-                    other.0
-                )));
+    fn query(&self) -> Result<SERVICE_STATUS_PROCESS, PortError> {
+        self.status().map_err(|e| port_error("query status", &e))
+    }
+
+    fn stop(&self) -> Result<(), PortError> {
+        let mut status = SERVICE_STATUS::default();
+        // SAFETY: 句柄具有 SERVICE_STOP 权限；status 为有效输出缓冲区。
+        unsafe { ControlService(*self.0, SERVICE_CONTROL_STOP, &raw mut status) }.or_else(|e| {
+            match WIN32_ERROR::from_error(&e) {
+                Some(ERROR_SERVICE_NOT_ACTIVE | ERROR_SERVICE_CANNOT_ACCEPT_CTRL) => Ok(()),
+                _ => Err(port_error("stop", &e)),
             }
-        };
-        Ok(Observed {
-            phase,
-            wait_hint: Duration::from_millis(status.dwWaitHint.into()),
-            exit_code: status.dwWin32ExitCode,
         })
     }
 
-    fn stop(&self) -> Result<(), Refusal> {
-        let mut status = SERVICE_STATUS::default();
-        // SAFETY: 句柄具有 SERVICE_STOP 权限；status 为有效输出缓冲区。
-        unsafe { ControlService(*self.0, SERVICE_CONTROL_STOP, &raw mut status) }
-            .map_err(|e| refusal("stop", &e))
-    }
-
-    fn start(&self) -> Result<(), Refusal> {
+    fn start(&self) -> Result<bool, PortError> {
         // SAFETY: 句柄具有 SERVICE_START 权限，不传启动参数。
-        unsafe { StartServiceW(*self.0, None) }.map_err(|e| refusal("start", &e))
+        match unsafe { StartServiceW(*self.0, None) } {
+            Ok(()) => Ok(true),
+            Err(e) => match WIN32_ERROR::from_error(&e) {
+                // 已有实例，包括仍在停止中的实例。
+                Some(ERROR_SERVICE_ALREADY_RUNNING | ERROR_SERVICE_CANNOT_ACCEPT_CTRL) => Ok(false),
+                _ => Err(port_error("start", &e)),
+            },
+        }
     }
 }
 
@@ -361,8 +309,9 @@ impl AudioService for AudioServiceControl {
     }
 }
 
-impl ServiceControl for AudioServiceControl {
-    fn restart_audio(&self, timeout: Duration) -> Result<ServiceReport, PortError> {
+impl AudioServiceControl {
+    /// 失败时另给一个 `timeout` 尽力恢复原有服务。
+    pub fn restart_audio(&self, timeout: Duration) -> Result<ServiceReport, PortError> {
         const ACCESS: u32 = SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS;
         let manager = open_manager()?;
         let audio = open_service(
@@ -436,8 +385,8 @@ mod tests {
         name: &'static str,
         clock: &'a FakeClock,
         log: &'a RefCell<Vec<String>>,
-        phase: Cell<Phase>,
-        pending: Cell<Option<(Instant, Phase)>>,
+        state: Cell<SERVICE_STATUS_CURRENT_STATE>,
+        pending: Cell<Option<(Instant, SERVICE_STATUS_CURRENT_STATE)>>,
         stop_takes: Duration,
         start_takes: Duration,
         stop_error: Option<&'static str>,
@@ -452,7 +401,7 @@ mod tests {
                 name,
                 clock,
                 log,
-                phase: Cell::new(Phase::Running),
+                state: Cell::new(SERVICE_RUNNING),
                 pending: Cell::new(None),
                 stop_takes: Duration::from_secs(1),
                 start_takes: Duration::from_secs(1),
@@ -463,66 +412,70 @@ mod tests {
             }
         }
 
-        fn current(&self) -> Phase {
+        fn current(&self) -> SERVICE_STATUS_CURRENT_STATE {
             if let Some((at, next)) = self.pending.get()
                 && self.clock.now() >= at
             {
-                self.phase.set(next);
+                self.state.set(next);
                 self.pending.set(None);
             }
-            self.phase.get()
+            self.state.get()
         }
 
-        fn begin(&self, now: Phase, takes: Duration, then: Phase) {
-            self.phase.set(now);
+        fn begin(
+            &self,
+            now: SERVICE_STATUS_CURRENT_STATE,
+            takes: Duration,
+            then: SERVICE_STATUS_CURRENT_STATE,
+        ) {
+            self.state.set(now);
             self.pending.set(Some((self.clock.now() + takes, then)));
         }
     }
 
     impl Service for FakeService<'_> {
-        fn query(&self) -> Result<Observed, PortError> {
-            Ok(Observed {
-                phase: self.current(),
-                wait_hint: Duration::from_secs(3),
-                exit_code: 1067,
+        fn query(&self) -> Result<SERVICE_STATUS_PROCESS, PortError> {
+            Ok(SERVICE_STATUS_PROCESS {
+                dwCurrentState: self.current(),
+                dwWaitHint: 3_000,
+                dwWin32ExitCode: 1067,
+                ..Default::default()
             })
         }
 
-        fn stop(&self) -> Result<(), Refusal> {
-            match self.current() {
-                Phase::Stopped => Err(Refusal::NotActive),
-                Phase::Running => {
-                    if let Some(e) = self.stop_error {
-                        return Err(Refusal::Other(PortError::other(e)));
-                    }
-                    self.log.borrow_mut().push(format!("stop {}", self.name));
-                    self.begin(Phase::StopPending, self.stop_takes, Phase::Stopped);
-                    Ok(())
-                }
-                _ => Err(Refusal::Busy),
+        fn stop(&self) -> Result<(), PortError> {
+            if self.current() != SERVICE_RUNNING {
+                return Ok(());
             }
+            if let Some(e) = self.stop_error {
+                return Err(PortError::other(e));
+            }
+            self.log.borrow_mut().push(format!("stop {}", self.name));
+            self.begin(SERVICE_STOP_PENDING, self.stop_takes, SERVICE_STOPPED);
+            Ok(())
         }
 
-        fn start(&self) -> Result<(), Refusal> {
-            if self.current() != Phase::Stopped {
-                return Err(Refusal::AlreadyRunning);
+        fn start(&self) -> Result<bool, PortError> {
+            if self.current() != SERVICE_STOPPED {
+                return Ok(false);
             }
             if let Some(e) = self.start_error {
-                return Err(Refusal::Other(PortError::other(e)));
+                return Err(PortError::other(e));
             }
-            if self.requires.is_some_and(|r| r.current() != Phase::Running) {
-                return Err(Refusal::Other(PortError::other(
-                    "dependency is not running",
-                )));
+            if self
+                .requires
+                .is_some_and(|r| r.current() != SERVICE_RUNNING)
+            {
+                return Err(PortError::other("dependency is not running"));
             }
             self.log.borrow_mut().push(format!("start {}", self.name));
             let then = if self.dies_on_start {
-                Phase::Stopped
+                SERVICE_STOPPED
             } else {
-                Phase::Running
+                SERVICE_RUNNING
             };
-            self.begin(Phase::StartPending, self.start_takes, then);
-            Ok(())
+            self.begin(SERVICE_START_PENDING, self.start_takes, then);
+            Ok(true)
         }
     }
 

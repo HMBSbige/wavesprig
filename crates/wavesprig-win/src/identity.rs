@@ -1,14 +1,13 @@
 //! 当前用户 SID、读者 SID 校验与提权启动。
 
 use std::iter::repeat_n;
-use std::mem::size_of;
 use std::path::Path;
 
 use windows::Win32::Foundation::{
     ERROR_CANCELLED, ERROR_INSUFFICIENT_BUFFER, HLOCAL, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
-use windows::Win32::Security::{GetTokenInformation, IsValidSid, PSID, TOKEN_USER, TokenUser};
+use windows::Win32::Security::{GetTokenInformation, PSID, TOKEN_USER, TokenUser};
 use windows::Win32::System::Registry::KEY_QUERY_VALUE;
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessId, INFINITE, WaitForSingleObject,
@@ -79,9 +78,6 @@ pub fn validate_reader_sid(sid: &str) -> Result<(), ReaderSidError> {
         ConvertStringSidToSidW(&HSTRING::from(sid), &raw mut raw)
             .map_err(|_| ReaderSidError::Malformed(sid.into()))?;
         let _allocation = Owned::new(HLOCAL(raw.0));
-        if !IsValidSid(raw).as_bool() {
-            return Err(ReaderSidError::Malformed(sid.into()));
-        }
         sid_to_string(raw).map_err(|_| ReaderSidError::Malformed(sid.into()))?
     };
     if canonical != sid {

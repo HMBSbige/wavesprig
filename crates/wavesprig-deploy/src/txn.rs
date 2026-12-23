@@ -36,21 +36,16 @@ pub struct Rollback {
     pub error: Option<PortError>,
 }
 
-impl Rollback {
-    pub fn complete(&self) -> bool {
-        self.error.is_none()
-    }
-}
-
 pub(crate) enum Failure {
     Conflict(Box<Conflict>),
     Port(PortError),
 }
 
+/// 失败时不自行回滚，连同原因返回需要回滚的步骤。
 pub(crate) fn execute<'a>(
     ports: Ports<'_>,
     steps: &'a [Step],
-) -> Result<(), (Failure, Rollback, &'a [Step])> {
+) -> Result<(), (Failure, &'a [Step])> {
     for (index, step) in steps.iter().enumerate() {
         let (failure, attempted) = match apply(ports, step, Direction::Apply) {
             Ok(None) => continue,
@@ -62,8 +57,7 @@ pub(crate) fn execute<'a>(
             clippy::indexing_slicing,
             reason = "当前步骤来自 steps，回滚前缀最多包含当前步骤"
         )]
-        let attempted = &steps[..attempted];
-        return Err((failure, rollback(ports, attempted), attempted));
+        return Err((failure, &steps[..attempted]));
     }
     Ok(())
 }

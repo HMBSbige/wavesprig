@@ -1,9 +1,6 @@
-use std::mem::size_of;
-
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
-    GetDIBits, GetObjectW, HDC,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, GetDIBits,
 };
 use windows::Win32::UI::Shell::{
     SHDefExtractIconW, SHGSI_ICONLOCATION, SHGetStockIconInfo, SHSTOCKICONINFO, SIID_SHIELD,
@@ -44,10 +41,10 @@ pub fn shield_icon(size: u16) -> Result<RgbaImage> {
     }
     // SAFETY: 图标由上面的调用创建，归本函数所有。
     let icon = unsafe { Owned::new(icon) };
-    rgba(*icon)
+    rgba(*icon, size)
 }
 
-fn rgba(icon: HICON) -> Result<RgbaImage> {
+fn rgba(icon: HICON, size: u16) -> Result<RgbaImage> {
     let mut info = ICONINFO::default();
     // SAFETY: 图标句柄有效；返回的位图副本归调用方所有。
     let (color, _mask) = unsafe {
@@ -57,25 +54,12 @@ fn rgba(icon: HICON) -> Result<RgbaImage> {
     if color.is_invalid() {
         return Err(Error::new(E_FAIL, "monochrome icon"));
     }
-    let mut bitmap = BITMAP::default();
-    // SAFETY: 位图句柄有效；输出缓冲区为 BITMAP。
-    if unsafe {
-        GetObjectW(
-            (*color).into(),
-            size_of::<BITMAP>() as i32,
-            Some((&raw mut bitmap).cast()),
-        )
-    } == 0
-    {
-        return Err(Error::new(E_FAIL, "GetObjectW failed"));
-    }
-    let (width, height) = (bitmap.bmWidth, bitmap.bmHeight);
     let mut header = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
+            biWidth: size.into(),
             // 负高度：自上而下逐行。
-            biHeight: -height,
+            biHeight: -i32::from(size),
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -83,21 +67,24 @@ fn rgba(icon: HICON) -> Result<RgbaImage> {
         },
         ..Default::default()
     };
-    let mut pixels = vec![0u8; width as usize * height as usize * 4];
-    let dc = MemoryDc::new()?;
-    // SAFETY: 位图未选入任何 DC；缓冲区恰好容纳 height 行 32 位像素（32 位行天然 4 字节对齐）。
+    let mut pixels = vec![0u8; usize::from(size).pow(2) * 4];
+    // SAFETY: 位图未选入任何 DC；缓冲区恰好容纳 size 行 32 位像素（32 位行天然 4 字节对齐）。
+    // DC 创建失败时为空，GetDIBits 随之失败。
     let lines = unsafe {
-        GetDIBits(
-            dc.0,
+        let dc = CreateCompatibleDC(None);
+        let lines = GetDIBits(
+            dc,
             *color,
             0,
-            height as u32,
+            size.into(),
             Some(pixels.as_mut_ptr().cast()),
             &raw mut header,
             DIB_RGB_COLORS,
-        )
+        );
+        _ = DeleteDC(dc);
+        lines
     };
-    if lines != height {
+    if lines != i32::from(size) {
         return Err(Error::new(E_FAIL, "GetDIBits failed"));
     }
     let (bgra, _) = pixels.as_chunks_mut::<4>();
@@ -109,28 +96,8 @@ fn rgba(icon: HICON) -> Result<RgbaImage> {
         px.swap(0, 2);
     }
     Ok(RgbaImage {
-        width: width as u32,
-        height: height as u32,
+        width: size.into(),
+        height: size.into(),
         pixels,
     })
-}
-
-struct MemoryDc(HDC);
-
-impl MemoryDc {
-    fn new() -> Result<Self> {
-        // SAFETY: 无输入句柄。
-        let dc = unsafe { CreateCompatibleDC(None) };
-        if dc.is_invalid() {
-            return Err(Error::new(E_FAIL, "CreateCompatibleDC failed"));
-        }
-        Ok(Self(dc))
-    }
-}
-
-impl Drop for MemoryDc {
-    fn drop(&mut self) {
-        // SAFETY: DC 由 CreateCompatibleDC 创建，未选入任何对象。
-        unsafe { _ = DeleteDC(self.0) };
-    }
 }

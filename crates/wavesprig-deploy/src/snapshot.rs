@@ -1,11 +1,9 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
-
 use crate::key::{DISABLE_SYSFX, PropertyKey};
 use crate::value::FxValue;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FxSnapshot {
     pub store_present: bool,
     pub sysfx_disabled: bool,

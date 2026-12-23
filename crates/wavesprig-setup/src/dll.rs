@@ -6,8 +6,9 @@ use crate::Failure;
 use sha2::digest::consts::U16;
 use sha2::{Digest, Sha256};
 use wavesprig_core::apo::APO_DLL_NAME;
+use wavesprig_deploy::Deployer;
 use wavesprig_deploy::helper::{Exit, Note};
-use wavesprig_deploy::{DeployError, Deployer};
+use wavesprig_deploy::ports::PortError;
 use wavesprig_win::{check_apo, io_error, replace_dll};
 
 fn content_hash(data: &[u8]) -> String {
@@ -16,10 +17,7 @@ fn content_hash(data: &[u8]) -> String {
 }
 
 fn is_hash_dir(name: &str) -> bool {
-    name.len() == 32
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    name.len() == 32 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 pub(super) struct Installed {
@@ -40,21 +38,16 @@ pub(super) fn install(data: &[u8], root: &Path) -> Result<Installed, Failure> {
     Ok(Installed { path, hash, reused })
 }
 
-pub(super) fn cleanup(deployer: &Deployer<'_>, root: &Path, uninstall: bool) -> Vec<Note> {
-    let failed = |error: DeployError| {
-        vec![Note::CleanupFailed {
-            error: error.into(),
-        }]
-    };
-    let state = match deployer.state() {
-        Ok(state) if state.journal.is_some() => return vec![Note::CleanupDeferred],
-        Ok(state) => state,
-        Err(error) => return failed(error),
-    };
-    let registrations = match deployer.registrations(&state) {
-        Ok(registrations) => registrations,
-        Err(error) => return failed(error),
-    };
+pub(super) fn cleanup(
+    deployer: &Deployer<'_>,
+    root: &Path,
+    uninstall: bool,
+) -> Result<Vec<Note>, PortError> {
+    let state = deployer.state()?;
+    if state.journal.is_some() {
+        return Ok(vec![Note::CleanupDeferred]);
+    }
+    let registrations = deployer.registrations(&state)?;
     let keep: Vec<_> = registrations
         .values()
         .filter_map(|r| Path::new(&r.server_path).parent()?.file_name())
@@ -66,7 +59,7 @@ pub(super) fn cleanup(deployer: &Deployer<'_>, root: &Path, uninstall: bool) -> 
             _ = fs::remove_dir(parent);
         }
     }
-    notes
+    Ok(notes)
 }
 
 fn sweep(root: &Path, keep: &[&OsStr]) -> Vec<Note> {
@@ -180,7 +173,10 @@ mod tests {
             ..Default::default()
         };
         system.external(|w| w.state = Some(serde_json::to_string(&pending).unwrap()));
-        assert_eq!(cleanup(&deployer, root, false), [Note::CleanupDeferred]);
+        assert_eq!(
+            cleanup(&deployer, root, false).unwrap(),
+            [Note::CleanupDeferred]
+        );
         assert!(stale.exists());
 
         let alias = root
@@ -191,7 +187,7 @@ mod tests {
             w.state = None;
             w.components.insert(registered.clsid, registered);
         });
-        let notes = cleanup(&deployer, root, false);
+        let notes = cleanup(&deployer, root, false).unwrap();
         assert!(notes.is_empty(), "{notes:?}");
         assert!(older.is_dir() && foreign.is_dir());
         assert!(!stale.exists());

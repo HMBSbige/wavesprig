@@ -2,7 +2,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use uuid::Uuid;
 use wavesprig_core::EndpointId;
@@ -11,7 +10,7 @@ use crate::component::{ApoRegistration, ComponentRegistration};
 use crate::key::PropertyKey;
 use crate::ports::{
     AudioProtection, AudioService, ComponentRegistry, EffectStore, ModuleProbe, PortError,
-    ServiceControl, ServiceReport, ServiceState, StateStore,
+    StateStore,
 };
 use crate::snapshot::FxSnapshot;
 use crate::value::FxValue;
@@ -84,6 +83,13 @@ impl MemorySystem {
 
     pub fn set_audio_service(&self, pid: Result<Option<u32>, PortError>) {
         self.audio.borrow_mut().query = pid;
+    }
+
+    /// 换用新的音频服务进程。
+    pub fn restart_audio(&self) {
+        let mut audio = self.audio.borrow_mut();
+        audio.query = Ok(Some(audio.next_pid));
+        audio.next_pid += 4;
     }
 
     pub fn inject(&self, fault: Option<Fault>) {
@@ -164,15 +170,7 @@ impl EffectStore for MemorySystem {
             )));
         }
         self.mutate(|w| {
-            #[expect(
-                clippy::expect_used,
-                reason = "已确认端点存在，故障注入不会修改端点集合"
-            )]
-            let values = &mut w
-                .endpoints
-                .get_mut(&endpoint)
-                .expect("presence checked above")
-                .values;
+            let values = &mut w.endpoints.entry(endpoint).or_default().values;
             match value {
                 Some(value) => values.insert(*key, value.clone()),
                 None => values.remove(key),
@@ -195,13 +193,11 @@ impl StateStore for MemorySystem {
     }
 
     fn set_reader(&self, endpoint: EndpointId, sid: Option<&str>) -> Result<(), PortError> {
-        self.mutate(|w| match sid {
-            Some(sid) => {
-                w.readers.insert(endpoint, sid.to_owned());
-            }
-            None => {
-                w.readers.remove(&endpoint);
-            }
+        self.mutate(|w| {
+            match sid {
+                Some(sid) => w.readers.insert(endpoint, sid.to_owned()),
+                None => w.readers.remove(&endpoint),
+            };
         })
     }
 
@@ -228,13 +224,11 @@ impl ComponentRegistry for MemorySystem {
         clsid: Uuid,
         registration: Option<&ComponentRegistration>,
     ) -> Result<(), PortError> {
-        self.mutate(|w| match registration {
-            Some(r) => {
-                w.components.insert(clsid, r.clone());
-            }
-            None => {
-                w.components.remove(&clsid);
-            }
+        self.mutate(|w| {
+            match registration {
+                Some(r) => w.components.insert(clsid, r.clone()),
+                None => w.components.remove(&clsid),
+            };
         })
     }
 
@@ -277,20 +271,5 @@ impl AudioProtection for MemorySystem {
 
     fn set_protected(&self, protected: bool) -> Result<(), PortError> {
         self.mutate(|w| w.protection_disabled = !protected)
-    }
-}
-
-impl ServiceControl for MemorySystem {
-    fn restart_audio(&self, _timeout: Duration) -> Result<ServiceReport, PortError> {
-        self.mutate(|_| ())?;
-        let mut audio = self.audio.borrow_mut();
-        audio.query = Ok(Some(audio.next_pid));
-        audio.next_pid += 4;
-        drop(audio);
-        Ok(ServiceReport {
-            stopped: vec!["AudioSrv".into()],
-            final_states: BTreeMap::from([("AudioSrv".into(), ServiceState::Running)]),
-            failures: Vec::new(),
-        })
     }
 }

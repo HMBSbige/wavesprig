@@ -5,8 +5,7 @@ use wavesprig_deploy::helper::{Action as HelperAction, Exit, Output, SETUP_ARG};
 use wavesprig_deploy::ports::PortError;
 use wavesprig_deploy::{DeployError, Outcome, Status};
 use wavesprig_win::{
-    ElevatedExit, RegistryLayout, RegistryStateStore, current_user_sid, io_error, port_error,
-    run_elevated,
+    ElevatedExit, RegistryStore, current_user_sid, io_error, port_error, run_elevated,
 };
 
 use crate::model::{Action, TaskOutcome, TaskState, TaskStep};
@@ -31,7 +30,7 @@ impl Launcher for SystemLauncher {
     }
 
     fn last_operation(&self) -> Result<Option<Output>, PortError> {
-        Output::load(&RegistryStateStore::new(&RegistryLayout::system()))
+        Output::load(&RegistryStore::system())
     }
 }
 
@@ -159,7 +158,7 @@ impl TaskOutcome {
 mod tests {
     use std::sync::Mutex;
     use wavesprig_deploy::ports::PortErrorKind;
-    use wavesprig_deploy::{Command, Merge, Reason, Report};
+    use wavesprig_deploy::{Command, Merge, Report};
 
     use super::*;
 
@@ -377,26 +376,6 @@ mod tests {
     }
 
     #[test]
-    fn refusal_suggests_no_follow_up() {
-        let refused = report(
-            Command::Enable,
-            Status::Failed {
-                error: DeployError::Refused {
-                    reasons: vec![Reason::SystemEffectsDisabled],
-                },
-            },
-        );
-        let result = TaskOutcome::Report(Box::new(output(
-            HelperAction::Enable,
-            Exit::Refused,
-            3,
-            Some(refused),
-        )));
-        assert!(!result.succeeded());
-        assert_eq!(result.next_action(), None);
-    }
-
-    #[test]
     fn uninstall_requiring_restart_then_finishes_in_two_runs() {
         let launcher =
             FakeLauncher::new(vec![exited(HelperAction::Uninstall, Exit::RestartRequired)]);
@@ -437,24 +416,34 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_recovery_suggests_recover() {
-        let out = output(
-            HelperAction::Disable,
-            Exit::Store,
-            2,
-            Some(report(
-                Command::Disable,
-                Status::Failed {
-                    error: DeployError::RecoveryIncomplete {
-                        error: PortError::other("write State"),
-                        conflicts: Vec::new(),
-                    },
+    fn only_incomplete_recovery_suggests_recover() {
+        for (exit, error, next) in [
+            (
+                Exit::Store,
+                DeployError::RecoveryIncomplete {
+                    error: PortError::other("write State"),
+                    conflicts: Vec::new(),
                 },
-            )),
-        );
-        let result = TaskOutcome::Report(Box::new(out));
-        assert!(!result.succeeded());
-        assert_eq!(result.next_action(), Some(Action::Recover));
+                Some(Action::Recover),
+            ),
+            (
+                Exit::Refused,
+                DeployError::Refused {
+                    reasons: Vec::new(),
+                },
+                None,
+            ),
+        ] {
+            let failed = report(Command::Disable, Status::Failed { error });
+            let result = TaskOutcome::Report(Box::new(output(
+                HelperAction::Disable,
+                exit,
+                2,
+                Some(failed),
+            )));
+            assert!(!result.succeeded());
+            assert_eq!(result.next_action(), next);
+        }
     }
 
     #[test]

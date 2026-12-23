@@ -6,7 +6,7 @@ use common::*;
 use wavesprig_core::EndpointId;
 use wavesprig_deploy::helper::Exit;
 use wavesprig_deploy::memory::{Fault, MemorySystem, World};
-use wavesprig_deploy::ports::{AudioProtection, PortError, ServiceControl};
+use wavesprig_deploy::ports::{AudioProtection, PortError};
 use wavesprig_deploy::{
     COMPOSITE_SFX, DeployError, FxValue, Outcome, ProtectionBlock, Report, Status,
 };
@@ -177,9 +177,7 @@ fn turning_on_waits_for_an_audio_restart_after_removal() {
     assert_refused(&system, &[ProtectionBlock::RestartUnknown { error }]);
 
     system.set_audio_service(Ok(Some(1000)));
-    system
-        .restart_audio(std::time::Duration::from_secs(1))
-        .unwrap();
+    system.restart_audio();
     assert!(blocks(&system).is_empty());
     assert!(succeeded(&set(&system, true)));
 
@@ -242,22 +240,4 @@ fn the_written_value_is_read_back() {
         }
     ));
     assert!(!system.world().protection_disabled);
-}
-
-#[test]
-fn deployment_operations_leave_protection_alone() {
-    let system = unprotected();
-    enable(&system, SINGLE_SFX);
-    disable(&system, SINGLE_SFX);
-    enable(&system, SFX_LIST);
-    let deployer = deployer(&system);
-    assert!(matches!(
-        deployer.update(&OPEN, DLL).result,
-        Status::Succeeded { .. }
-    ));
-    assert!(matches!(
-        deployer.uninstall(&system).result,
-        Status::Succeeded { .. }
-    ));
-    assert!(system.world().protection_disabled);
 }

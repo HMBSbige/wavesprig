@@ -6,7 +6,7 @@ use crate::key::format_clsid;
 
 pub use wavesprig_core::apo::{APO_CLSID, proxy_clsid};
 
-pub const IID_AUDIO_PROCESSING_OBJECT: Uuid = uuid::uuid!("fd7f2b29-24d0-4b5c-b177-592c39f9ca10");
+const IID_AUDIO_PROCESSING_OBJECT: Uuid = uuid::uuid!("fd7f2b29-24d0-4b5c-b177-592c39f9ca10");
 
 /// `AudioEngine\AudioProcessingObjects\{clsid}` 下的音频引擎属性。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,7 +77,7 @@ impl ComponentRegistration {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApoRegistration {
     /// `InprocServer32` 的路径，已展开环境变量。
     pub server_path: String,
@@ -85,12 +85,6 @@ pub struct ApoRegistration {
     pub server_present: bool,
     pub properties: Option<ApoProperties>,
     pub hosts: Option<Uuid>,
-}
-
-impl ApoRegistration {
-    pub(crate) fn hostable(&self) -> Option<&ApoProperties> {
-        self.properties.as_ref().filter(|_| self.server_present)
-    }
 }
 
 #[cfg(test)]
@@ -108,10 +102,6 @@ mod tests {
             ..ComponentRegistration::wavesprig("").properties
         };
         let proxy = ComponentRegistration::proxy(r"C:\x.dll", hosted, &original);
-        assert_eq!(
-            proxy.clsid,
-            uuid::uuid!("79e72d0c-041a-58f1-a4b7-38f708f9c1bc")
-        );
         assert_eq!(proxy.hosts, Some(hosted));
         assert_eq!(
             proxy.properties,

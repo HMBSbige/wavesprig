@@ -1,5 +1,3 @@
-use std::fmt::Write as _;
-
 use i18n_embed_fl::fl;
 use rust_embed::RustEmbed;
 use wavesprig_deploy::helper::{DllView, PlanView, StatusView};
@@ -42,21 +40,19 @@ impl Texts {
     }
 
     pub(super) fn status(&self, status: &StatusView) -> String {
-        let mut text = String::new();
         let protection = if status.audio_process_protected {
             fl!(self.loader, "protection-on")
         } else {
             fl!(self.loader, "protection-off")
         };
-        _ = writeln!(text, "{protection}");
-        _ = writeln!(text, "{}", self.dll(&status.dll));
+        let mut lines = vec![protection, self.dll(&status.dll)];
         if status.components.is_empty() {
-            _ = writeln!(text, "{}", fl!(self.loader, "registration-none"));
+            lines.push(fl!(self.loader, "registration-none"));
         }
         for r in &status.components {
             let clsid = format_clsid(r.clsid);
             let path = r.server_path.as_str();
-            let line = match r.hosts {
+            lines.push(match r.hosts {
                 Some(hosted) => fl!(
                     self.loader,
                     "registration-proxy",
@@ -65,32 +61,25 @@ impl Texts {
                     path = path
                 ),
                 None => fl!(self.loader, "registration", clsid = clsid, path = path),
-            };
-            _ = writeln!(text, "{line}");
+            });
         }
         if let Some(operation) = status.pending {
-            _ = writeln!(
-                text,
-                "{}",
-                fl!(
-                    self.loader,
-                    "pending",
-                    operation = self.messages.operation(operation)
-                )
-            );
+            lines.push(fl!(
+                self.loader,
+                "pending",
+                operation = self.messages.operation(operation)
+            ));
         }
         if let Some(output) = &status.last_operation {
             let explanation = self.messages.output(output);
-            _ = writeln!(
-                text,
-                "{}",
-                fl!(self.loader, "last-operation", summary = explanation.summary)
-            );
-            for note in explanation.notes {
-                _ = writeln!(text, "  {note}");
-            }
+            lines.push(fl!(
+                self.loader,
+                "last-operation",
+                summary = explanation.summary
+            ));
+            lines.extend(explanation.notes.iter().map(|note| format!("  {note}")));
         }
-        _ = writeln!(text, "{}", fl!(self.loader, "endpoints"));
+        lines.push(fl!(self.loader, "endpoints"));
         for e in &status.endpoints {
             let name = match e.state {
                 None => fl!(self.loader, "endpoint-unlisted"),
@@ -98,56 +87,43 @@ impl Texts {
             };
             let id = e.id.to_string();
             let line = if e.is_default {
-                fl!(
-                    self.loader,
-                    "endpoint-default",
-                    id = id,
-                    name = name.as_str()
-                )
+                fl!(self.loader, "endpoint-default", id = id, name = name)
             } else {
-                fl!(self.loader, "endpoint", id = id, name = name.as_str())
+                fl!(self.loader, "endpoint", id = id, name = name)
             };
-            _ = writeln!(text, "  {line}");
-            _ = writeln!(text, "    {}", self.summary(&e.assessment));
+            lines.push(format!("  {line}"));
+            lines.push(format!("    {}", self.summary(&e.assessment)));
         }
-        text.truncate(text.trim_end().len());
-        text
+        lines.join("\n")
     }
 
     pub(super) fn plan(&self, plan: &PlanView) -> String {
-        let mut text = String::new();
         let name = match &plan.name {
             None => fl!(self.loader, "endpoint-unlisted"),
             Some(name) => self.endpoint_name(name, ""),
         };
-        _ = writeln!(
-            text,
-            "{}",
+        let mut lines = vec![
             fl!(
                 self.loader,
                 "plan-endpoint",
                 id = plan.endpoint.to_string(),
                 name = name
-            )
-        );
-        _ = writeln!(text, "{}", self.dll(&plan.dll));
-        _ = writeln!(
-            text,
-            "{}",
+            ),
+            self.dll(&plan.dll),
             fl!(
                 self.loader,
                 "plan-verdict",
                 summary = self.summary(&plan.assessment)
-            )
-        );
+            ),
+        ];
         match &plan.assessment {
             Assessment::Unsupported { reasons } => {
                 for reason in reasons {
-                    _ = writeln!(text, "  - {}", self.messages.reason(reason));
+                    lines.push(format!("  - {}", self.messages.reason(reason)));
                 }
             }
             Assessment::Ready { plan } => {
-                _ = writeln!(text, "{}", fl!(self.loader, "plan-changes"));
+                lines.push(fl!(self.loader, "plan-changes"));
                 for c in &plan.changes {
                     let line = fl!(
                         self.loader,
@@ -156,11 +132,11 @@ impl Texts {
                         old = self.value(c.old.as_ref()),
                         new = self.value(c.new.as_ref())
                     );
-                    _ = writeln!(text, "  {line}");
+                    lines.push(format!("  {line}"));
                 }
             }
             Assessment::Drifted { diffs, .. } if !diffs.is_empty() => {
-                _ = writeln!(text, "{}", fl!(self.loader, "plan-diffs"));
+                lines.push(fl!(self.loader, "plan-diffs"));
                 for d in diffs {
                     let line = fl!(
                         self.loader,
@@ -169,13 +145,12 @@ impl Texts {
                         expected = self.value(d.expected.as_ref()),
                         actual = self.value(d.actual.as_ref())
                     );
-                    _ = writeln!(text, "  {line}");
+                    lines.push(format!("  {line}"));
                 }
             }
             _ => {}
         }
-        text.truncate(text.trim_end().len());
-        text
+        lines.join("\n")
     }
 
     fn endpoint_name(&self, name: &str, device: &str) -> String {

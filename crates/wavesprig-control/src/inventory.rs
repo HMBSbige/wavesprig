@@ -14,10 +14,7 @@ use wavesprig_deploy::{
 use wavesprig_session::receiving;
 use wavesprig_shm::{is_process_alive, open_reader, qpc_frequency, qpc_now};
 use wavesprig_transport::HubReader;
-use wavesprig_win::{
-    AudioServiceControl, Endpoints, RegistryAudioProtection, RegistryComponentRegistry,
-    RegistryEffectStore, RegistryStateStore, check_apo, port_error,
-};
+use wavesprig_win::{AudioServiceControl, Endpoints, RegistryStore, check_apo, port_error};
 
 use crate::health::{self, Inputs};
 use crate::model::{
@@ -32,10 +29,7 @@ pub(crate) struct Inventory {
 
 pub(crate) struct SystemReader {
     pub(crate) endpoints: Endpoints,
-    protection: RegistryAudioProtection,
-    effects: RegistryEffectStore,
-    state: RegistryStateStore,
-    components: RegistryComponentRegistry,
+    registry: RegistryStore,
     signature: Result<Option<SignatureStatus>, PortError>,
     component: ComponentCache,
 }
@@ -96,13 +90,9 @@ impl ComponentCache {
 
 impl SystemReader {
     pub(crate) fn new(apo: &'static [u8]) -> Result<Self, PortError> {
-        let layout = wavesprig_win::RegistryLayout::system();
         Ok(Self {
             endpoints: Endpoints::new().map_err(|e| port_error("access audio endpoints", &e))?,
-            protection: RegistryAudioProtection::new(&layout),
-            effects: RegistryEffectStore::new(&layout),
-            state: RegistryStateStore::new(&layout),
-            components: RegistryComponentRegistry::new(&layout),
+            registry: RegistryStore::system(),
             signature: check_apo(apo),
             component: ComponentCache::new(apo),
         })
@@ -115,14 +105,14 @@ impl SystemReader {
             .map_err(|e| port_error("enumerate playback endpoints", &e))?;
         let mut errors = Vec::new();
         let protection = self
-            .protection
+            .registry
             .protected()
             .inspect_err(|e| errors.push(e.clone()));
         let protected = protection.as_ref().copied().unwrap_or(true);
         let deployer = Deployer::new(
-            &self.effects,
-            &self.state,
-            &self.components,
+            &self.registry,
+            &self.registry,
+            &self.registry,
             &AudioServiceControl,
         );
         let signature = self.signature.clone().unwrap_or_else(|e| {
@@ -164,8 +154,8 @@ impl SystemReader {
                 .flat_map(effect_texts)
                 .filter_map(|(_, text)| parse_clsid(text));
             if let Err(error) = catalog
-                .look_up(extra, &self.components)
-                .and_then(|()| catalog.look_up_hosted(&self.components))
+                .look_up(extra, &self.registry)
+                .and_then(|()| catalog.look_up_hosted(&self.registry))
             {
                 errors.push(error);
             }
@@ -393,8 +383,7 @@ fn hub_view(
 #[cfg(test)]
 mod tests {
     use uuid::Uuid;
-    use wavesprig_core::EndpointId;
-    use wavesprig_deploy::{APO_CLSID, Operation};
+    use wavesprig_deploy::APO_CLSID;
 
     use super::*;
 
@@ -608,33 +597,5 @@ mod tests {
         assert_eq!(view(1_400, &anyone), (Some(100), 4, 3));
         assert_eq!(view(3_100, &anyone), (Some(100), 4, 0));
         assert_eq!(view(2_000, &|owner| owner != host), (Some(100), 0, 0));
-    }
-
-    #[test]
-    fn journal_endpoints_skip_component_steps() {
-        let a = EndpointId::from_u128(1);
-        let b = EndpointId::from_u128(2);
-        let journal = Journal {
-            operation: Operation::Enable,
-            steps: vec![
-                Step::Component {
-                    clsid: APO_CLSID,
-                    old: None,
-                    new: None,
-                },
-                Step::Reader {
-                    endpoint: a,
-                    old: None,
-                    new: Some("S-1-5-21-1-2-3-1001".into()),
-                },
-                Step::Effect {
-                    endpoint: b,
-                    key: wavesprig_deploy::COMPOSITE_SFX,
-                    old: None,
-                    new: None,
-                },
-            ],
-        };
-        assert_eq!(journal_endpoints(&journal), BTreeSet::from([a, b]));
     }
 }

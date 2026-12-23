@@ -22,14 +22,8 @@ pub enum FxValue {
 impl FxValue {
     pub fn from_raw(kind: u32, bytes: &[u8]) -> Self {
         let typed = match kind {
-            kind::SZ => decode_wide(bytes)
-                .as_deref()
-                .and_then(decode_sz)
-                .map(Self::String),
-            kind::MULTI_SZ => decode_wide(bytes)
-                .as_deref()
-                .and_then(decode_multi_sz)
-                .map(Self::MultiString),
+            kind::SZ => decode_sz(bytes).map(Self::String),
+            kind::MULTI_SZ => decode_multi_sz(bytes).map(Self::MultiString),
             kind::DWORD => bytes
                 .try_into()
                 .ok()
@@ -56,7 +50,6 @@ impl FxValue {
     pub fn to_raw(&self) -> Vec<u8> {
         match self {
             Self::String(s) => encode_wide(s.encode_utf16().chain([0])),
-            Self::MultiString(list) if list.is_empty() => vec![0, 0],
             Self::MultiString(list) => encode_wide(
                 list.iter()
                     .flat_map(|s| s.encode_utf16().chain([0]))
@@ -86,32 +79,20 @@ fn encode_wide(units: impl Iterator<Item = u16>) -> Vec<u8> {
     units.flat_map(u16::to_le_bytes).collect()
 }
 
-fn decode_wide(bytes: &[u8]) -> Option<Vec<u16>> {
-    let (chunks, rest) = bytes.as_chunks::<2>();
-    rest.is_empty()
-        .then(|| chunks.iter().map(|c| u16::from_le_bytes(*c)).collect())
+fn decode_sz(bytes: &[u8]) -> Option<String> {
+    let mut text = String::from_utf16le(bytes).ok()?;
+    (text.pop() == Some('\0') && !text.contains('\0')).then_some(text)
 }
 
-fn decode_sz(units: &[u16]) -> Option<String> {
-    let body = units.strip_suffix(&[0])?;
-    if body.contains(&0) {
-        return None;
-    }
-    String::from_utf16(body).ok()
-}
-
-fn decode_multi_sz(units: &[u16]) -> Option<Vec<String>> {
-    if units == [0] {
+fn decode_multi_sz(bytes: &[u8]) -> Option<Vec<String>> {
+    let text = String::from_utf16le(bytes).ok()?;
+    if text == "\0" {
         return Some(Vec::new());
     }
-    let body = units.strip_suffix(&[0, 0])?;
     // 规范的 REG_MULTI_SZ 不含空串，空串只能出现在非规范编码里。
-    body.split(|&u| u == 0)
-        .map(|s| {
-            (!s.is_empty())
-                .then(|| String::from_utf16(s).ok())
-                .flatten()
-        })
+    text.strip_suffix("\0\0")?
+        .split('\0')
+        .map(|s| (!s.is_empty()).then(|| s.to_owned()))
         .collect()
 }
 

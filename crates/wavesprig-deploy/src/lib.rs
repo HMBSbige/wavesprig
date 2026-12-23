@@ -19,8 +19,7 @@ mod value;
 
 pub use catalog::{Catalog, Role, chain_clsids};
 pub use component::{
-    APO_CLSID, ApoProperties, ApoRegistration, ComponentRegistration, IID_AUDIO_PROCESSING_OBJECT,
-    proxy_clsid,
+    APO_CLSID, ApoProperties, ApoRegistration, ComponentRegistration, proxy_clsid,
 };
 pub use key::{
     COMPOSITE_SFX, DISABLE_SYSFX, ENTRY_KEYS, FX_SET, InvalidPropertyKey, LFX, PropertyKey, SFX,

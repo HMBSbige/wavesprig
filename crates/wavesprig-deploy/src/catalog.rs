@@ -94,14 +94,24 @@ impl Catalog {
     }
 
     pub(crate) fn hostable(&self, clsid: Uuid) -> Option<&ApoProperties> {
-        self.registration(clsid)?.hostable()
+        let found = self.registration(clsid)?;
+        found.properties.as_ref().filter(|_| found.server_present)
     }
 }
 
-pub fn chain_clsids(snapshot: &FxSnapshot) -> impl Iterator<Item = Uuid> + '_ {
+pub fn chain_clsids(snapshot: &FxSnapshot) -> impl Iterator<Item = Uuid> {
     ENTRY_KEYS
         .iter()
-        .filter_map(|key| entry_texts(key, snapshot.get(key)?))
+        .flat_map(|key| entry_clsids(key, snapshot.get(key)))
+}
+
+pub(crate) fn entry_clsids(
+    key: &PropertyKey,
+    value: Option<&FxValue>,
+) -> impl Iterator<Item = Uuid> {
+    value
+        .and_then(|value| entry_texts(key, value))
+        .into_iter()
         .flatten()
         .filter_map(|text| parse_clsid(text))
 }

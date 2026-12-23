@@ -11,8 +11,8 @@ use wavesprig_dsp::db_to_gain;
 use wavesprig_identify::CaptureMode;
 use wavesprig_settings::{RouteSettings, Settings, SettingsWatcher, VolumeFollow};
 use wavesprig_win::{
-    EndpointEvent, EndpointWatcher, Endpoints, RegistryLayout, RegistryStateStore, VolumeLevel,
-    VolumeWatcher, port_error,
+    EndpointEvent, EndpointWatcher, Endpoints, RegistryStore, VolumeLevel, VolumeWatcher,
+    port_error,
 };
 
 use crate::os::ComApartment;
@@ -239,9 +239,7 @@ impl<'a> Control<'a> {
                 self.report.error = None;
                 self.set_endpoint(id);
             }
-            EndpointEvent::Added(id) | EndpointEvent::StateChanged(id, _)
-                if Some(id) == current =>
-            {
+            EndpointEvent::Added(id) | EndpointEvent::StateChanged(id) if Some(id) == current => {
                 self.subscribe_volume();
             }
             EndpointEvent::Removed(id) if Some(id) == current => {
@@ -400,7 +398,7 @@ impl<'a> Control<'a> {
 
     fn refresh_deployed(&mut self) {
         self.report.deployed = self.report.endpoint.and_then(|id| {
-            RegistryStateStore::new(&RegistryLayout::system())
+            RegistryStore::system()
                 .reader(id)
                 .ok()
                 .map(|sid| sid.is_some())

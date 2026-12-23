@@ -5,7 +5,7 @@ use uuid::Uuid;
 use wavesprig_core::EndpointId;
 
 use crate::component::ComponentRegistration;
-use crate::key::{PropertyKey, parse_clsid};
+use crate::key::PropertyKey;
 use crate::value::FxValue;
 
 const STATE_FORMAT: u32 = 1;
@@ -110,24 +110,6 @@ pub enum Step {
         old: Option<Box<ComponentRegistration>>,
         new: Option<Box<ComponentRegistration>>,
     },
-}
-
-impl Step {
-    pub(crate) fn effect_clsids(&self) -> impl Iterator<Item = Uuid> + '_ {
-        let values = match self {
-            Self::Effect { old, new, .. } => [old.as_ref(), new.as_ref()],
-            _ => [None, None],
-        };
-        values
-            .into_iter()
-            .flatten()
-            .flat_map(|value| match value {
-                FxValue::String(text) => std::slice::from_ref(text),
-                FxValue::MultiString(list) => list.as_slice(),
-                _ => &[],
-            })
-            .filter_map(|text| parse_clsid(text))
-    }
 }
 
 #[cfg(test)]

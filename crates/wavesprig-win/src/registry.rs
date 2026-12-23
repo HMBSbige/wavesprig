@@ -1,9 +1,7 @@
-//! 注册表访问的共同部分：位置布局、按最小权限打开键。
+//! 注册表访问的共同部分：键的位置，按最小权限打开键。
 
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
-use windows::Win32::System::Registry::{
-    KEY_QUERY_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_SAM_FLAGS,
-};
+use windows::Win32::System::Registry::{KEY_QUERY_VALUE, REG_SAM_FLAGS};
 use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE};
 
 pub(crate) const DELETE: REG_SAM_FLAGS = REG_SAM_FLAGS(0x0001_0000);
@@ -23,8 +21,9 @@ impl Hive {
     }
 }
 
+/// 部署端口的注册表实现，按端口分在 `effects`、`component`、`state` 和 `protection` 模块。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RegistryLayout {
+pub struct RegistryStore {
     pub(crate) hive: Hive,
     pub(crate) render: String,
     pub(crate) state: String,
@@ -34,7 +33,7 @@ pub struct RegistryLayout {
     pub(crate) audio_policy: String,
 }
 
-impl RegistryLayout {
+impl RegistryStore {
     pub fn system() -> Self {
         Self {
             hive: Hive::LocalMachine,
@@ -60,28 +59,17 @@ pub fn read_registry_string(
     path: &str,
     name: &str,
 ) -> windows::core::Result<Option<String>> {
-    let view = match view {
-        RegistryView::Native => KEY_WOW64_64KEY,
-        RegistryView::Wow32 => KEY_WOW64_32KEY,
-    };
-    let key = absent_as_none(
-        hive.key()
-            .options()
-            .access((KEY_QUERY_VALUE | view).0)
-            .open(path),
-    )?;
-    match key {
-        Some(key) => absent_as_none(key.get_string(name)),
-        None => Ok(None),
+    let mut options = hive.key().options();
+    options.access(KEY_QUERY_VALUE.0);
+    if view == RegistryView::Wow32 {
+        options.wow64_32();
     }
+    absent_as_none(options.open(path).and_then(|key| key.get_string(name)))
 }
 
-/// 始终使用 64 位视图，只申请 `access` 所列权限。
+/// 只申请 `access` 所列权限。
 pub(crate) fn open(hive: Hive, path: &str, access: REG_SAM_FLAGS) -> windows_registry::Result<Key> {
-    hive.key()
-        .options()
-        .access((access | KEY_WOW64_64KEY).0)
-        .open(path)
+    hive.key().options().access(access.0).open(path)
 }
 
 pub(crate) fn open_optional(
@@ -97,11 +85,7 @@ pub(crate) fn create(
     path: &str,
     access: REG_SAM_FLAGS,
 ) -> windows_registry::Result<Key> {
-    hive.key()
-        .options()
-        .access((access | KEY_WOW64_64KEY).0)
-        .create()
-        .open(path)
+    hive.key().options().access(access.0).create().open(path)
 }
 
 pub(crate) fn absent_as_none<T>(

@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wavesprig_core::EndpointId;
 
-use crate::catalog::{Catalog, Role, chain_clsids};
-use crate::component::{APO_CLSID, ComponentRegistration};
+use crate::catalog::{Catalog, Role, chain_clsids, entry_clsids};
+use crate::component::ComponentRegistration;
 use crate::plan::{self, Assessment, EffectChange, Environment, Merge, Reason};
 use crate::ports::{
     AudioProtection, AudioService, ComponentRegistry, EffectStore, ModuleProbe, PortError,
@@ -358,12 +358,13 @@ impl<'a> Deployer<'a> {
     pub fn recover(&self) -> Report {
         self.run(Command::Recover, None, |state| {
             // 没有步骤，不会写日志，操作类别无关紧要。
-            Ok(Change::new(
-                Operation::Disable,
-                Vec::new(),
-                state.clone(),
-                Outcome::Recovered,
-            ))
+            Ok(Change {
+                operation: Operation::Disable,
+                steps: Vec::new(),
+                next: state.clone(),
+                outcome: Outcome::Recovered,
+                ours: BTreeSet::new(),
+            })
         })
     }
 
@@ -393,12 +394,13 @@ impl<'a> Deployer<'a> {
                 let desired = registration(hosted, server_path, &catalog, known)?;
                 replace_component(&mut steps, &mut next, clsid, Some(current), desired);
             }
-            Ok(Change::new(
-                Operation::Update,
+            Ok(Change {
+                operation: Operation::Update,
                 steps,
                 next,
-                Outcome::Updated { registered },
-            ))
+                outcome: Outcome::Updated { registered },
+                ours: catalog.ours(),
+            })
         })
     }
 
@@ -479,10 +481,14 @@ impl<'a> Deployer<'a> {
         };
         // 注册尚在，回滚前先识别已写入、即将被移除的条目。
         let mut catalog = Catalog::read(state.components.values(), [], self.ports.components)?;
-        catalog.look_up(
-            journal.steps.iter().flat_map(Step::effect_clsids),
-            self.ports.components,
-        )?;
+        for step in &journal.steps {
+            if let Step::Effect { key, old, new, .. } = step {
+                let clsids = [old, new]
+                    .into_iter()
+                    .flat_map(|value| entry_clsids(key, value.as_ref()));
+                catalog.look_up(clsids, self.ports.components)?;
+            }
+        }
         let ours = our_clsids(catalog.ours(), [&state], &journal.steps);
         let drops = self.applied_entry(&journal.steps, &ours)?;
         let rollback = txn::rollback(self.ports, &journal.steps);
@@ -519,46 +525,40 @@ impl<'a> Deployer<'a> {
             return Ok(outcome);
         }
         let ours = our_clsids(ours, [&state, &next], &steps);
-        state.journal = Some(Journal { operation, steps });
+        state.journal = Some(Journal {
+            operation,
+            steps: steps.clone(),
+        });
         self.save(&state)?;
-        #[expect(
-            clippy::expect_used,
-            reason = "刚设置的日志只经 save 共享借用，仍在 state 中"
-        )]
-        let Journal { steps, .. } = state.journal.take().expect("journal set before save");
+        state.journal = None;
 
-        // 回滚也可能移除刚加入的条目。清除日志失败时下次可重复回滚。
-        let mut restore = |attempted: &[Step], rollback: &Rollback| {
-            if rollback.complete() {
-                if drops_entry(attempted, Direction::Revert, &ours) {
-                    self.mark_removed(&mut state);
-                }
-                _ = self.save(&state);
+        let executed = txn::execute(self.ports, &steps).and_then(|()| {
+            // 进程取在执行之后：执行期间新启动的音频服务进程也可能见过旧链。
+            if drops_entry(&steps, Direction::Apply, &ours) {
+                self.mark_removed(&mut next);
             }
+            self.save(&next)
+                .map_err(|error| (Failure::Port(error), steps.as_slice()))
+        });
+        let Err((failure, attempted)) = executed else {
+            return Ok(outcome);
         };
-        if let Err((failure, rollback, attempted)) = txn::execute(self.ports, &steps) {
-            restore(attempted, &rollback);
-            return Err(match failure {
-                Failure::Conflict(conflict) => DeployError::Conflict { conflict, rollback },
-                Failure::Port(error) => DeployError::Store {
-                    error,
-                    rollback: Some(rollback),
-                },
-            });
+
+        let rollback = txn::rollback(self.ports, attempted);
+        if rollback.error.is_none() {
+            // 回滚也可能移除刚加入的条目。清除日志失败时下次可重复回滚。
+            if drops_entry(attempted, Direction::Revert, &ours) {
+                self.mark_removed(&mut state);
+            }
+            _ = self.save(&state);
         }
-        // 进程取在执行之后：执行期间新启动的音频服务进程也可能见过旧链。
-        if drops_entry(&steps, Direction::Apply, &ours) {
-            self.mark_removed(&mut next);
-        }
-        if let Err(error) = self.save(&next) {
-            let rollback = txn::rollback(self.ports, &steps);
-            restore(&steps, &rollback);
-            return Err(DeployError::Store {
+        Err(match failure {
+            Failure::Conflict(conflict) => DeployError::Conflict { conflict, rollback },
+            Failure::Port(error) => DeployError::Store {
                 error,
                 rollback: Some(rollback),
-            });
-        }
-        Ok(outcome)
+            },
+        })
     }
 
     fn save(&self, state: &DeploymentState) -> Result<(), PortError> {
@@ -653,8 +653,11 @@ impl<'a> Deployer<'a> {
 
         next.endpoints.insert(endpoint, record);
         Ok(Change {
+            operation: Operation::Enable,
+            steps,
+            next,
+            outcome: Outcome::Enabled,
             ours: catalog.ours(),
-            ..Change::new(Operation::Enable, steps, next, Outcome::Enabled)
         })
     }
 
@@ -687,13 +690,11 @@ impl<'a> Deployer<'a> {
             }
         }
         Ok(Change {
+            operation: Operation::Disable,
+            steps,
+            next,
+            outcome: Outcome::Disabled { merge: plan.merge },
             ours: catalog.ours(),
-            ..Change::new(
-                Operation::Disable,
-                steps,
-                next,
-                Outcome::Disabled { merge: plan.merge },
-            )
         })
     }
 
@@ -770,13 +771,15 @@ impl<'a> Deployer<'a> {
                 next.audio_process_at_removal = removal;
             }
         }
-        let outcome = Outcome::Uninstalled {
-            endpoints: touched,
-            retained,
-        };
         Ok(Change {
+            operation: Operation::Uninstall,
+            steps,
+            next,
+            outcome: Outcome::Uninstalled {
+                endpoints: touched,
+                retained,
+            },
             ours,
-            ..Change::new(Operation::Uninstall, steps, next, outcome)
         })
     }
 }
@@ -812,7 +815,7 @@ fn registrations(
     registry: &dyn ComponentRegistry,
 ) -> Result<BTreeMap<Uuid, ComponentRegistration>, PortError> {
     let mut clsids = catalog.ours();
-    clsids.extend(state.components.keys().copied());
+    clsids.extend(state.components.keys());
     let mut registered = BTreeMap::new();
     for clsid in clsids {
         if let Some(current) = registry.read(clsid)? {
@@ -827,16 +830,11 @@ fn our_clsids<'s>(
     states: impl IntoIterator<Item = &'s DeploymentState>,
     steps: &[Step],
 ) -> BTreeSet<Uuid> {
-    let registered = steps.iter().filter_map(|step| match step {
-        Step::Component { clsid, .. } => Some(*clsid),
+    known.extend(states.into_iter().flat_map(|s| s.components.keys()));
+    known.extend(steps.iter().filter_map(|step| match step {
+        Step::Component { clsid, .. } => Some(clsid),
         _ => None,
-    });
-    known.extend(
-        states
-            .into_iter()
-            .flat_map(|s| s.components.keys().copied())
-            .chain(registered),
-    );
+    }));
     known
 }
 
@@ -884,7 +882,8 @@ fn drops_entry(steps: &[Step], direction: Direction, ours: &BTreeSet<Uuid>) -> b
             return false;
         };
         let (before, after) = direction.values(old, new);
-        let has = |value: &Option<_>| plan::has_entry(key, value.as_ref(), |id| ours.contains(&id));
+        let has =
+            |value: &Option<_>| entry_clsids(key, value.as_ref()).any(|id| ours.contains(&id));
         has(before) && !has(after)
     })
 }
@@ -895,23 +894,6 @@ struct Change {
     next: DeploymentState,
     outcome: Outcome,
     ours: BTreeSet<Uuid>,
-}
-
-impl Change {
-    fn new(
-        operation: Operation,
-        steps: Vec<Step>,
-        next: DeploymentState,
-        outcome: Outcome,
-    ) -> Self {
-        Self {
-            operation,
-            steps,
-            next,
-            outcome,
-            ours: BTreeSet::from([APO_CLSID]),
-        }
-    }
 }
 
 fn replace_component(

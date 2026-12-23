@@ -12,12 +12,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 use wavesprig_core::EndpointId;
 pub use wavesprig_deploy::helper::SETUP_ARG;
 use wavesprig_deploy::helper::{Action, Exit, InstallInfo, Note, Output};
-use wavesprig_deploy::ports::{AudioProtection, PortError, ServiceControl};
+use wavesprig_deploy::ports::{AudioProtection, PortError};
 use wavesprig_deploy::{Deployer, Environment};
 use wavesprig_win::{
-    AudioServiceControl, LoadedModules, NamedMutex, RegistryAudioProtection,
-    RegistryComponentRegistry, RegistryEffectStore, RegistryLayout, RegistryStateStore,
-    dll_signature, is_elevated, port_error, program_files, validate_reader_sid,
+    AudioServiceControl, LoadedModules, NamedMutex, RegistryStore, dll_signature, is_elevated,
+    port_error, program_files, validate_reader_sid,
 };
 
 use text::Texts;
@@ -97,8 +96,7 @@ struct Failure(Exit, PortError);
 struct Setup<'a> {
     apo: &'a [u8],
     deployer: Deployer<'a>,
-    state: &'a RegistryStateStore,
-    protection: RegistryAudioProtection,
+    registry: &'a RegistryStore,
 }
 
 /// 接收 `--setup` 之后的命令参数。
@@ -110,15 +108,11 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>, apo: &[u8]) -> ExitCo
             return ExitCode::from(error.exit_code() as u8);
         }
     };
-    let layout = RegistryLayout::system();
-    let effects = RegistryEffectStore::new(&layout);
-    let state = RegistryStateStore::new(&layout);
-    let components = RegistryComponentRegistry::new(&layout);
+    let registry = RegistryStore::system();
     let setup = Setup {
         apo,
-        deployer: Deployer::new(&effects, &state, &components, &AudioServiceControl),
-        state: &state,
-        protection: RegistryAudioProtection::new(&layout),
+        deployer: Deployer::new(&registry, &registry, &registry, &AudioServiceControl),
+        registry: &registry,
     };
     match cli {
         Cli::Status { json } => read_only(setup.status(), json, Texts::status),
@@ -178,6 +172,10 @@ fn setup_lock() -> Result<NamedMutex, Failure> {
         })
 }
 
+fn cleanup_failed(error: PortError) -> Vec<Note> {
+    vec![Note::CleanupFailed { error }]
+}
+
 impl Setup<'_> {
     fn write(&self, command: Mutation) -> Output {
         let action = match command {
@@ -212,7 +210,7 @@ impl Setup<'_> {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         if let Some(_lock) = lock
-            && let Err(error) = output.save(self.state)
+            && let Err(error) = output.save(self.registry)
         {
             output.notes.push(Note::NotSaved { error });
         }
@@ -220,7 +218,7 @@ impl Setup<'_> {
     }
 
     fn protected(&self) -> Result<bool, Failure> {
-        self.protection
+        self.registry
             .protected()
             .map_err(|e| Failure(Exit::Store, e))
     }
@@ -235,7 +233,7 @@ impl Setup<'_> {
         let env = Environment {
             audio_process_protected,
             signature: dll_signature(&installed.path).map_err(|e| {
-                *notes = dll::cleanup(&self.deployer, root, false);
+                *notes = dll::cleanup(&self.deployer, root, false).unwrap_or_else(cleanup_failed);
                 Failure(Exit::Failed, port_error("check the DLL signature", &e))
             })?,
         };
@@ -280,7 +278,7 @@ impl Setup<'_> {
             Mutation::Uninstall => Some(self.deployer.uninstall(&LoadedModules)),
             Mutation::Protection { state } => Some(
                 self.deployer
-                    .set_audio_protection(state == Switch::On, &self.protection),
+                    .set_audio_protection(state == Switch::On, self.registry),
             ),
             Mutation::RestartAudio => {
                 let service = AudioServiceControl
@@ -300,10 +298,9 @@ impl Setup<'_> {
         }
         if output.command != Action::AudioProtection {
             let uninstall = output.command == Action::Uninstall;
-            output.notes = match root {
-                Ok(root) => dll::cleanup(&self.deployer, &root, uninstall),
-                Err(error) => vec![Note::CleanupFailed { error }],
-            };
+            output.notes = root
+                .and_then(|root| dll::cleanup(&self.deployer, &root, uninstall))
+                .unwrap_or_else(cleanup_failed);
             if uninstall && output.exit == Exit::Success && !output.notes.is_empty() {
                 output.exit = Exit::Failed;
             }

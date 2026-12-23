@@ -1,11 +1,10 @@
 use std::path::Path;
 
 use windows::Win32::Storage::FileSystem::{
-    GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FFI_SIGNATURE, VS_FIXEDFILEINFO,
+    VerQueryValueW,
 };
 use windows::core::{HSTRING, w};
-
-const FIXED_SIGNATURE: u32 = 0xfeef_04bd;
 
 pub fn file_version(path: &Path) -> windows::core::Result<Option<[u16; 4]>> {
     let name = HSTRING::from(path);
@@ -35,7 +34,7 @@ pub fn file_version(path: &Path) -> windows::core::Result<Option<[u16; 4]>> {
             return Ok(None);
         }
         let info = fixed.read_unaligned();
-        if info.dwSignature != FIXED_SIGNATURE {
+        if info.dwSignature != VS_FFI_SIGNATURE.cast_unsigned() {
             return Ok(None);
         }
         let (ms, ls) = (info.dwFileVersionMS, info.dwFileVersionLS);

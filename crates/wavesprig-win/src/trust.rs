@@ -1,11 +1,10 @@
 //! 只用本地缓存校验内嵌签名，不检查吊销。签名有效且证书链通过微软根策略才算微软签名。
 
-use std::mem::size_of;
 use std::path::Path;
 
 use wavesprig_deploy::SignatureStatus;
 use windows::Win32::Foundation::{
-    GetLastError, HWND, INVALID_HANDLE_VALUE, TRUST_E_NOSIGNATURE, TRUST_E_PROVIDER_UNKNOWN,
+    HWND, INVALID_HANDLE_VALUE, TRUST_E_NOSIGNATURE, TRUST_E_PROVIDER_UNKNOWN,
     TRUST_E_SUBJECT_FORM_UNKNOWN,
 };
 use windows::Win32::Security::Cryptography::{
@@ -59,10 +58,10 @@ pub fn dll_signature(path: &Path) -> windows::core::Result<SignatureStatus> {
     let result = match status {
         HRESULT(0) => Ok(chain_status(&data)),
         TRUST_E_NOSIGNATURE => {
-            // SAFETY: 紧接在 WinVerifyTrust 之后读取线程错误码，区分“没有签名”与“签名损坏”。
-            let detail = unsafe { GetLastError() }.to_hresult();
+            // 紧接在 WinVerifyTrust 之后读取线程错误码，区分“没有签名”与“签名损坏”。
+            let detail = HRESULT::from_thread();
             if system_error(detail) {
-                Err(windows::core::Error::from_hresult(detail))
+                Err(detail.into())
             } else if [
                 TRUST_E_NOSIGNATURE,
                 TRUST_E_SUBJECT_FORM_UNKNOWN,
@@ -75,7 +74,7 @@ pub fn dll_signature(path: &Path) -> windows::core::Result<SignatureStatus> {
                 Ok(SignatureStatus::Invalid)
             }
         }
-        e if system_error(e) => Err(windows::core::Error::from_hresult(e)),
+        e if system_error(e) => Err(e.into()),
         _ => Ok(SignatureStatus::Invalid),
     };
     data.dwStateAction = WTD_STATEACTION_CLOSE;

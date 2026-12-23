@@ -2,7 +2,6 @@
 //! 其他登录用户的音频会话可能不可见，用未知活动会话阻止错误的唯一归属。
 
 use std::collections::HashMap;
-use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};

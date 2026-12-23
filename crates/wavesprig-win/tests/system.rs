@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use wavesprig_core::EndpointState;
 use wavesprig_deploy::SignatureStatus;
 use wavesprig_deploy::ports::{ModuleProbe, PortErrorKind};
-use wavesprig_win::{Endpoints, LoadedModules, dll_signature, shield_icon, ui_languages};
+use wavesprig_win::{
+    Endpoints, LoadedModules, dll_signature, shield_icon, system_folder, ui_languages,
+};
 use windows::Win32::Media::Audio::Apo::{APO_FLAG_DEFAULT, APO_FLAG_INPLACE};
 use windows::Win32::Media::Audio::{IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
@@ -100,6 +102,20 @@ fn unsigned_binaries_are_detected() {
     assert!(dll_signature(&exe.with_extension("missing")).is_err());
 }
 
+#[test]
+fn embedded_signatures_are_verified() {
+    let system = system_folder().unwrap().join("ntdll.dll");
+    assert_eq!(dll_signature(&system).unwrap(), SignatureStatus::Microsoft);
+
+    let dir = tempfile::tempdir().unwrap();
+    let tampered = dir.path().join("tampered.dll");
+    let mut data = fs::read(&system).unwrap();
+    // DOS 存根，在签名覆盖范围内。
+    data[0x4e] ^= 1;
+    fs::write(&tampered, data).unwrap();
+    assert_eq!(dll_signature(&tampered).unwrap(), SignatureStatus::Invalid);
+}
+
 fn is_loaded(path: &Path) -> bool {
     LoadedModules.is_loaded(path.to_str().unwrap()).unwrap()
 }
@@ -142,18 +158,4 @@ fn apo_flags_allow_in_place_processing() {
         wavesprig_core::apo::APO_FLAGS,
         (APO_FLAG_INPLACE.0 | APO_FLAG_DEFAULT.0).cast_unsigned()
     );
-}
-
-/// `WAVESPRIG_SIGNATURE_SAMPLES` 为 `路径=期望;...`，期望取 unsigned、invalid、
-/// third_party 或 microsoft。
-#[test]
-#[ignore = "需提供签名样例文件"]
-fn local_signature_samples() {
-    let samples = std::env::var("WAVESPRIG_SIGNATURE_SAMPLES").unwrap();
-    for sample in samples.split(';').filter(|s| !s.is_empty()) {
-        let (path, expected) = sample.rsplit_once('=').unwrap();
-        let actual = dll_signature(path.as_ref()).unwrap();
-        let actual = serde_json::to_value(actual).unwrap();
-        assert_eq!(actual.as_str(), Some(expected), "{path}");
-    }
 }

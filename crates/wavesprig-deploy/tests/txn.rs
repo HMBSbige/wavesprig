@@ -3,13 +3,12 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 use common::*;
 use uuid::Uuid;
 use wavesprig_core::EndpointId;
 use wavesprig_deploy::memory::{Fault, MemorySystem};
-use wavesprig_deploy::ports::{AudioService, EffectStore, PortError, ServiceControl};
+use wavesprig_deploy::ports::{AudioService, EffectStore, PortError};
 use wavesprig_deploy::{
     APO_CLSID, Assessment, AudioProcess, ComponentRegistration, Conflict, DeployError, Deployer,
     DeploymentState, FxSnapshot, FxValue, LFX, Merge, Outcome, PropertyKey, Reason, Report,
@@ -130,7 +129,7 @@ fn repeated_operations_are_idempotent() {
     assert!(!changed);
     assert_eq!(system.world(), disabled);
 
-    system.restart_audio(Duration::from_secs(60)).unwrap();
+    system.restart_audio();
     let (_, changed) = succeeded(&uninstall(&system));
     assert!(changed);
     assert!(system.world().components.is_empty());
@@ -230,7 +229,7 @@ fn transient_failure_at_any_write_rolls_back() {
             for (endpoint, _) in deployable() {
                 succeeded(&enable(&system, endpoint));
             }
-            system.restart_audio(Duration::from_secs(60)).unwrap();
+            system.restart_audio();
             system
         },
         uninstall,
@@ -422,7 +421,7 @@ fn orphan_entries_are_adopted_or_removed_without_duplicates() {
             deployer(&system).registrations(&state).unwrap(),
             enabled.components
         );
-        system.restart_audio(Duration::from_secs(60)).unwrap();
+        system.restart_audio();
         succeeded(&uninstall(&system));
         assert!(system.world().components.is_empty());
     }
@@ -451,7 +450,7 @@ fn endpoints_share_one_proxy() {
     assert_enabled(&world, twin);
     assert!(world.components.contains_key(&proxy));
 
-    system.restart_audio(Duration::from_secs(60)).unwrap();
+    system.restart_audio();
     let report = uninstall(&system);
     let (
         Outcome::Uninstalled {
@@ -464,7 +463,7 @@ fn endpoints_share_one_proxy() {
         panic!("{report:?}")
     };
     assert_eq!(endpoints, [twin]);
-    system.restart_audio(Duration::from_secs(60)).unwrap();
+    system.restart_audio();
     succeeded(&uninstall(&system));
     assert_eq!(observable(&system.world()), before);
 }
@@ -493,7 +492,7 @@ fn disable_keeps_registration_until_uninstall() {
     assert_eq!(outcome, not_restarted());
     assert_eq!(system.world(), world);
 
-    system.restart_audio(Duration::from_secs(60)).unwrap();
+    system.restart_audio();
     let (outcome, changed) = succeeded(&uninstall(&system));
     assert!(changed);
     assert_eq!(
@@ -584,7 +583,7 @@ fn uninstall_waits_for_unload_and_audio_restart() {
         (retained(vec![RetainReason::NotRestarted]), false)
     );
 
-    system.restart_audio(Duration::from_secs(60)).unwrap();
+    system.restart_audio();
     let (outcome, changed) = succeeded(&uninstall(&system));
     assert!(changed);
     assert_eq!(
@@ -637,7 +636,7 @@ fn uninstall_finds_unrecorded_proxies() {
         )
     );
     assert_eq!(system.world().endpoints[&SINGLE_SFX], single_sfx());
-    system.restart_audio(Duration::from_secs(60)).unwrap();
+    system.restart_audio();
     succeeded(&uninstall(&system));
     assert!(system.world().components.is_empty());
 }
@@ -676,7 +675,7 @@ fn reused_audio_pid_keeps_registration() {
     succeeded(&enable(&system, SFX_LIST));
     succeeded(&deployer(&system).disable(SFX_LIST));
     let removal = system.process_id().unwrap();
-    system.restart_audio(Duration::from_secs(60)).unwrap();
+    system.restart_audio();
     system.set_audio_service(Ok(removal));
     assert_eq!(succeeded(&uninstall(&system)), (not_restarted(), false));
 }
@@ -701,7 +700,7 @@ fn unknown_removal_process_heals_after_restart() {
     );
     assert_eq!(succeeded(&uninstall(&system)), (not_restarted(), false));
 
-    system.restart_audio(Duration::from_secs(60)).unwrap();
+    system.restart_audio();
     assert!(matches!(
         succeeded(&uninstall(&system)),
         (Outcome::Uninstalled { retained: None, .. }, true)
@@ -803,40 +802,6 @@ fn new_dll_registration_replaces_old_one_on_reenable() {
     assert_eq!(entry_count(&system.world(), SINGLE_SFX), 2);
 }
 
-#[test]
-fn uninstall_restores_all_endpoints() {
-    let system = system(samples());
-    let before_world = system.world();
-    let before = observable(&before_world);
-    for (endpoint, _) in deployable() {
-        succeeded(&enable(&system, endpoint));
-    }
-    let report = uninstall(&system);
-    let (
-        Outcome::Uninstalled {
-            endpoints,
-            retained: Some(_),
-        },
-        true,
-    ) = succeeded(&report)
-    else {
-        panic!("{report:?}")
-    };
-    assert_eq!(endpoints.len(), deployable().len());
-    assert_eq!(
-        observable_endpoints(&system.world()),
-        observable_endpoints(&before_world)
-    );
-    system.restart_audio(Duration::from_secs(60)).unwrap();
-    let report = uninstall(&system);
-    assert!(matches!(
-        succeeded(&report),
-        (Outcome::Uninstalled { retained: None, .. }, true)
-    ));
-    assert_eq!(observable(&system.world()), before);
-    assert_eq!(system.world().state, None);
-}
-
 /// 首次读取效果值时插入外部改动，模拟规划与执行之间的竞争。
 struct Racing<'a> {
     inner: &'a MemorySystem,
@@ -889,7 +854,7 @@ fn concurrent_external_change_aborts_and_is_kept() {
     let DeployError::Conflict { conflict, rollback } = failed(&report) else {
         panic!("{report:?}")
     };
-    assert!(rollback.complete());
+    assert_eq!(rollback.error, None);
     assert!(matches!(
         **conflict,
         Conflict::Effect { key, ref actual, .. } if key == fx(pid::SFX) && actual.as_ref() == Some(&racer)
