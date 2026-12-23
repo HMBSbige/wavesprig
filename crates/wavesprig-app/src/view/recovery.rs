@@ -2,7 +2,7 @@ use eframe::egui::{RichText, Ui};
 use wavesprig_control::{Action, Command, SettingsProblem, Snapshot, SystemStatus};
 
 use super::theme::Palette;
-use super::widgets::{admin_button, button, field, fields, note, section_card};
+use super::widgets::{admin_button, button, field, fields, section_card};
 use super::{UiState, request};
 use crate::locale::{Locale, t};
 
@@ -67,35 +67,34 @@ pub(super) fn show(
                 l,
                 out,
             );
-            for (action, label, text) in [
+            for (action, label, text, allowed) in [
                 (
                     Action::Recover,
                     l.action(Action::Recover),
                     t!(l, "recover-text"),
+                    enabled && system.pending.is_some(),
                 ),
                 (
                     Action::UpdateComponent,
                     l.action(Action::UpdateComponent),
                     t!(l, "update-text"),
+                    snapshot.can_update_component(),
                 ),
                 (
                     Action::RestartAudio,
                     t!(l, "button-restart-audio"),
                     t!(l, "restart-text"),
+                    enabled,
                 ),
                 (
                     Action::Uninstall,
                     t!(l, "button-uninstall"),
                     t!(l, "uninstall-text"),
+                    enabled,
                 ),
             ] {
-                let allowed = match action {
-                    Action::Recover => enabled && system.pending.is_some(),
-                    Action::UpdateComponent => snapshot.can_update_component(),
-                    _ => enabled,
-                };
                 action_button(ui, l, &label, allowed, action, state, out);
-                ui.label(RichText::new(text).color(p.weak));
+                ui.weak(text);
                 ui.end_row();
             }
         });
@@ -103,7 +102,7 @@ pub(super) fn show(
     ui.add_space(12.0);
 
     section_card(ui, &t!(l, "report"), |ui| {
-        note(ui, &t!(l, "report-note"));
+        ui.weak(t!(l, "report-note"));
         ui.horizontal(|ui| {
             if button(ui, &t!(l, "export-report"), true, true).clicked() {
                 out.push(Command::ExportDiagnostics);
@@ -127,12 +126,12 @@ pub(super) fn show(
                         json = report.json_path.display().to_string()
                     ))
                     .small()
-                    .color(p.weak),
+                    .weak(),
                 );
             }
             Some(Err(error)) => {
                 let error = l.messages.port_error(error);
-                ui.label(RichText::new(t!(l, "report-failed", error = error)).color(p.error));
+                ui.colored_label(p.error, t!(l, "report-failed", error = error));
             }
             None => {}
         }
@@ -144,21 +143,19 @@ pub(super) fn show(
         ui.label(
             RichText::new(settings.path.display().to_string())
                 .small()
-                .color(p.weak),
+                .weak(),
         );
         match &settings.problem {
             Some(SettingsProblem::Corrupt(e) | SettingsProblem::Unreadable(e)) => {
-                ui.label(
-                    RichText::new(t!(l, "settings-unreadable", error = e.as_str())).color(p.error),
-                );
+                ui.colored_label(p.error, t!(l, "settings-unreadable", error = e.as_str()));
                 if button(ui, &t!(l, "settings-reset"), false, true).clicked() {
                     out.push(Command::ResetSettings);
                 }
             }
             Some(SettingsProblem::SaveFailed(e)) => {
-                ui.label(
-                    RichText::new(t!(l, "settings-last-save-failed", error = e.as_str()))
-                        .color(p.error),
+                ui.colored_label(
+                    p.error,
+                    t!(l, "settings-last-save-failed", error = e.as_str()),
                 );
             }
             None => {
@@ -200,12 +197,12 @@ fn protection(
     let allowed = enabled && system.protection_blocks.is_empty();
     action_button(ui, l, &label, allowed, action, state, out);
     ui.vertical(|ui| {
-        ui.label(RichText::new(status).strong());
-        ui.label(RichText::new(text).color(p.weak));
+        ui.strong(status);
+        ui.weak(text);
         for block in &system.protection_blocks {
             let reason = l.messages.protection_block(block);
             let text = t!(l, "protection-blocked", reason = reason);
-            ui.label(RichText::new(format!("· {text}")).color(p.warning));
+            ui.colored_label(p.warning, format!("· {text}"));
         }
     });
     ui.end_row();

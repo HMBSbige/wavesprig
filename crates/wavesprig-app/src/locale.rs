@@ -7,7 +7,7 @@ use wavesprig_control::{
 };
 use wavesprig_i18n::FluentLanguageLoader;
 pub use wavesprig_i18n::Language;
-use wavesprig_messages::Messages;
+use wavesprig_messages::{Explanation, Messages};
 
 #[derive(RustEmbed)]
 #[folder = "i18n"]
@@ -262,38 +262,32 @@ impl Locale {
         }
     }
 
-    pub(crate) fn outcome(&self, outcome: &TaskOutcome) -> (String, Vec<String>) {
+    pub(crate) fn outcome(&self, outcome: &TaskOutcome) -> Explanation {
         let port = |error: &PortError| self.messages.port_error(error);
-        match outcome {
-            TaskOutcome::Report(output) => {
-                let explanation = self.messages.output(output);
-                (explanation.summary, explanation.notes)
-            }
+        let mut notes = Vec::new();
+        let summary = match outcome {
+            TaskOutcome::Report(output) => return self.messages.output(output),
             TaskOutcome::Exited { exit, read_error } => {
-                let summary = match exit {
+                if let Some(error) = read_error {
+                    notes.push(t!(self, "outcome-read-error", error = port(error)));
+                }
+                match exit {
                     Exit::Success => t!(self, "outcome-exited-success"),
                     exit => t!(self, "outcome-exited", exit = self.messages.exit(*exit)),
-                };
-                let notes = read_error
-                    .iter()
-                    .map(|e| t!(self, "outcome-read-error", error = port(e)))
-                    .collect();
-                (summary, notes)
+                }
             }
-            TaskOutcome::Crashed { code } => (
-                t!(self, "outcome-crashed", code = format!("0x{code:08X}")),
-                Vec::new(),
-            ),
-            TaskOutcome::LaunchFailed { error } => (
-                t!(self, "outcome-launch-failed", error = port(error)),
-                Vec::new(),
-            ),
-            TaskOutcome::NoUserSid { error } => (
-                t!(self, "outcome-no-user-sid", error = port(error)),
-                Vec::new(),
-            ),
-            TaskOutcome::NoEndpoint => (t!(self, "outcome-no-endpoint"), Vec::new()),
-        }
+            TaskOutcome::Crashed { code } => {
+                t!(self, "outcome-crashed", code = format!("0x{code:08X}"))
+            }
+            TaskOutcome::LaunchFailed { error } => {
+                t!(self, "outcome-launch-failed", error = port(error))
+            }
+            TaskOutcome::NoUserSid { error } => {
+                t!(self, "outcome-no-user-sid", error = port(error))
+            }
+            TaskOutcome::NoEndpoint => t!(self, "outcome-no-endpoint"),
+        };
+        Explanation { summary, notes }
     }
 
     pub(crate) fn component(&self, status: ComponentStatus) -> String {
@@ -390,28 +384,22 @@ impl Locale {
         }
     }
 
-    pub(crate) fn link(&self, link: &LinkState) -> (String, bool) {
+    pub(crate) fn link(&self, link: &LinkState) -> String {
         match link {
-            LinkState::Stopped => (t!(self, "link-stopped"), false),
-            LinkState::Starting => (t!(self, "link-starting"), false),
-            LinkState::WaitingForHub { reason } => (
-                t!(
-                    self,
-                    "link-waiting",
-                    reason = self.messages.source_error(reason)
-                ),
-                false,
+            LinkState::Stopped => t!(self, "link-stopped"),
+            LinkState::Starting => t!(self, "link-starting"),
+            LinkState::WaitingForHub { reason } => t!(
+                self,
+                "link-waiting",
+                reason = self.messages.source_error(reason)
             ),
-            LinkState::Idle => (t!(self, "link-idle"), true),
-            LinkState::OutOfScope => (t!(self, "link-out-of-scope"), true),
-            LinkState::Receiving => (t!(self, "link-receiving"), true),
-            LinkState::Failed { reason } => (
-                t!(
-                    self,
-                    "link-failed",
-                    reason = self.messages.source_error(reason)
-                ),
-                false,
+            LinkState::Idle => t!(self, "link-idle"),
+            LinkState::OutOfScope => t!(self, "link-out-of-scope"),
+            LinkState::Receiving => t!(self, "link-receiving"),
+            LinkState::Failed { reason } => t!(
+                self,
+                "link-failed",
+                reason = self.messages.source_error(reason)
             ),
         }
     }

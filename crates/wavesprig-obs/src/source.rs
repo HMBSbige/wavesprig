@@ -9,7 +9,6 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use wavesprig_core::{OutputLayout, QpcFrequency};
-use wavesprig_identify::CaptureMode;
 use wavesprig_session::{
     AudioBlock, EndpointChoice, Phase, Session, SessionConfig, SessionStatus, SettingsSource,
     SinkError,
@@ -264,11 +263,7 @@ impl Manager {
             self.undecided_log = Settled::new(0);
             return;
         };
-        let listed = matches!(
-            config.scope.rule.mode,
-            CaptureMode::Include | CaptureMode::Exclude
-        );
-        let undecided = if listed { status.scope.undecided } else { 0 };
+        let undecided = status.scope.undecided;
         if self.undecided_log.observe(undecided) {
             self.log(
                 ffi::LOG_INFO,
@@ -407,7 +402,7 @@ unsafe fn instance<'a>(data: *mut c_void) -> Option<&'a Instance> {
 /// `settings` 为空或是有效的设置对象。
 unsafe fn read_config(settings: *mut ObsData) -> SourceConfig {
     // SAFETY: 在本次回调内读完设置，不保存指针。
-    unsafe { Data::new(settings) }.map_or_else(SourceConfig::default, |d| scene::parse(&d.raw()))
+    unsafe { Data::new(settings) }.map_or_default(|d| scene::parse(&d.raw()))
 }
 
 unsafe extern "C" fn get_name(_type_data: *mut c_void) -> *const c_char {

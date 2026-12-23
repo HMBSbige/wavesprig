@@ -19,6 +19,8 @@ pub use streams::{Confirmation, Confirmations, ConfirmationsWatcher, Present};
 pub use watch::SettingsWatcher;
 
 pub const FOLD_GAIN_DB_RANGE: RangeInclusive<f32> = -60.0..=12.0;
+/// LFE 默认不并入（`lfe_gain_db` 为 `None`），开启并入时的初值。
+pub const LFE_FOLD_DEFAULT_DB: f32 = -6.0;
 pub const OUTPUT_GAIN_DB_RANGE: RangeInclusive<f32> = -60.0..=24.0;
 pub const CEILING_DB_RANGE: RangeInclusive<f32> = -24.0..=0.0;
 pub const LATENCY_MS_RANGE: RangeInclusive<u32> = 10..=500;
@@ -235,8 +237,9 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut temp = NamedTempFile::new_in(dir)?;
     temp.write_all(data)?;
     temp.as_file().sync_all()?;
-    temp.persist(path)?;
-    Ok(())
+    let (_file, temp) = temp.keep()?;
+    // 目标正被读取时 persist 会失败，fs::rename 则改用 POSIX 语义替换。
+    fs::rename(&temp, path).inspect_err(|_| _ = fs::remove_file(&temp))
 }
 
 #[cfg(test)]
@@ -246,14 +249,14 @@ mod tests {
     const ID: EndpointId = EndpointId::from_u128(0x64634a52_d17a_46b5_8915_4c2ee5695a3f);
 
     #[test]
-    fn atomic_write_leaves_an_existing_pid_temp_file_untouched() {
+    fn atomic_write_replaces_a_file_that_is_being_read() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        let other = path.with_added_extension(format!("{}.tmp", std::process::id()));
-        fs::write(&other, b"keep").unwrap();
+        write_atomic(&path, b"old").unwrap();
+        let mut reader = fs::File::open(&path).unwrap();
         write_atomic(&path, b"new").unwrap();
-        assert_eq!(fs::read(path).unwrap(), b"new");
-        assert_eq!(fs::read(other).unwrap(), b"keep");
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(io::read_to_string(&mut reader).unwrap(), "old");
     }
 
     #[test]

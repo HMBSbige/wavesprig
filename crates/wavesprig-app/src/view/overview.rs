@@ -6,10 +6,9 @@ use wavesprig_control::{
     Action, Command, Deployment, Effect, EffectRole, Endpoint, Health, Reason, Snapshot,
 };
 
-use super::theme::{Palette, card, card_frame};
+use super::theme::{CARD_RADIUS, Palette, card, card_frame};
 use super::widgets::{
-    FIELD_SPACING, admin_button, button, elided, field, field_title, fields, note, section,
-    section_card,
+    FIELD_SPACING, admin_button, button, elided, field, field_title, fields, section, section_card,
 };
 use super::{Page, UiState, request};
 use crate::locale::{Locale, t};
@@ -28,7 +27,7 @@ pub(super) fn show(
         ui.add_space(4.0);
         signal_path(ui, endpoint, l);
         ui.add_space(6.0);
-        note(ui, &t!(l, "signal-note"));
+        ui.weak(t!(l, "signal-note"));
     });
     ui.add_space(12.0);
     card(ui, |ui| details(ui, endpoint, l));
@@ -52,14 +51,9 @@ fn status(
         })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(l.health_title(health))
-                    .size(20.0)
-                    .strong()
-                    .color(tone),
-            );
+            ui.label(RichText::new(l.health_title(health)).size(20.0).color(tone));
             ui.label(l.health_reason(health));
-            ui.label(RichText::new(l.health_advice(health)).color(p.weak));
+            ui.weak(l.health_advice(health));
             ui.add_space(6.0);
             let actions = health.actions(&endpoint.deployment);
             if !actions.is_empty() {
@@ -89,17 +83,13 @@ fn status(
             }
         });
     let rect = response.response.rect;
-    let bar = Rect::from_min_max(rect.min, pos2(rect.left() + 5.0, rect.bottom()));
-    ui.painter().rect_filled(
-        bar,
-        CornerRadius {
-            nw: 8,
-            sw: 8,
-            ne: 0,
-            se: 0,
-        },
-        tone,
-    );
+    let corners = CornerRadius {
+        nw: CARD_RADIUS,
+        sw: CARD_RADIUS,
+        ..CornerRadius::ZERO
+    };
+    ui.painter()
+        .rect_filled(rect.with_max_x(rect.left() + 5.0), corners, tone);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -282,16 +272,12 @@ fn details(ui: &mut Ui, endpoint: &Endpoint, l: &Locale) {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = FIELD_SPACING;
                 if effects.is_empty() {
-                    ui.label(RichText::new(t!(l, "none")).color(p.weak));
+                    ui.weak(t!(l, "none"));
                 }
                 for (i, effect) in effects.iter().enumerate() {
-                    let name = RichText::new(format!("{}. {}", i + 1, l.effect_name(effect)));
-                    let name = if effect.is_ours() {
-                        name.strong().color(p.accent)
-                    } else {
-                        name.color(p.strong)
-                    };
-                    ui.label(name).on_hover_text(&effect.clsid);
+                    let color = if effect.is_ours() { p.accent } else { p.strong };
+                    ui.colored_label(color, format!("{}. {}", i + 1, l.effect_name(effect)))
+                        .on_hover_text(&effect.clsid);
                 }
             });
             ui.end_row();
@@ -334,7 +320,7 @@ fn details(ui: &mut Ui, endpoint: &Endpoint, l: &Locale) {
     });
     if let Deployment::Unsupported { reasons } = &endpoint.deployment {
         for reason in reasons {
-            ui.label(RichText::new(format!("· {}", l.messages.reason(reason))).color(p.weak));
+            ui.weak(format!("· {}", l.messages.reason(reason)));
         }
     }
     if let Some(hub) = &endpoint.hub {

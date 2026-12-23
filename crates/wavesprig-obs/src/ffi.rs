@@ -1,7 +1,7 @@
 //! libobs ABI。MSVC 下枚举按 4 字节 int 传递。
 
 use std::ffi::{c_char, c_int, c_void};
-use std::mem::{offset_of, size_of};
+use std::mem::offset_of;
 
 macro_rules! opaque {
     ($($name:ident),*) => {
@@ -63,6 +63,8 @@ pub(crate) type ModifiedFn =
     unsafe extern "C" fn(*mut ObsProperties, *mut ObsProperty, *mut ObsData) -> bool;
 pub(crate) type DestroyFn = unsafe extern "C" fn(*mut c_void);
 
+/// 只声明到 `version`：libobs 按传入的大小复制，其余字段清零。
+/// `version` 在检查大小之前就会读取，不能再截短。
 #[repr(C)]
 #[derive(Default)]
 pub(crate) struct SourceInfo {
@@ -114,16 +116,10 @@ pub(crate) struct SourceInfo {
     pub media_set_time: Unused,
     pub media_get_state: Unused,
     pub version: u32,
-    pub unversioned_id: *const c_char,
-    pub missing_files: Unused,
-    pub video_get_color_space: Unused,
-    pub filter_add: Unused,
-    pub get_dark_icon: Unused,
-    pub get_light_icon: Unused,
 }
 
 const _: () = {
-    assert!(size_of::<SourceInfo>() == 424);
+    assert!(size_of::<SourceInfo>() == 376);
     assert!(offset_of!(SourceInfo, kind) == 8);
     assert!(offset_of!(SourceInfo, output_flags) == 12);
     assert!(offset_of!(SourceInfo, get_name) == 16);
@@ -136,16 +132,8 @@ const _: () = {
     assert!(offset_of!(SourceInfo, deactivate) == 88);
     assert!(offset_of!(SourceInfo, show) == 96);
     assert!(offset_of!(SourceInfo, hide) == 104);
-    assert!(offset_of!(SourceInfo, type_data) == 216);
-    assert!(offset_of!(SourceInfo, audio_render) == 232);
-    assert!(offset_of!(SourceInfo, get_properties2) == 272);
     assert!(offset_of!(SourceInfo, icon_type) == 288);
-    assert!(offset_of!(SourceInfo, media_play_pause) == 296);
     assert!(offset_of!(SourceInfo, version) == 368);
-    assert!(offset_of!(SourceInfo, unversioned_id) == 376);
-    assert!(offset_of!(SourceInfo, filter_add) == 400);
-    assert!(offset_of!(SourceInfo, get_dark_icon) == 408);
-    assert!(offset_of!(SourceInfo, get_light_icon) == 416);
 };
 
 #[repr(C)]

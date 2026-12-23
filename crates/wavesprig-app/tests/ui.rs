@@ -183,27 +183,19 @@ fn snapshot() -> Snapshot {
     );
     Snapshot {
         endpoints: Arc::from(endpoints()),
-        loading: false,
-        inventory_errors: Vec::new(),
         system: SystemStatus {
             audio_process_protected: Some(true),
-            protection_blocks: Vec::new(),
             apo_signature: Some(SignatureStatus::Microsoft),
             registered: vec![r"C:\Program Files\WaveSprig\apo\3f9a1c\wavesprig_apo.dll".into()],
             component: ComponentStatus::Current,
-            install_refused: Vec::new(),
-            pending: None,
+            ..SystemStatus::default()
         },
-        task: None,
-        monitor: None,
-        recording: None,
         recordings_dir: r"C:\Users\用户\Music\WaveSprig".into(),
         settings: Arc::new(SettingsView {
             path: r"C:\Users\用户\AppData\Roaming\WaveSprig\settings.json".into(),
             current: settings,
             dirty: true,
-            problem: None,
-            changed_on_disk: false,
+            ..SettingsView::default()
         }),
         obs: Arc::new(ObsView {
             installs: vec![
@@ -220,19 +212,15 @@ fn snapshot() -> Snapshot {
                     running: false,
                 },
             ],
-            detection_errors: Vec::new(),
             plugin_dir: r"C:\ProgramData\obs-studio\plugins\wavesprig".into(),
             plugin: PluginState::Outdated,
-            last_result: None,
+            ..ObsView::default()
         }),
-        report: None,
-        language: None,
-        capture: CaptureView::default(),
         update: UpdateView {
             auto_check: true,
             state: UpdateState::UpToDate,
         },
-        preferences_error: None,
+        ..Snapshot::default()
     }
 }
 
@@ -443,9 +431,6 @@ fn live() -> Live {
             running("chrome.exe", false),
             running("msedge.exe", true),
         ],
-        undecided: 0,
-        identify_errors: Vec::new(),
-        layout: OutputLayout::Stereo,
         levels: vec![
             Level {
                 peak: 0.71,
@@ -459,15 +444,15 @@ fn live() -> Live {
         totals: Counters {
             gaps: 1,
             lost_frames: 480,
-            overruns: 0,
             reanchors: 2,
-            late_frames: 0,
+            ..Counters::default()
         },
         recording: Some(RecordingProgress {
             duration: Duration::from_secs(754),
             bytes: 278_000_000,
             gaps: 1,
         }),
+        ..Live::default()
     }
 }
 
@@ -549,9 +534,13 @@ fn ui_state(selected: EndpointId, page: Page) -> UiState {
     }
 }
 
+fn endpoint_tab(selected: EndpointId, tab: Tab) -> UiState {
+    ui_state(selected, Page::Endpoint(tab))
+}
+
 fn click(h: &mut Harness<'_, State>, label: &str) {
     h.get_by_label(label).click();
-    h.run_steps(2);
+    h.run_steps(3);
 }
 
 fn take(harness: &mut Harness<'_, State>) -> Vec<Command> {
@@ -561,7 +550,6 @@ fn take(harness: &mut Harness<'_, State>) -> Vec<Command> {
 #[test]
 fn select_endpoint_enable_and_confirm_restart() {
     let mut h = harness(snapshot(), UiState::default());
-    h.run_steps(3);
     assert_eq!(h.state().ui.selected, Some(SPEAKERS));
     click(&mut h, "耳机 (Gaming Headset)");
     assert_eq!(h.state().ui.selected, Some(HEADSET));
@@ -576,15 +564,13 @@ fn select_endpoint_enable_and_confirm_restart() {
 
     h.state_mut().ui.selected = Some(MONITOR);
     h.run_steps(2);
-    h.get_by_label("重启音频服务…").click();
-    h.run_steps(3);
+    click(&mut h, "重启音频服务…");
     assert!(take(&mut h).is_empty(), "重启音频服务须先确认");
     assert!(h.query_by_label_contains("声音会中断几秒").is_some());
     click(&mut h, "取消");
     assert_eq!(h.state().ui.confirm, None);
 
-    h.get_by_label("重启音频服务…").click();
-    h.run_steps(3);
+    click(&mut h, "重启音频服务…");
     click(&mut h, "确认重启音频服务");
     assert_eq!(
         take(&mut h),
@@ -605,8 +591,7 @@ fn busy_task_disables_deployment_buttons() {
             step: TaskStep::WaitingForApproval,
         },
     });
-    let mut h = harness(snapshot, ui_state(HEADSET, Page::Endpoint(Tab::Overview)));
-    h.run_steps(3);
+    let mut h = harness(snapshot, endpoint_tab(HEADSET, Tab::Overview));
     assert!(h.query_by_label_contains("等待管理员授权").is_some());
     click(&mut h, "启用");
     assert!(take(&mut h).is_empty());
@@ -617,13 +602,11 @@ fn finished_task_offers_follow_up_and_dismiss() {
     let mut snapshot = snapshot();
     snapshot.task = Some(uninstall(true));
     let mut h = harness(snapshot, ui_state(SPEAKERS, Page::Recovery));
-    h.run_steps(3);
     assert!(
         h.query_by_label_contains("重启音频服务后再次卸载")
             .is_some()
     );
-    h.get_by_label("重启音频服务并完成卸载").click();
-    h.run_steps(3);
+    click(&mut h, "重启音频服务并完成卸载");
     assert_eq!(h.state().ui.confirm, Some(Action::FinishUninstall));
     click(&mut h, "确认重启音频服务并完成卸载");
     click(&mut h, "关闭");
@@ -649,8 +632,7 @@ fn chain_shows_each_effect_once_by_name() {
         name: None,
         role: EffectRole::Foreign,
     }];
-    let mut h = harness(snapshot, ui_state(SPEAKERS, Page::Endpoint(Tab::Overview)));
-    h.run_steps(3);
+    let mut h = harness(snapshot, endpoint_tab(SPEAKERS, Tab::Overview));
     assert!(
         h.query_by_label("1. WaveSprig（托管 Speaker Effects Component）")
             .is_some()
@@ -695,10 +677,7 @@ fn chain_shows_each_effect_once_by_name() {
 
 #[test]
 fn unnamed_endpoints_are_not_called_unlisted() {
-    let l = Locale::new(
-        Some(Language::SimplifiedChinese),
-        Language::SimplifiedChinese,
-    );
+    let l = locale(Language::SimplifiedChinese);
     let mut e = endpoint(
         BT,
         "",
@@ -716,11 +695,7 @@ fn unnamed_endpoints_are_not_called_unlisted() {
 
 #[test]
 fn healthy_endpoint_offers_only_disable() {
-    let mut h = harness(
-        snapshot(),
-        ui_state(SPEAKERS, Page::Endpoint(Tab::Overview)),
-    );
-    h.run_steps(3);
+    let mut h = harness(snapshot(), endpoint_tab(SPEAKERS, Tab::Overview));
     assert!(h.query_by_label("修复").is_none());
     assert!(h.query_by_label("重新启用").is_none());
     click(&mut h, "停用");
@@ -746,17 +721,12 @@ fn healthy_endpoint_offers_only_disable() {
 
 #[test]
 fn component_update_is_offered_only_when_content_differs() {
-    let mut h = harness(
-        snapshot(),
-        ui_state(SPEAKERS, Page::Endpoint(Tab::Overview)),
-    );
-    h.run_steps(3);
+    let h = harness(snapshot(), endpoint_tab(SPEAKERS, Tab::Overview));
     assert!(h.query_by_label_contains("有新版本组件").is_none());
 
     let mut outdated = snapshot();
     outdated.system.component = ComponentStatus::Outdated;
-    let mut h = harness(outdated, ui_state(SPEAKERS, Page::Endpoint(Tab::Overview)));
-    h.run_steps(3);
+    let mut h = harness(outdated, endpoint_tab(SPEAKERS, Tab::Overview));
     assert!(h.query_by_label_contains("有新版本组件").is_some());
     click(&mut h, "更新组件");
     assert_eq!(
@@ -770,11 +740,7 @@ fn component_update_is_offered_only_when_content_differs() {
 
 #[test]
 fn tabs_monitor_and_recording_commands() {
-    let mut h = harness(
-        snapshot(),
-        ui_state(SPEAKERS, Page::Endpoint(Tab::Overview)),
-    );
-    h.run_steps(3);
+    let mut h = harness(snapshot(), endpoint_tab(SPEAKERS, Tab::Overview));
     click(&mut h, "监测");
     assert_eq!(h.state().ui.page, Page::Endpoint(Tab::Monitor));
     click(&mut h, "开始监测");
@@ -805,7 +771,6 @@ fn tabs_monitor_and_recording_commands() {
 #[test]
 fn obs_and_recovery_pages() {
     let mut h = harness(snapshot(), ui_state(SPEAKERS, Page::Obs));
-    h.run_steps(3);
     assert!(h.query_by_label_contains("OBS 正在运行").is_some());
     click(&mut h, "更新插件");
     assert_eq!(take(&mut h), [Command::InstallObsPlugin]);
@@ -813,8 +778,7 @@ fn obs_and_recovery_pages() {
     click(&mut h, "诊断与恢复");
     assert!(h.query_by_label("内嵌 APO").is_some());
     assert!(h.query_by_label("微软签名").is_some());
-    h.get_by_label("卸载 WaveSprig…").click();
-    h.run_steps(3);
+    click(&mut h, "卸载 WaveSprig…");
     assert!(
         h.query_by_label_contains("需要再重启一次音频服务")
             .is_some()
@@ -830,7 +794,6 @@ fn obs_and_recovery_pages() {
 #[test]
 fn new_version_is_highlighted_and_installed_on_request() {
     let mut h = harness(snapshot(), ui_state(SPEAKERS, Page::Update));
-    h.run_steps(3);
     assert!(h.query_by_label("已是最新版本").is_some());
     assert!(h.query_by_label("更新并重启").is_none());
     click(&mut h, "立即检查");
@@ -841,11 +804,7 @@ fn new_version_is_highlighted_and_installed_on_request() {
     );
 
     let available = updating(UpdateState::Available(release()));
-    let mut h = harness(
-        available.clone(),
-        ui_state(SPEAKERS, Page::Endpoint(Tab::Overview)),
-    );
-    h.run_steps(3);
+    let mut h = harness(available.clone(), endpoint_tab(SPEAKERS, Tab::Overview));
     click(&mut h, "可更新到 0.2.0");
     assert_eq!(h.state().ui.page, Page::Update);
     click(&mut h, "查看更新内容");
@@ -874,12 +833,11 @@ fn update_in_progress_blocks_recording_and_deployment() {
         received: 3_000_000,
     });
     let mut h = harness(downloading, ui_state(SPEAKERS, Page::Update));
-    h.run_steps(3);
     click(&mut h, "立即检查");
     click(&mut h, "取消");
     assert_eq!(take(&mut h), [Command::CancelUpdate]);
 
-    h.state_mut().ui = ui_state(HEADSET, Page::Endpoint(Tab::Overview));
+    h.state_mut().ui = endpoint_tab(HEADSET, Tab::Overview);
     h.run_steps(2);
     click(&mut h, "启用");
     click(&mut h, "录制混音");
@@ -901,7 +859,6 @@ fn update_failures_explain_what_to_do() {
         dir: r"C:\Program Files\WaveSprig".into(),
     });
     let mut h = harness(read_only, ui_state(SPEAKERS, Page::Update));
-    h.run_steps(3);
     assert!(
         h.query_by_label_contains(r"无法写入 C:\Program Files\WaveSprig")
             .is_some()
@@ -942,8 +899,7 @@ fn settings_edits_and_corrupt_file() {
         dirty: false,
         ..(*corrupt.settings).clone()
     });
-    let mut h = harness(corrupt, ui_state(SPEAKERS, Page::Endpoint(Tab::Recording)));
-    h.run_steps(3);
+    let mut h = harness(corrupt, endpoint_tab(SPEAKERS, Tab::Recording));
     click(&mut h, "重置设置（备份原文件）");
     assert_eq!(take(&mut h), [Command::ResetSettings]);
     click(&mut h, "恢复默认");
@@ -960,22 +916,19 @@ fn settings_edits_and_corrupt_file() {
 fn audio_protection_toggle_on_the_maintenance_page() {
     let mut unknown = snapshot();
     unknown.system.audio_process_protected = None;
-    let mut h = harness(unknown, ui_state(SPEAKERS, Page::Recovery));
-    h.run_steps(3);
+    let h = harness(unknown, ui_state(SPEAKERS, Page::Recovery));
     assert!(h.query_by_label("音频保护：未知").is_some());
     assert!(h.query_by_label("开启音频保护").is_none());
     assert!(h.query_by_label("关闭音频保护…").is_none());
 
     let mut h = harness(snapshot(), ui_state(SPEAKERS, Page::Recovery));
-    h.run_steps(3);
     assert!(
         h.query_by_label("音频保护：已开启（Windows 默认）")
             .is_some()
     );
     assert_eq!(h.query_all_by_label_contains("音频保护：").count(), 1);
     assert!(h.query_by_label_contains("音频引擎进程").is_none());
-    h.get_by_label("关闭音频保护…").click();
-    h.run_steps(3);
+    click(&mut h, "关闭音频保护…");
     assert!(take(&mut h).is_empty(), "关闭须先确认");
     assert!(
         h.query_by_label_contains("对整台电脑生效：音频引擎不再只加载带微软签名的组件")
@@ -996,7 +949,6 @@ fn audio_protection_toggle_on_the_maintenance_page() {
     );
 
     let mut h = harness(unprotected(Vec::new()), ui_state(SPEAKERS, Page::Recovery));
-    h.run_steps(3);
     assert!(h.query_by_label("音频保护：已关闭").is_some());
     assert!(
         h.query_by_label_contains("依赖关闭保护的其他未签名音频软件会停止工作")
@@ -1013,7 +965,6 @@ fn audio_protection_toggle_on_the_maintenance_page() {
     );
 
     let mut h = harness(unprotected(blocked()), ui_state(SPEAKERS, Page::Recovery));
-    h.run_steps(3);
     assert!(
         h.query_by_label("· 不能开启：仍有 1 个播放端点启用了 WaveSprig，需要先停用")
             .is_some()
@@ -1025,11 +976,7 @@ fn audio_protection_toggle_on_the_maintenance_page() {
 
 #[test]
 fn audio_protection_on_the_overview() {
-    let mut h = harness(
-        protected(),
-        ui_state(HEADSET, Page::Endpoint(Tab::Overview)),
-    );
-    h.run_steps(3);
+    let mut h = harness(protected(), endpoint_tab(HEADSET, Tab::Overview));
     assert!(
         h.query_all_by_label_contains("Windows 的音频保护只允许加载带微软签名的组件")
             .next()
@@ -1054,8 +1001,7 @@ fn audio_protection_on_the_overview() {
             endpoint: Some(SPEAKERS)
         }]
     );
-    h.get_by_label("关闭音频保护…").click();
-    h.run_steps(3);
+    click(&mut h, "关闭音频保护…");
     assert_eq!(h.state().ui.confirm, Some(Action::UnprotectAudio));
 }
 
@@ -1064,19 +1010,16 @@ fn finished_uninstall_mentions_audio_protection() {
     let hint = "音频保护仍处于关闭状态，可以在“诊断与恢复”中重新开启。";
     let mut done = unprotected(Vec::new());
     done.task = Some(uninstall(false));
-    let mut h = harness(done.clone(), ui_state(SPEAKERS, Page::Recovery));
-    h.run_steps(3);
+    let h = harness(done.clone(), ui_state(SPEAKERS, Page::Recovery));
     assert!(h.query_by_label(hint).is_some());
 
     done.system.audio_process_protected = Some(true);
-    let mut h = harness(done, ui_state(SPEAKERS, Page::Recovery));
-    h.run_steps(3);
+    let h = harness(done, ui_state(SPEAKERS, Page::Recovery));
     assert!(h.query_by_label(hint).is_none());
 
     let mut retained = unprotected(Vec::new());
     retained.task = Some(uninstall(true));
-    let mut h = harness(retained, ui_state(SPEAKERS, Page::Recovery));
-    h.run_steps(3);
+    let h = harness(retained, ui_state(SPEAKERS, Page::Recovery));
     assert!(h.query_by_label(hint).is_none(), "推迟的卸载不提示");
 }
 
@@ -1097,7 +1040,7 @@ fn monitoring() -> Snapshot {
 }
 
 fn monitor_page() -> UiState {
-    ui_state(SPEAKERS, Page::Endpoint(Tab::Monitor))
+    endpoint_tab(SPEAKERS, Tab::Monitor)
 }
 
 fn tall_harness(snapshot: Snapshot) -> Harness<'static, State> {
@@ -1132,7 +1075,6 @@ fn include_live() -> Live {
         row.stats = None;
     }
     live.undecided = 2;
-    live.link = LinkState::Receiving;
     live
 }
 
@@ -1209,7 +1151,6 @@ fn stream_list_ends_right_after_the_last_row() {
 #[test]
 fn stream_rows_show_sources_and_confirm_them() {
     let mut h = tall_harness(monitoring());
-    h.run_steps(3);
     let count = |h: &Harness<'_, State>, text| h.query_all_by_label(text).count();
     assert_eq!(
         [count(&h, "已确认"), count(&h, "推测"), count(&h, "未知")],
@@ -1236,8 +1177,7 @@ fn stream_rows_show_sources_and_confirm_them() {
 
     h.get_all_by_label("确认来源").next().unwrap().click();
     h.run_steps(3);
-    h.get_by_label("清除确认，恢复自动识别").click();
-    h.run_steps(3);
+    click(&mut h, "清除确认，恢复自动识别");
     assert_eq!(
         take(&mut h),
         [Command::ConfirmSource {
@@ -1265,7 +1205,6 @@ fn preview_buttons() {
         ..monitor_info()
     });
     let mut h = tall_harness(playing);
-    h.run_steps(3);
     assert_eq!(h.query_all_by_label("试听").count(), 3);
     click(&mut h, "停止");
     assert_eq!(take(&mut h), [Command::Preview(None)]);
@@ -1301,7 +1240,6 @@ fn preview_buttons() {
 #[test]
 fn capture_scope_edits_are_sent_immediately() {
     let mut h = tall_harness(monitoring());
-    h.run_steps(3);
     assert!(h.query_by_label_contains("不需要识别来源").is_some());
     click(&mut h, "模式");
     click(&mut h, "指定应用");
@@ -1408,7 +1346,6 @@ fn undecided_streams_offer_guesses() {
 fn per_stream_mode_ticks_streams() {
     let mut snapshot = with_rule(monitoring(), CaptureMode::PerStream, &[]);
     let mut h = tall_harness(snapshot.clone());
-    h.run_steps(3);
     assert!(h.query_by_label_contains("还没有勾选任何流").is_some());
     h.get_all_by_label("录入").nth(2).unwrap().click();
     h.run_steps(2);
@@ -1438,8 +1375,7 @@ fn per_stream_mode_ticks_streams() {
 fn recorder_shows_the_capture_scope() {
     let mut include = with_rule(snapshot(), CaptureMode::Include, &["Discord.exe"]);
     include.capture.rule.accept_guesses = true;
-    let mut h = harness(include, ui_state(SPEAKERS, Page::Endpoint(Tab::Recording)));
-    h.run_steps(3);
+    let mut h = harness(include, endpoint_tab(SPEAKERS, Tab::Recording));
     let summary = "采集范围：指定应用 · Discord.exe · 采用推测";
     h.get_by_label(summary).scroll_to_me();
     h.run_steps(10);
@@ -1500,7 +1436,7 @@ fn renders_every_page_in_both_themes() {
     loading.settings = snapshot().settings;
     let confirm = UiState {
         confirm: Some(Action::RestartAudio),
-        ..ui_state(MONITOR, Page::Endpoint(Tab::Overview))
+        ..endpoint_tab(MONITOR, Tab::Overview)
     };
     let include = with_rule(
         monitoring(),
@@ -1527,50 +1463,50 @@ fn renders_every_page_in_both_themes() {
         (
             "overview-receiving",
             snapshot(),
-            ui_state(SPEAKERS, Page::Endpoint(Tab::Overview)),
+            endpoint_tab(SPEAKERS, Tab::Overview),
             live(),
         ),
         (
             "overview-ready",
             busy,
-            ui_state(HEADSET, Page::Endpoint(Tab::Overview)),
+            endpoint_tab(HEADSET, Tab::Overview),
             live(),
         ),
         (
             "overview-bypassed",
             snapshot(),
-            ui_state(MONITOR, Page::Endpoint(Tab::Overview)),
+            endpoint_tab(MONITOR, Tab::Overview),
             live(),
         ),
         (
             "overview-overridden",
             outdated,
-            ui_state(DAC, Page::Endpoint(Tab::Overview)),
+            endpoint_tab(DAC, Tab::Overview),
             live(),
         ),
         (
             "overview-unavailable",
             snapshot(),
-            ui_state(BT, Page::Endpoint(Tab::Overview)),
+            endpoint_tab(BT, Tab::Overview),
             live(),
         ),
         (
             "overview-legacy",
             snapshot(),
-            ui_state(HDMI, Page::Endpoint(Tab::Overview)),
+            endpoint_tab(HDMI, Tab::Overview),
             live(),
         ),
         ("confirm-restart-audio", snapshot(), confirm, live()),
         (
             "recording",
             recording,
-            ui_state(SPEAKERS, Page::Endpoint(Tab::Recording)),
+            endpoint_tab(SPEAKERS, Tab::Recording),
             live(),
         ),
         (
             "recording-scope",
             recording_scope,
-            ui_state(SPEAKERS, Page::Endpoint(Tab::Recording)),
+            endpoint_tab(SPEAKERS, Tab::Recording),
             include_live(),
         ),
         ("monitor", previewing, monitor_page(), live()),
@@ -1623,13 +1559,13 @@ fn renders_every_page_in_both_themes() {
         (
             "overview-signature-rejected",
             protected(),
-            ui_state(HEADSET, Page::Endpoint(Tab::Overview)),
+            endpoint_tab(HEADSET, Tab::Overview),
             live(),
         ),
         (
             "overview-protection-restored",
             protected(),
-            ui_state(SPEAKERS, Page::Endpoint(Tab::Overview)),
+            endpoint_tab(SPEAKERS, Tab::Overview),
             live(),
         ),
         (
@@ -1814,7 +1750,6 @@ fn readme_live() -> Live {
         apps: ["Game.exe", "Discord.exe", "Spotify.exe", "chrome.exe"]
             .map(|name| running(name, true))
             .into(),
-        layout: OutputLayout::Stereo,
         levels: vec![
             Level {
                 peak: 0.47,
@@ -1850,7 +1785,7 @@ fn readme_images() {
             for (theme, suffix) in [(Theme::Light, "light"), (Theme::Dark, "dark")] {
                 let mut h = sized_harness(
                     readme_snapshot(language),
-                    ui_state(README_HEADSET, Page::Endpoint(tab)),
+                    endpoint_tab(README_HEADSET, tab),
                     theme,
                     locale(language),
                     egui::vec2(1080.0, height),
@@ -1869,15 +1804,10 @@ fn readme_images() {
 
 #[test]
 fn language_switch_takes_effect_immediately() {
-    let mut h = harness(
-        snapshot(),
-        ui_state(SPEAKERS, Page::Endpoint(Tab::Overview)),
-    );
-    h.run_steps(3);
+    let mut h = harness(snapshot(), endpoint_tab(SPEAKERS, Tab::Overview));
     assert!(h.query_by_label("概览").is_some());
     click(&mut h, "语言");
-    h.get_by_label("English").click();
-    h.run_steps(3);
+    click(&mut h, "English");
     assert_eq!(take(&mut h), [Command::SetLanguage(Some("en".into()))]);
     assert!(h.query_by_label("概览").is_none());
     assert!(h.query_by_label("Overview").is_some());
@@ -1894,8 +1824,7 @@ fn language_switch_takes_effect_immediately() {
     );
 
     click(&mut h, "Language");
-    h.get_by_label("System default").click();
-    h.run_steps(3);
+    click(&mut h, "System default");
     assert_eq!(take(&mut h), [Command::SetLanguage(None)]);
     assert_eq!(h.state().locale.choice(), None);
     assert!(h.query_by_label("Overview").is_some());

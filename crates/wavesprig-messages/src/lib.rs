@@ -6,7 +6,7 @@ use std::borrow::Borrow;
 
 use i18n_embed_fl::fl;
 use rust_embed::RustEmbed;
-use wavesprig_core::{App, EndpointState};
+use wavesprig_core::{App, EndpointState, OutputLayout};
 use wavesprig_deploy::helper::{Action, Exit, Note, Output};
 use wavesprig_deploy::ports::{PortError, PortErrorKind, ServiceReport, ServiceState, ServiceStep};
 use wavesprig_deploy::{
@@ -449,6 +449,14 @@ impl Messages {
             EndpointState::Disabled => fl!(self.loader, "endpoint-disabled"),
             EndpointState::NotPresent => fl!(self.loader, "endpoint-not-present"),
             EndpointState::Unplugged => fl!(self.loader, "endpoint-unplugged"),
+        }
+    }
+
+    pub fn output_layout(&self, layout: OutputLayout) -> String {
+        match layout {
+            OutputLayout::Stereo => fl!(self.loader, "layout-stereo"),
+            OutputLayout::Surround51 => fl!(self.loader, "layout-surround51"),
+            OutputLayout::Surround71 => fl!(self.loader, "layout-surround71"),
         }
     }
 

@@ -2,20 +2,20 @@ use eframe::egui::{RichText, Ui};
 use wavesprig_control::{Command, PluginState, Snapshot};
 
 use super::theme::Palette;
-use super::widgets::{badge, button, field, fields, note, section_card};
+use super::widgets::{badge, button, field, fields, section_card};
 use crate::locale::{Locale, t};
 
 pub(super) fn show(ui: &mut Ui, snapshot: &Snapshot, l: &Locale, out: &mut Vec<Command>) {
     let p = Palette::of(ui);
     let obs = &snapshot.obs;
     ui.label(RichText::new(t!(l, "nav-obs")).heading().strong());
-    note(ui, &t!(l, "obs-intro"));
-    note(ui, &t!(l, "obs-sources"));
+    ui.weak(t!(l, "obs-intro"));
+    ui.weak(t!(l, "obs-sources"));
     ui.add_space(8.0);
 
     section_card(ui, &t!(l, "obs-installs"), |ui| {
         if obs.installs.is_empty() {
-            ui.label(RichText::new(t!(l, "obs-none")).color(p.weak));
+            ui.weak(t!(l, "obs-none"));
         }
         for install in &obs.installs {
             ui.horizontal_wrapped(|ui| {
@@ -23,7 +23,7 @@ pub(super) fn show(ui: &mut Ui, snapshot: &Snapshot, l: &Locale, out: &mut Vec<C
                     Some([a, b, c, _]) => t!(l, "obs-version", version = format!("{a}.{b}.{c}")),
                     None => t!(l, "obs-version-unknown"),
                 };
-                ui.label(RichText::new(name).strong());
+                ui.strong(name);
                 badge(ui, &l.obs_source(install.source), p.neutral);
                 if install.running {
                     badge(ui, &t!(l, "obs-running"), p.warning);
@@ -32,7 +32,7 @@ pub(super) fn show(ui: &mut Ui, snapshot: &Snapshot, l: &Locale, out: &mut Vec<C
             ui.label(
                 RichText::new(install.path.display().to_string())
                     .small()
-                    .color(p.weak),
+                    .weak(),
             );
         }
         for error in &obs.detection_errors {
@@ -63,7 +63,7 @@ pub(super) fn show(ui: &mut Ui, snapshot: &Snapshot, l: &Locale, out: &mut Vec<C
             );
         });
         if obs.installs.iter().any(|i| i.running) {
-            ui.label(RichText::new(t!(l, "obs-running-note")).color(p.warning));
+            ui.colored_label(p.warning, t!(l, "obs-running-note"));
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -82,8 +82,8 @@ pub(super) fn show(ui: &mut Ui, snapshot: &Snapshot, l: &Locale, out: &mut Vec<C
         });
         if let Some(result) = &obs.last_result {
             let color = if result.succeeded() { p.good } else { p.error };
-            ui.label(RichText::new(l.obs_result(result)).color(color));
+            ui.colored_label(color, l.obs_result(result));
         }
-        note(ui, &t!(l, "obs-no-admin"));
+        ui.weak(t!(l, "obs-no-admin"));
     });
 }

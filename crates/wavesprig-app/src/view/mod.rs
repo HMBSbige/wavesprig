@@ -36,7 +36,7 @@ pub enum Tab {
     Monitor,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct UiState {
     pub selected: Option<EndpointId>,
     pub page: Page,
@@ -81,8 +81,6 @@ pub fn show(
     if ui.input(|i| i.key_pressed(Key::F5)) {
         out.push(Command::Refresh);
     }
-    let before = state.clone();
-    let sent = out.len();
 
     let p = Palette::of(ui);
     Panel::left("sidebar")
@@ -119,11 +117,6 @@ pub fn show(
         });
 
     confirm_dialog(ui, snapshot, state, l, out);
-
-    // 绘制中途可能切页或改选端点，下一帧同步先画的部分。
-    if *state != before || out.len() != sent {
-        ui.ctx().request_repaint();
-    }
 }
 
 fn scroll(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
@@ -134,15 +127,14 @@ fn scroll(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 }
 
 fn empty(ui: &mut Ui, snapshot: &Snapshot, l: &Locale) {
-    let p = Palette::of(ui);
     ui.add_space(40.0);
     ui.vertical_centered(|ui| {
         if snapshot.loading {
-            ui.add(egui::Spinner::new());
+            ui.spinner();
             ui.label(t!(l, "loading-endpoints"));
         } else {
             ui.label(RichText::new(t!(l, "no-endpoints")).size(18.0).strong());
-            ui.label(RichText::new(t!(l, "empty-hint")).color(p.weak));
+            ui.weak(t!(l, "empty-hint"));
         }
     });
 }
@@ -203,7 +195,7 @@ fn header(ui: &mut Ui, endpoint: &Endpoint, l: &Locale) {
         facts.push(l.stream_format(format));
     }
     if !facts.is_empty() {
-        ui.label(RichText::new(facts.join("  ·  ")).color(p.weak));
+        ui.weak(facts.join("  ·  "));
     }
 }
 
@@ -242,27 +234,20 @@ fn confirm_dialog(
             ui.add_space(4.0);
             ui.label(impact);
             ui.add_space(12.0);
-            let mut decided = None;
             ui.horizontal(|ui| {
                 if admin_button(ui, l, &confirm_label, true, snapshot.can_run_task()).clicked() {
-                    decided = Some(true);
+                    out.push(Command::Run {
+                        action,
+                        endpoint: None,
+                    });
+                    ui.close();
                 }
                 if ui.button(t!(l, "cancel")).clicked() {
-                    decided = Some(false);
+                    ui.close();
                 }
             });
-            decided
         });
-    match response.inner {
-        Some(true) => {
-            out.push(Command::Run {
-                action,
-                endpoint: None,
-            });
-            state.confirm = None;
-        }
-        Some(false) => state.confirm = None,
-        None if response.should_close() => state.confirm = None,
-        None => {}
+    if response.should_close() {
+        state.confirm = None;
     }
 }

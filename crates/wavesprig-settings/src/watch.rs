@@ -1,5 +1,4 @@
 use std::fs;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -31,31 +30,22 @@ impl Stamp {
     }
 }
 
-type Digest = Result<Option<u64>, io::ErrorKind>;
-
-fn digest(read: &io::Result<Option<Vec<u8>>>) -> Digest {
-    match read {
-        Ok(content) => Ok(content.as_ref().map(|bytes| {
-            let mut hasher = DefaultHasher::new();
-            bytes.hash(&mut hasher);
-            hasher.finish()
-        })),
-        Err(e) => Err(e.kind()),
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct FileWatch {
     pub path: PathBuf,
     last: Option<Stamp>,
-    digest: Digest,
+    content: Result<Option<Vec<u8>>, io::ErrorKind>,
 }
 
 impl FileWatch {
     pub(crate) fn new(path: PathBuf) -> Self {
         let last = stamp(&path);
-        let digest = digest(&read(&path));
-        Self { path, last, digest }
+        let content = read(&path).map_err(|e| e.kind());
+        Self {
+            path,
+            last,
+            content,
+        }
     }
 
     pub(crate) fn poll<T: Document>(&mut self) -> Option<Result<T, SettingsError>> {
@@ -65,12 +55,12 @@ impl FileWatch {
             return None;
         }
         let read = read(&self.path);
-        let digest = digest(&read);
-        if same && digest == self.digest {
+        let content = read.as_ref().cloned().map_err(io::Error::kind);
+        if same && content == self.content {
             return None;
         }
         self.last = now;
-        self.digest = digest;
+        self.content = content;
         Some(T::from_read(read, &self.path))
     }
 }

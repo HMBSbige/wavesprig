@@ -1,17 +1,11 @@
 //! OBS 音源插件。单元测试不链接 obs.dll，宿主集成由 libobs 测试覆盖。
 
 use std::ffi::CString;
-use std::num::NonZeroU8;
 
 fn cstring(text: impl Into<Vec<u8>>) -> CString {
-    CString::new(text).unwrap_or_else(|e| {
-        let bytes: Vec<_> = e
-            .into_vec()
-            .into_iter()
-            .filter_map(NonZeroU8::new)
-            .collect();
-        CString::from(bytes)
-    })
+    let mut bytes = text.into();
+    bytes.retain(|&b| b != 0);
+    CString::new(bytes).unwrap_or_default()
 }
 
 #[cfg(not(test))]
@@ -91,10 +85,6 @@ mod exports {
             }
         });
     }
-
-    /// 各语言的文字缓存到进程结束，交出的指针始终有效，不在这里释放。
-    #[unsafe(no_mangle)]
-    pub(crate) extern "C" fn obs_module_free_locale() {}
 
     #[unsafe(no_mangle)]
     pub(crate) extern "C" fn obs_module_name() -> *const c_char {

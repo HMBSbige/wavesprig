@@ -1,5 +1,6 @@
 use eframe::egui::{self, Color32, Margin, RichText, Stroke, Ui};
 use wavesprig_control::{Action, Command, ComponentStatus, Snapshot, TaskState};
+use wavesprig_messages::Explanation;
 
 use super::theme::Palette;
 use super::widgets::admin_button;
@@ -38,9 +39,9 @@ pub(super) fn show(
         match &task.state {
             TaskState::Running { step } => frame(ui, p.accent, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new());
-                    ui.label(RichText::new(&title).strong());
-                    ui.label(RichText::new(l.step(*step)).color(p.weak));
+                    ui.spinner();
+                    ui.strong(&title);
+                    ui.weak(l.step(*step));
                 });
             }),
             TaskState::Cancelled => frame(ui, p.neutral, |ui| {
@@ -52,7 +53,7 @@ pub(super) fn show(
             TaskState::Finished(outcome) => {
                 let success = outcome.succeeded();
                 let color = if success { p.good } else { p.error };
-                let (summary, notes) = l.outcome(outcome);
+                let Explanation { summary, notes } = l.outcome(outcome);
                 frame(ui, color, |ui| {
                     ui.horizontal(|ui| {
                         let head = if success {
@@ -60,12 +61,12 @@ pub(super) fn show(
                         } else {
                             t!(l, "task-failed", title = title.as_str())
                         };
-                        ui.label(RichText::new(head).strong().color(color));
+                        ui.colored_label(color, head);
                         dismiss(ui, l, out);
                     });
                     ui.label(summary);
                     for note in &notes {
-                        ui.label(RichText::new(format!("· {note}")).small().color(p.weak));
+                        ui.label(RichText::new(format!("· {note}")).small().weak());
                     }
                     // 卸载后只提示恢复音频保护，不代用户开启。
                     if success
@@ -91,11 +92,7 @@ pub(super) fn show(
     if let Some(pending) = snapshot.system.pending {
         frame(ui, p.error, |ui| {
             let operation = l.messages.operation(pending);
-            ui.label(
-                RichText::new(t!(l, "pending-title", operation = operation))
-                    .strong()
-                    .color(p.error),
-            );
+            ui.colored_label(p.error, t!(l, "pending-title", operation = operation));
             ui.label(t!(l, "pending-text"));
             if admin_button(ui, l, &l.action(Action::Recover), true, enabled).clicked() {
                 request(Action::Recover, None, state, out);
@@ -105,11 +102,7 @@ pub(super) fn show(
     component(ui, snapshot, state, l, out);
     if !snapshot.inventory_errors.is_empty() {
         frame(ui, p.warning, |ui| {
-            ui.label(
-                RichText::new(t!(l, "inventory-error"))
-                    .strong()
-                    .color(p.warning),
-            );
+            ui.colored_label(p.warning, t!(l, "inventory-error"));
             for error in &snapshot.inventory_errors {
                 ui.label(l.messages.port_error(error));
             }
@@ -140,11 +133,11 @@ fn component(
         _ => return,
     };
     frame(ui, color, |ui| {
-        ui.label(RichText::new(title).strong().color(color));
+        ui.colored_label(color, title);
         ui.label(text);
         for reason in &system.install_refused {
             let text = t!(l, "update-refused", reason = l.messages.reason(reason));
-            ui.label(RichText::new(format!("· {text}")).color(p.warning));
+            ui.colored_label(p.warning, format!("· {text}"));
         }
         ui.add_space(2.0);
         let label = l.action(Action::UpdateComponent);

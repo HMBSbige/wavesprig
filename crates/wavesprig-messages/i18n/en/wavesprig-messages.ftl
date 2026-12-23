@@ -143,6 +143,10 @@ endpoint-disabled = disabled
 endpoint-not-present = not present
 endpoint-unplugged = unplugged
 
+layout-stereo = Stereo
+layout-surround51 = 5.1 surround
+layout-surround71 = 7.1 surround
+
 phase-starting = Starting
 phase-no-endpoint = No default playback device
 phase-not-enabled = WaveSprig isn't enabled for this playback device

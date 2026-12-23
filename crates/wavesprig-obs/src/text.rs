@@ -2,13 +2,13 @@
 
 use std::collections::BTreeSet;
 use std::ffi::CString;
-use std::sync::{PoisonError, RwLock};
+use std::sync::{LazyLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use i18n_embed_fl::fl;
 use rust_embed::RustEmbed;
-use wavesprig_core::{App, EndpointState, OutputLayout, StreamFormat};
-use wavesprig_i18n::{FluentLanguageLoader, Language, LanguageCache};
+use wavesprig_core::{App, EndpointState, StreamFormat};
+use wavesprig_i18n::{FluentLanguageLoader, Language};
 use wavesprig_identify::CaptureMode;
 use wavesprig_messages::Messages;
 use wavesprig_session::{
@@ -33,7 +33,9 @@ pub(crate) struct Texts {
 }
 
 /// 每种语言只建一次且从不释放：交给 OBS 的 C 字符串在切换语言后仍然有效。
-static CACHE: LanguageCache<Texts> = LanguageCache::new();
+static ENGLISH: LazyLock<Texts> = LazyLock::new(|| Texts::new(Language::English));
+static SIMPLIFIED_CHINESE: LazyLock<Texts> =
+    LazyLock::new(|| Texts::new(Language::SimplifiedChinese));
 static CURRENT: RwLock<Option<&'static Texts>> = RwLock::new(None);
 
 pub(crate) fn set_locale(locale: &str) {
@@ -61,7 +63,10 @@ pub(crate) type Item = (String, String);
 
 impl Texts {
     fn get(language: Language) -> &'static Self {
-        CACHE.get_or_init(language, Self::new)
+        match language {
+            Language::English => &ENGLISH,
+            Language::SimplifiedChinese => &SIMPLIFIED_CHINESE,
+        }
     }
 
     fn new(language: Language) -> Self {
@@ -145,14 +150,8 @@ impl Texts {
     }
 
     pub(crate) fn layout_items(&self) -> [Item; 3] {
-        scene::LAYOUTS.map(|(layout, value)| {
-            let label = match layout {
-                OutputLayout::Stereo => fl!(self.loader, "layout-stereo"),
-                OutputLayout::Surround51 => fl!(self.loader, "layout-surround51"),
-                OutputLayout::Surround71 => fl!(self.loader, "layout-surround71"),
-            };
-            (label, value.to_owned())
-        })
+        scene::LAYOUTS
+            .map(|(layout, value)| (self.messages.output_layout(layout), value.to_owned()))
     }
 
     pub(crate) fn volume_follow_items(&self) -> [Item; 3] {

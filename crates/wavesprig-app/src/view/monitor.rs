@@ -13,8 +13,8 @@ use wavesprig_control::{
 use super::banner;
 use super::theme::{Palette, card};
 use super::widgets::{
-    LEVEL_WIDTH, button, checkbox, choice, fields, meter, note, preferences_error, section,
-    section_card, stream_level,
+    LEVEL_WIDTH, button, checkbox, choice, fields, meter, preferences_error, section, section_card,
+    stream_level,
 };
 use super::{LIVE_REPAINT, UiState};
 use crate::locale::{Locale, t};
@@ -60,9 +60,7 @@ pub(super) fn show(
     let Some(monitor) = monitor else {
         return;
     };
-    if !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false)) {
-        ui.ctx().request_repaint_after(LIVE_REPAINT);
-    }
+    ui.ctx().request_repaint_after(LIVE_REPAINT);
     ui.add_space(12.0);
     card(ui, |ui| streams(ui, snapshot, live, monitor, l, out));
     ui.add_space(12.0);
@@ -99,13 +97,12 @@ fn session(
             if stop.clicked() {
                 out.push(Command::StopMonitor);
             }
-            let (text, ok) = l.link(&live.link);
             let color = match live.link {
                 LinkState::OutOfScope => p.warning,
-                _ if ok => p.good,
+                LinkState::Idle | LinkState::Receiving => p.good,
                 _ => p.weak,
             };
-            ui.label(RichText::new(text).color(color));
+            ui.colored_label(color, l.link(&live.link));
             return;
         }
         if button(ui, &t!(l, "start-monitor"), true, !recording).clicked() {
@@ -114,13 +111,13 @@ fn session(
         if let Some(m) = monitor.filter(|m| m.endpoint == endpoint.id)
             && let Some(error) = &m.error
         {
-            ui.label(RichText::new(l.monitor_error(error)).color(p.error));
+            ui.colored_label(p.error, l.monitor_error(error));
         } else if let Some(other) = monitor
             .filter(|m| m.endpoint != endpoint.id)
             .and_then(|m| snapshot.endpoint(m.endpoint))
         {
             let name = l.endpoint_name(other);
-            ui.label(RichText::new(t!(l, "monitoring-other", name = name)).color(p.weak));
+            ui.weak(t!(l, "monitoring-other", name = name));
         }
     });
 }
@@ -138,7 +135,7 @@ fn scope(
     let capture = &snapshot.capture;
     let mut rule = capture.rule.clone();
     section(ui, &t!(l, "capture-scope"));
-    note(ui, &t!(l, "capture-scope-note"));
+    ui.weak(t!(l, "capture-scope-note"));
     ui.add_space(4.0);
     fields("capture-scope").show(ui, |ui| {
         choice(
@@ -161,7 +158,7 @@ fn scope(
             CaptureMode::PerStream => t!(l, "mode-per-stream-note"),
         };
         ui.label("");
-        ui.label(RichText::new(text).small().color(p.weak));
+        ui.label(RichText::new(text).small().weak());
         ui.end_row();
         if rule.mode == CaptureMode::PerStream && capture.streams.is_empty() {
             ui.label("");
@@ -192,11 +189,7 @@ fn scope(
             checkbox(ui, &mut rule.accept_guesses, t!(l, "accept-guesses"));
             ui.end_row();
             ui.label("");
-            ui.label(
-                RichText::new(t!(l, "accept-guesses-note"))
-                    .small()
-                    .color(p.weak),
-            );
+            ui.label(RichText::new(t!(l, "accept-guesses-note")).small().weak());
             ui.end_row();
         }
     });
@@ -246,11 +239,7 @@ fn app_list(
                     );
                 }
                 None if live.is_some() => {
-                    ui.label(
-                        RichText::new(t!(l, "app-not-running"))
-                            .small()
-                            .color(p.weak),
-                    );
+                    ui.label(RichText::new(t!(l, "app-not-running")).small().weak());
                 }
                 _ => {}
             }
@@ -258,23 +247,17 @@ fn app_list(
     }
     match live {
         None => {
-            ui.label(
-                RichText::new(t!(l, "apps-need-monitor"))
-                    .small()
-                    .color(p.weak),
-            );
+            ui.label(RichText::new(t!(l, "apps-need-monitor")).small().weak());
         }
         Some(live) if live.apps.is_empty() => {
-            ui.label(
-                RichText::new(t!(l, "apps-none-running"))
-                    .small()
-                    .color(p.weak),
-            );
+            ui.label(RichText::new(t!(l, "apps-none-running")).small().weak());
         }
         _ => {}
     }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
+        // 占位文字比次要文字更浅，沿用 egui 的默认颜色。
+        ui.visuals_mut().weak_text_color = None;
         let edit = ui.add(
             TextEdit::singleline(&mut state.app_input)
                 .hint_text(t!(l, "add-app-hint"))
@@ -325,10 +308,10 @@ fn streams(
     ui.horizontal(|ui| {
         section(ui, &t!(l, "streams"));
         if !live.streams.is_empty() {
-            ui.label(RichText::new(live.streams.len().to_string()).color(p.weak));
+            ui.weak(live.streams.len().to_string());
         }
     });
-    note(ui, &t!(l, "streams-note"));
+    ui.weak(t!(l, "streams-note"));
     if live.undecided > 0 && matches!(rule.mode, CaptureMode::Include | CaptureMode::Exclude) {
         ui.add_space(4.0);
         banner::frame(ui, p.warning, |ui| {
@@ -345,23 +328,23 @@ fn streams(
         });
     }
     for error in &live.identify_errors {
-        ui.label(RichText::new(l.messages.identify_error(error)).color(p.warning));
+        ui.colored_label(p.warning, l.messages.identify_error(error));
     }
     if let Some(failure) = &monitor.confirm_error {
-        ui.label(RichText::new(l.confirm_failure(failure)).color(p.error));
+        ui.colored_label(p.error, l.confirm_failure(failure));
     }
     if let Some(reason) = l.preview_unavailable(&monitor.preview_support) {
-        ui.label(RichText::new(reason).small().color(p.weak));
+        ui.label(RichText::new(reason).small().weak());
     }
     if let Some(preview) = &monitor.preview
         && let PreviewState::Failed(error) = &preview.state
     {
         let error = l.messages.port_error(error);
-        ui.label(RichText::new(t!(l, "preview-failed", error = error)).color(p.error));
+        ui.colored_label(p.error, t!(l, "preview-failed", error = error));
     }
     ui.add_space(4.0);
     if live.streams.is_empty() {
-        note(ui, &t!(l, "no-streams"));
+        ui.weak(t!(l, "no-streams"));
     } else {
         let context = RowContext {
             per_stream: rule.mode == CaptureMode::PerStream,
@@ -393,7 +376,7 @@ fn streams(
         });
     }
     ui.add_space(2.0);
-    CollapsingHeader::new(RichText::new(t!(l, "stream-details")).color(p.weak))
+    CollapsingHeader::new(RichText::new(t!(l, "stream-details")).weak())
         .id_salt("stream-details")
         .show(ui, |ui| details(ui, live, l));
 }
@@ -497,7 +480,7 @@ fn stream_row(
                     t!(l, "stream-idle")
                 };
                 let facts = format!("·  {}  ·  {receiving}", l.stream_format(row.format));
-                ui.add(Label::new(RichText::new(facts).small().color(p.weak)).truncate());
+                ui.add(Label::new(RichText::new(facts).small().weak()).truncate());
             });
         });
 }
@@ -573,9 +556,7 @@ fn confirm_menu(
     l: &Locale,
     out: &mut Vec<Command>,
 ) {
-    let p = Palette::of(ui);
-    let text = RichText::new(t!(l, "confirm-source"));
-    MenuButton::from_button(Button::new(text).small()).ui(ui, |ui| {
+    MenuButton::from_button(Button::new(t!(l, "confirm-source")).small()).ui(ui, |ui| {
         let confirmed = row.source.user_confirmed();
         let guess = match &row.source {
             Source::Guessed(app) => Some(app),
@@ -619,7 +600,7 @@ fn confirm_menu(
                 choose(ui, app);
             }
         } else if first_empty {
-            ui.label(RichText::new(t!(l, "apps-none-running")).color(p.weak));
+            ui.weak(t!(l, "apps-none-running"));
         }
         if confirmed.is_some() {
             ui.separator();
@@ -661,7 +642,7 @@ fn details(ui: &mut Ui, live: &Live, l: &Locale) {
                             t!(l, "column-overruns"),
                             t!(l, "column-reanchors"),
                         ] {
-                            ui.label(RichText::new(title).small().strong().color(p.weak));
+                            ui.label(RichText::new(title).small().weak());
                         }
                         ui.end_row();
                         for (row, s) in rows {
@@ -672,7 +653,7 @@ fn details(ui: &mut Ui, live: &Live, l: &Locale) {
                                 StreamState::Idle => (t!(l, "stream-idle"), p.weak),
                                 StreamState::Draining => (t!(l, "stream-draining"), p.weak),
                             };
-                            ui.label(RichText::new(state).color(color));
+                            ui.colored_label(color, state);
                             // 舍入到零时显示 +0.0 而不是 -0.0。
                             let drift = (s.drift_ppm * 10.0).round() / 10.0 + 0.0;
                             ui.label(RichText::new(format!("{drift:+.1} ppm")).monospace());
@@ -700,6 +681,6 @@ fn details(ui: &mut Ui, live: &Live, l: &Locale) {
             late = c.late_frames
         ))
         .small()
-        .color(p.weak),
+        .weak(),
     );
 }

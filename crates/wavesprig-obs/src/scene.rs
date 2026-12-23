@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use wavesprig_core::{App, EndpointId, OutputLayout, StreamKey};
 use wavesprig_identify::{CaptureMode, CaptureRule};
 use wavesprig_session::{CaptureScope, EndpointChoice};
-use wavesprig_settings::{LimiterSettings, RouteSettings, VolumeFollow};
+use wavesprig_settings::{LFE_FOLD_DEFAULT_DB, LimiterSettings, RouteSettings, VolumeFollow};
 
 /// 与 OBS 自带的输出采集同名同格式（`default` 或 MMDevice ID），
 /// libobs 据此在监听设备就是被采集设备时不监听，避免回授。
@@ -34,9 +34,6 @@ pub(crate) const ROUTE_CEILING: &str = "route_ceiling_db";
 pub(crate) const ROUTE_LATENCY: &str = "route_latency_ms";
 pub(crate) const ROUTE_FOLLOW_VOLUME: &str = "route_volume_follow";
 
-/// LFE 未并入时，开启并入的初值（与 WaveSprig 应用一致）。
-const LFE_DEFAULT_DB: f32 = -6.0;
-
 pub(crate) const MODES: [(CaptureMode, &str); 4] = [
     (CaptureMode::All, "all"),
     (CaptureMode::Include, "include"),
@@ -63,27 +60,6 @@ pub(crate) enum Value {
     Integer(i64),
     Flag(bool),
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kind {
-    Text,
-    Number,
-    Integer,
-    Flag,
-}
-
-pub(crate) const ROUTE_KEYS: [(&str, Kind); 10] = [
-    (ROUTE_LAYOUT, Kind::Text),
-    (ROUTE_CENTER, Kind::Number),
-    (ROUTE_SURROUND, Kind::Number),
-    (ROUTE_LFE_FOLD, Kind::Flag),
-    (ROUTE_LFE, Kind::Number),
-    (ROUTE_GAIN, Kind::Number),
-    (ROUTE_LIMITER, Kind::Flag),
-    (ROUTE_CEILING, Kind::Number),
-    (ROUTE_LATENCY, Kind::Integer),
-    (ROUTE_FOLLOW_VOLUME, Kind::Text),
-];
 
 // None 表示没有用户值，不是 OBS 提供的控件默认值。
 #[derive(Default)]
@@ -261,7 +237,7 @@ fn parse_route(raw: &Raw) -> Option<RouteSettings> {
             .map_or(defaults.output_layout, |(l, _)| *l),
         center_gain_db: number(ROUTE_CENTER).unwrap_or(defaults.center_gain_db),
         surround_gain_db: number(ROUTE_SURROUND).unwrap_or(defaults.surround_gain_db),
-        lfe_gain_db: lfe_fold.then(|| number(ROUTE_LFE).unwrap_or(LFE_DEFAULT_DB)),
+        lfe_gain_db: lfe_fold.then(|| number(ROUTE_LFE).unwrap_or(LFE_FOLD_DEFAULT_DB)),
         output_gain_db: number(ROUTE_GAIN).unwrap_or(defaults.output_gain_db),
         limiter: LimiterSettings {
             enabled: flag(ROUTE_LIMITER).unwrap_or(defaults.limiter.enabled),
@@ -279,6 +255,7 @@ fn parse_route(raw: &Raw) -> Option<RouteSettings> {
     Some(route)
 }
 
+/// 混音设置的全部键与值；读取设置时按这里的类型取值。
 pub(crate) fn route_values(route: &RouteSettings) -> [(&'static str, Value); 10] {
     [
         (ROUTE_LAYOUT, text_of(&LAYOUTS, &route.output_layout)),
@@ -287,7 +264,7 @@ pub(crate) fn route_values(route: &RouteSettings) -> [(&'static str, Value); 10]
         (ROUTE_LFE_FOLD, Value::Flag(route.lfe_gain_db.is_some())),
         (
             ROUTE_LFE,
-            Value::Number(route.lfe_gain_db.unwrap_or(LFE_DEFAULT_DB).into()),
+            Value::Number(route.lfe_gain_db.unwrap_or(LFE_FOLD_DEFAULT_DB).into()),
         ),
         (ROUTE_GAIN, Value::Number(route.output_gain_db.into())),
         (ROUTE_LIMITER, Value::Flag(route.limiter.enabled)),
@@ -659,18 +636,21 @@ mod tests {
             ["all", "include", "exclude", "perStream"]
         );
         assert_eq!(stream_name(key(1)), "stream_1-1-42-7-1001");
-        // 读取按表中的类型取值，须与写入的值一致。
-        let written = route_values(&RouteSettings::default());
-        for ((key, kind), (name, value)) in ROUTE_KEYS.iter().zip(&written) {
-            assert_eq!(key, name);
-            let kind_of = match value {
-                Value::Text(_) => Kind::Text,
-                Value::Number(_) => Kind::Number,
-                Value::Integer(_) => Kind::Integer,
-                Value::Flag(_) => Kind::Flag,
-            };
-            assert_eq!(*kind, kind_of, "{key}");
-        }
+        assert_eq!(
+            route_values(&RouteSettings::default()).map(|(name, _)| name),
+            [
+                "route_layout",
+                "route_center_db",
+                "route_surround_db",
+                "route_lfe_fold",
+                "route_lfe_db",
+                "route_gain_db",
+                "route_limiter",
+                "route_ceiling_db",
+                "route_latency_ms",
+                "route_volume_follow"
+            ]
+        );
     }
 
     #[test]

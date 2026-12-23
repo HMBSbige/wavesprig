@@ -135,6 +135,10 @@ endpoint-disabled = 已停用
 endpoint-not-present = 不存在
 endpoint-unplugged = 未插入
 
+layout-stereo = 立体声
+layout-surround51 = 5.1 环绕
+layout-surround71 = 7.1 环绕
+
 phase-starting = 正在启动
 phase-no-endpoint = 没有默认播放设备
 phase-not-enabled = 该播放设备未启用 WaveSprig

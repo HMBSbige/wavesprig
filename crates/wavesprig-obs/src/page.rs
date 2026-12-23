@@ -15,7 +15,7 @@ use wavesprig_session::{
     ConfirmError, EndpointChoice, ObservedStream, Observer, RunningApp, SessionStatus,
 };
 use wavesprig_settings::{
-    CEILING_DB_RANGE, FOLD_GAIN_DB_RANGE, LATENCY_MS_RANGE, OUTPUT_GAIN_DB_RANGE,
+    CEILING_DB_RANGE, FOLD_GAIN_DB_RANGE, LATENCY_MS_RANGE, OUTPUT_GAIN_DB_RANGE, RouteSettings,
 };
 use wavesprig_shm::{qpc_frequency, qpc_now};
 use wavesprig_win::{Endpoints, port_error};
@@ -126,15 +126,14 @@ unsafe fn page<'a>(props: *mut ObsProperties) -> Option<&'a Page> {
     unsafe { ffi::obs_properties_get_param(props).cast::<Page>().as_ref() }
 }
 
-/// # Safety
+/// 按名称查找，包括各组。
 ///
-/// `props` 是有效的属性集；按名称查找包括各组。
-unsafe fn property(props: *mut ObsProperties, name: &str) -> *mut ObsProperty {
+/// 本函数和以下辅助函数的 `props` 都必须是有效的属性集；找不到的属性（空指针）由 libobs 忽略。
+fn property(props: *mut ObsProperties, name: &str) -> *mut ObsProperty {
     // SAFETY: 属性集在本次回调期间有效，名称以 NUL 结尾。
     unsafe { ffi::obs_properties_get(props, cstring(name).as_ptr()) }
 }
 
-/// 以下辅助函数的 `props` 都必须是有效的属性集；找不到的属性（空指针）由 libobs 忽略。
 fn show(props: *mut ObsProperties, name: &str, visible: bool) {
     // SAFETY: 属性属于当前属性集，libobs 忽略空指针。
     unsafe { ffi::obs_property_set_visible(property(props, name), visible) };
@@ -254,11 +253,6 @@ fn add_group(props: *mut ObsProperties, name: &str, label: &str) -> *mut ObsProp
         );
         content
     }
-}
-
-fn group_content(props: *mut ObsProperties, name: &str) -> *mut ObsProperties {
-    // SAFETY: 组和内容随父属性集销毁，非组属性返回空。
-    unsafe { ffi::obs_property_group_content(property(props, name)) }
 }
 
 // 已确认的流也要保留更正入口，即使它还没出过声。
@@ -396,8 +390,10 @@ impl Page {
         status
     }
 
-    fn resolve(&self, choice: EndpointChoice, deadline: Instant) -> Option<EndpointId> {
-        match choice {
+    // 没有实例的属性页不观察端点。
+    fn resolve(&self, device: &str, deadline: Instant) -> Option<EndpointId> {
+        self.shared.as_ref()?;
+        match scene::parse_device(device) {
             EndpointChoice::Fixed(id) => Some(id),
             EndpointChoice::Default => self
                 .status(deadline)
@@ -420,17 +416,13 @@ impl Page {
             || scene::DEFAULT_DEVICE.to_owned(),
             |d| d.string(scene::DEVICE),
         );
-        // SAFETY: 设备列表属于本属性集。
         fill_list(
-            unsafe { property(props, scene::DEVICE) },
+            property(props, scene::DEVICE),
             &self.texts.device_items(&endpoints, &saved),
         );
         self.state.borrow_mut().default_endpoint =
             endpoints.iter().find(|e| e.is_default).map(|e| e.id);
-        let endpoint = self
-            .shared
-            .as_ref()
-            .and_then(|_| self.resolve(scene::parse_device(&saved), deadline));
+        let endpoint = self.resolve(&saved, deadline);
         self.watch(endpoint, deadline);
         if let Some(settings) = settings {
             self.tidy(settings);
@@ -489,7 +481,8 @@ impl Page {
         streams: &[ObservedStream],
         rule: &CaptureRule,
     ) {
-        let content = group_content(props, STREAMS_GROUP);
+        // SAFETY: 组和内容随属性集销毁。
+        let content = unsafe { ffi::obs_property_group_content(property(props, STREAMS_GROUP)) };
         let old = std::mem::take(&mut self.state.borrow_mut().streams);
         for key in old {
             // SAFETY: 组内容有效。
@@ -554,20 +547,18 @@ impl Page {
         let l = &self.texts.loader;
         let observation = self.observer().map(|o| o.snapshot());
         if self.state.borrow().ordered_for.as_ref() != Some(&config.rule) {
-            let streams = observation.as_ref().map_or(&[][..], |o| &o.streams[..]);
+            let streams = observation.as_ref().map_or_default(|o| &o.streams[..]);
             self.add_streams(props, streams, &config.rule);
         }
         let state = self.state.borrow();
 
-        // SAFETY: 模式列表属于本属性集。
         fill_list(
-            unsafe { property(props, scene::SCOPE_MODE) },
+            property(props, scene::SCOPE_MODE),
             &self.texts.mode_items(raw.mode.as_deref()),
         );
-        let running = observation.as_ref().map_or(&[][..], |o| &o.apps[..]);
+        let running = observation.as_ref().map_or_default(|o| &o.apps[..]);
         fill_list(
-            // SAFETY: 应用列表属于本属性集。
-            unsafe { property(props, RUNNING) },
+            property(props, RUNNING),
             &self.texts.running_items(running, &config.rule.apps),
         );
         for name in [
@@ -602,11 +593,14 @@ impl Page {
                 describe(props, &confirm_name, &label);
                 // 确认可能来自其他进程：下拉框显示的值须总在列表中，否则 OBS 会改选第一项（撤销确认）。
                 if let Some(settings) = settings {
-                    settings.set_default(&confirm_name, &confirmed_value(stream));
+                    let confirmed = stream.attribution.user_confirmed();
+                    settings.set_default(
+                        &confirm_name,
+                        &Value::Text(confirmed.map_or_default(ToString::to_string)),
+                    );
                 }
                 fill_list(
-                    // SAFETY: 确认列表属于当前流组。
-                    unsafe { property(props, &confirm_name) },
+                    property(props, &confirm_name),
                     &self.confirm_items(stream, running, &config.rule),
                 );
             }
@@ -634,7 +628,7 @@ impl Page {
         let custom = raw.route_mode.as_deref() == Some(scene::ROUTE_CUSTOM);
         show(props, MIX_HINT, !custom);
         show(props, FOLD_NOTE, custom);
-        for (key, _) in scene::ROUTE_KEYS {
+        for (key, _) in scene::route_values(&RouteSettings::default()) {
             let visible = match key {
                 scene::ROUTE_LFE => settings.is_some_and(|d| d.flag(scene::ROUTE_LFE_FOLD)),
                 scene::ROUTE_CEILING => settings.is_some_and(|d| d.flag(scene::ROUTE_LIMITER)),
@@ -661,11 +655,7 @@ impl Page {
 
     fn device_changed(&self, props: *mut ObsProperties, settings: Data) -> bool {
         let deadline = settle_deadline();
-        let choice = scene::parse_device(&settings.string(scene::DEVICE));
-        let endpoint = self
-            .shared
-            .as_ref()
-            .and_then(|_| self.resolve(choice, deadline));
+        let endpoint = self.resolve(&settings.string(scene::DEVICE), deadline);
         if self.observer().map(|o| o.endpoint()) == endpoint {
             return false;
         }
@@ -741,15 +731,6 @@ impl Page {
         self.sync(props, Some(data), settle_deadline());
         true
     }
-}
-
-fn confirmed_value(stream: &ObservedStream) -> Value {
-    Value::Text(
-        stream
-            .attribution
-            .user_confirmed()
-            .map_or_default(ToString::to_string),
-    )
 }
 
 unsafe extern "C" fn device_modified(

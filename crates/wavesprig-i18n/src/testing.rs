@@ -1,4 +1,4 @@
-//! 对照后备语言检查条目、属性与占位变量。
+//! 对照后备语言检查条目与占位变量。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,23 +7,20 @@ use fluent_syntax::{ast, parser};
 
 use crate::{I18nAssets, Language};
 
-/// 条目的值（`None`）与各属性（`Some(名称)`）引用的变量。
-type Shape = BTreeMap<Option<String>, BTreeSet<String>>;
-
 pub fn assert_consistent(assets: &dyn I18nAssets, domain: &str) {
-    let expected = shapes(assets, domain, Language::FALLBACK);
+    let expected = variables(assets, domain, Language::FALLBACK);
     assert!(!expected.is_empty(), "{domain}: no messages");
     for language in Language::ALL {
         if language == Language::FALLBACK {
             continue;
         }
-        let actual = shapes(assets, domain, language);
+        let actual = variables(assets, domain, language);
         let mut problems = Vec::new();
-        for (id, shape) in &expected {
+        for (id, names) in &expected {
             match actual.get(id) {
                 None => problems.push(format!("missing `{id}`")),
-                Some(other) if other != shape => {
-                    problems.push(format!("`{id}`: expected {shape:?}, found {other:?}"));
+                Some(other) if other != names => {
+                    problems.push(format!("`{id}`: expected {names:?}, found {other:?}"));
                 }
                 Some(_) => {}
             }
@@ -44,14 +41,19 @@ pub fn assert_consistent(assets: &dyn I18nAssets, domain: &str) {
     }
 }
 
+/// 各条目引用的变量。
 #[expect(clippy::panic, reason = "跨 crate 的测试断言需报告出错的资源路径")]
-fn shapes(assets: &dyn I18nAssets, domain: &str, language: Language) -> BTreeMap<String, Shape> {
+fn variables(
+    assets: &dyn I18nAssets,
+    domain: &str,
+    language: Language,
+) -> BTreeMap<String, BTreeSet<String>> {
     let path = format!("{}/{domain}.ftl", language.tag());
     let files = assets.get_files(&path);
     let [file] = files.as_slice() else {
         panic!("expected exactly one {path}");
     };
-    let text = std::str::from_utf8(file).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let text = str::from_utf8(file).unwrap_or_else(|e| panic!("{path}: {e}"));
     let resource = parser::parse(text).unwrap_or_else(|(_, errors)| panic!("{path}: {errors:?}"));
     let mut messages = BTreeMap::new();
     for entry in resource.body {
@@ -59,21 +61,16 @@ fn shapes(assets: &dyn I18nAssets, domain: &str, language: Language) -> BTreeMap
             continue;
         };
         let id = message.id.name;
-        let mut shape = Shape::new();
+        assert!(
+            message.attributes.is_empty(),
+            "{path}: attributes of {id} are not compared"
+        );
+        let mut names = BTreeSet::new();
         if let Some(value) = message.value {
-            pattern_variables(&value, shape.entry(None).or_default());
-        }
-        for attr in message.attributes {
-            let mut vars = BTreeSet::new();
-            pattern_variables(&attr.value, &mut vars);
-            let name = attr.id.name;
-            assert!(
-                shape.insert(Some(name.to_owned()), vars).is_none(),
-                "{path}: duplicate {id}.{name}"
-            );
+            pattern_variables(&value, &mut names);
         }
         assert!(
-            messages.insert(id.to_owned(), shape).is_none(),
+            messages.insert(id.to_owned(), names).is_none(),
             "{path}: duplicate {id}"
         );
     }

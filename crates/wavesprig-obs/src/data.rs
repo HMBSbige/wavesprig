@@ -3,9 +3,11 @@
 use std::ffi::{CStr, c_char};
 use std::ptr::NonNull;
 
+use wavesprig_settings::RouteSettings;
+
 use crate::cstring;
 use crate::ffi::{self, ObsData, ObsSource, ObsWeakSource};
-use crate::scene::{self, Kind, Raw, Value};
+use crate::scene::{self, Raw, Value};
 
 /// # Safety
 ///
@@ -55,16 +57,17 @@ impl Data {
         self.has_user_value(key).then(|| read(key))
     }
 
-    fn value(self, key: &str, kind: Kind) -> Value {
+    /// 按 `like` 的类型取值。
+    fn value(self, key: &str, like: &Value) -> Value {
         let key = cstring(key);
         let (data, key) = (self.ptr(), key.as_ptr());
         // SAFETY: 设置对象和键在读取期间有效。
         unsafe {
-            match kind {
-                Kind::Text => Value::Text(owned(ffi::obs_data_get_string(data, key))),
-                Kind::Number => Value::Number(ffi::obs_data_get_double(data, key)),
-                Kind::Integer => Value::Integer(ffi::obs_data_get_int(data, key)),
-                Kind::Flag => Value::Flag(ffi::obs_data_get_bool(data, key)),
+            match like {
+                Value::Text(_) => Value::Text(owned(ffi::obs_data_get_string(data, key))),
+                Value::Number(_) => Value::Number(ffi::obs_data_get_double(data, key)),
+                Value::Integer(_) => Value::Integer(ffi::obs_data_get_int(data, key)),
+                Value::Flag(_) => Value::Flag(ffi::obs_data_get_bool(data, key)),
             }
         }
     }
@@ -112,14 +115,12 @@ impl Data {
 
     pub(crate) fn keys(self) -> Vec<String> {
         let mut keys = Vec::new();
-        // SAFETY: 借用期间不修改设置；obs_data_item_next 释放当前项并取得下一项。
+        // SAFETY: 借用期间不修改设置；obs_data_item_next 释放当前项并取得下一项，没有时置空。
         unsafe {
             let mut item = ffi::obs_data_first(self.ptr());
             while !item.is_null() {
                 keys.push(owned(ffi::obs_data_item_get_name(item)));
-                if !ffi::obs_data_item_next(&raw mut item) {
-                    break;
-                }
+                ffi::obs_data_item_next(&raw mut item);
             }
         }
         keys
@@ -181,9 +182,9 @@ impl Data {
                 })
                 .collect(),
             route_mode: self.user(scene::ROUTE_MODE, |k| self.string(k)),
-            route: scene::ROUTE_KEYS
-                .iter()
-                .filter_map(|&(key, kind)| self.user(key, |k| (key, self.value(k, kind))))
+            route: scene::route_values(&RouteSettings::default())
+                .into_iter()
+                .filter_map(|(key, like)| self.user(key, |k| (key, self.value(k, &like))))
                 .collect(),
         }
     }

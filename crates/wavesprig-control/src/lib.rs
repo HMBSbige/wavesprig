@@ -32,8 +32,8 @@ pub use wavesprig_deploy::{Operation, ProtectionBlock, Reason, SignatureStatus};
 pub use wavesprig_identify::{CaptureMode, CaptureRule};
 pub use wavesprig_session::{AttributionStatus, ConfirmedBy, RunningApp, StreamState};
 pub use wavesprig_settings::{
-    CEILING_DB_RANGE, FOLD_GAIN_DB_RANGE, LATENCY_MS_RANGE, OUTPUT_GAIN_DB_RANGE, RouteSettings,
-    Settings, VolumeFollow,
+    CEILING_DB_RANGE, FOLD_GAIN_DB_RANGE, LATENCY_MS_RANGE, LFE_FOLD_DEFAULT_DB,
+    OUTPUT_GAIN_DB_RANGE, RouteSettings, Settings, VolumeFollow,
 };
 pub use wavesprig_transport::FailureCode;
 /// 界面按当前缩放直接调用：只读系统图标资源，每种尺寸只取一次。

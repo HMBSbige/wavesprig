@@ -2,12 +2,8 @@
 
 //! 按偏好协商界面语言，加载各 crate 自带的 Fluent 资源。
 
-use std::sync::OnceLock;
-
 use i18n_embed::unic_langid::LanguageIdentifier;
 use i18n_embed::{I18nAssets, LanguageLoader};
-use i18n_embed_fl::fl;
-use rust_embed::RustEmbed;
 
 pub use i18n_embed::fluent::FluentLanguageLoader;
 
@@ -18,34 +14,6 @@ pub mod testing;
 pub enum Language {
     English,
     SimplifiedChinese,
-}
-
-pub struct LanguageCache<T> {
-    english: OnceLock<T>,
-    simplified_chinese: OnceLock<T>,
-}
-
-impl<T> Default for LanguageCache<T> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<T> LanguageCache<T> {
-    pub const fn new() -> Self {
-        Self {
-            english: OnceLock::new(),
-            simplified_chinese: OnceLock::new(),
-        }
-    }
-
-    pub fn get_or_init(&self, language: Language, init: impl FnOnce(Language) -> T) -> &T {
-        let slot = match language {
-            Language::English => &self.english,
-            Language::SimplifiedChinese => &self.simplified_chinese,
-        };
-        slot.get_or_init(|| init(language))
-    }
 }
 
 impl Language {
@@ -60,14 +28,12 @@ impl Language {
         }
     }
 
-    pub fn native_name(self) -> &'static str {
-        static NAMES: LanguageCache<String> = LanguageCache::new();
-        NAMES.get_or_init(self, |language| {
-            fl!(
-                loader(&Localizations, env!("CARGO_PKG_NAME"), language),
-                "language-name"
-            )
-        })
+    /// 语言自身的名称，以该语言书写，不随界面语言翻译。
+    pub const fn native_name(self) -> &'static str {
+        match self {
+            Self::English => "English",
+            Self::SimplifiedChinese => "简体中文",
+        }
     }
 
     pub fn from_tag(tag: &str) -> Option<Self> {
@@ -115,10 +81,6 @@ pub fn loader(assets: &dyn I18nAssets, domain: &str, language: Language) -> Flue
     loader
 }
 
-#[derive(RustEmbed)]
-#[folder = "i18n"]
-struct Localizations;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,18 +101,11 @@ mod tests {
     }
 
     #[test]
-    fn fixed_language_uses_exact_tag_and_native_name() {
+    fn fixed_language_uses_exact_tag() {
         assert_eq!(
             Language::from_tag("ZH-cn"),
             Some(Language::SimplifiedChinese)
         );
         assert_eq!(Language::from_tag("zh"), None);
-        assert_eq!(Language::English.native_name(), "English");
-        assert_eq!(Language::SimplifiedChinese.native_name(), "简体中文");
-    }
-
-    #[test]
-    fn translations_match_english() {
-        testing::assert_consistent(&Localizations, env!("CARGO_PKG_NAME"));
     }
 }

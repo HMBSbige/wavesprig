@@ -10,14 +10,9 @@ publish.workspace = true
 [dependencies]
 fluent-syntax = { workspace = true, optional = true }
 i18n-embed.workspace = true
-i18n-embed-fl.workspace = true
-rust-embed.workspace = true
 
 [features]
 testing = ["dep:fluent-syntax"]
-
-[dev-dependencies]
-wavesprig-i18n = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

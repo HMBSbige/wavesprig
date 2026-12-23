@@ -179,9 +179,6 @@ component-outdated-text = 随程序附带的 APO DLL 与已注册的不同。更
 update-refused = 无法更新：{ $reason }
 uninstall-protection-hint = 音频保护仍处于关闭状态，可以在“{ $page }”中重新开启。
 
-layout-stereo = 立体声
-layout-surround51 = 5.1 环绕
-layout-surround71 = 7.1 环绕
 follow-ignore = 不跟随
 follow-mute = 跟随静音
 follow-mute-and-volume = 跟随静音与音量

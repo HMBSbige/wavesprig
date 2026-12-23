@@ -67,17 +67,11 @@ impl Palette {
     }
 
     pub(super) fn tint(&self, color: Color32) -> Color32 {
-        let base = self.card;
-        let mix = |a: u8, b: u8| ((u16::from(a) * 30 + u16::from(b) * 226) / 256) as u8;
-        Color32::from_rgb(
-            mix(color.r(), base.r()),
-            mix(color.g(), base.g()),
-            mix(color.b(), base.b()),
-        )
+        self.card.lerp_to_gamma(color, 30.0 / 256.0)
     }
 }
 
-const CARD_RADIUS: u8 = 8;
+pub(super) const CARD_RADIUS: u8 = 8;
 pub(super) const SIDEBAR_WIDTH: f32 = 272.0;
 
 pub fn install(ctx: &Context) {
@@ -112,6 +106,7 @@ fn visuals(v: &mut Visuals, p: Palette) {
     v.selection.bg_fill = p.accent.gamma_multiply(0.35);
     v.selection.stroke = Stroke::new(1.0, p.accent);
     v.hyperlink_color = p.accent;
+    v.weak_text_color = Some(p.weak);
     v.warn_fg_color = p.warning;
     v.error_fg_color = p.error;
     v.faint_bg_color = p.tint(p.neutral);

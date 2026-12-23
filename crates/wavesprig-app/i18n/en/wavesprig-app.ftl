@@ -188,9 +188,6 @@ component-outdated-text = The bundled APO DLL differs from the registered one. A
 update-refused = Can't update: { $reason }
 uninstall-protection-hint = Audio protection is still off. You can turn it back on in { $page }.
 
-layout-stereo = Stereo
-layout-surround51 = 5.1 surround
-layout-surround71 = 7.1 surround
 follow-ignore = Ignore
 follow-mute = Follow mute
 follow-mute-and-volume = Follow mute and volume

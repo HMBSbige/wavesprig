@@ -1,10 +1,8 @@
-use eframe::egui::{ProgressBar, RichText, Spinner, Ui};
+use eframe::egui::{ProgressBar, RichText, Ui};
 use wavesprig_control::{Command, Release, Snapshot, UpdateError, UpdateState};
 
 use super::theme::Palette;
-use super::widgets::{
-    button, checkbox, field, fields, note, preferences_error, section_card, size_text,
-};
+use super::widgets::{button, checkbox, field, fields, preferences_error, section_card, size_text};
 use crate::locale::{Locale, t};
 
 pub(super) fn show(ui: &mut Ui, snapshot: &Snapshot, l: &Locale, out: &mut Vec<Command>) {
@@ -53,7 +51,7 @@ fn check(ui: &mut Ui, snapshot: &Snapshot, l: &Locale, out: &mut Vec<Command>) {
     if checkbox(ui, &mut auto_check, t!(l, "update-auto-check")).changed() {
         out.push(Command::SetAutoUpdateCheck(auto_check));
     }
-    note(ui, &t!(l, "update-auto-check-note"));
+    ui.weak(t!(l, "update-auto-check-note"));
     preferences_error(ui, snapshot, l);
 }
 
@@ -68,7 +66,7 @@ fn install(
     let size = size_text(release.size);
     let state = &snapshot.update.state;
     if snapshot.settings.dirty {
-        ui.label(RichText::new(t!(l, "update-unsaved")).color(p.warning));
+        ui.colored_label(p.warning, t!(l, "update-unsaved"));
     }
     match state {
         UpdateState::Downloading { received, .. } => {
@@ -94,23 +92,25 @@ fn install(
         }
         UpdateState::Installing(_) => {
             ui.horizontal(|ui| {
-                ui.add(Spinner::new());
+                ui.spinner();
                 ui.label(t!(l, "update-installing"));
             });
             return;
         }
         UpdateState::InstallFailed { error, .. } => {
-            let response = ui.label(RichText::new(l.update_error(error)).color(p.error));
+            let response = ui.colored_label(p.error, l.update_error(error));
             if let UpdateError::Download(error) = error {
                 response.on_hover_text(l.messages.port_error(error));
             }
         }
-        _ => note(ui, &t!(l, "update-install-note", size = size)),
+        _ => {
+            ui.weak(t!(l, "update-install-note", size = size));
+        }
     }
     if snapshot.is_recording() {
-        ui.label(RichText::new(t!(l, "update-blocked-recording")).color(p.warning));
+        ui.colored_label(p.warning, t!(l, "update-blocked-recording"));
     } else if snapshot.busy() {
-        ui.label(RichText::new(t!(l, "update-blocked-task")).color(p.warning));
+        ui.colored_label(p.warning, t!(l, "update-blocked-task"));
     }
     ui.add_space(4.0);
     let (install, page) = if matches!(state, UpdateState::InstallFailed { .. }) {

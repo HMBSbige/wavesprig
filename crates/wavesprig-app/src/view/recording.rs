@@ -4,12 +4,12 @@ use std::time::Duration;
 use eframe::egui::{self, ComboBox, RichText, Slider, Ui};
 use wavesprig_control::{
     CEILING_DB_RANGE, CaptureMode, CaptureView, Command, Endpoint, FOLD_GAIN_DB_RANGE,
-    LATENCY_MS_RANGE, LinkState, Live, OUTPUT_GAIN_DB_RANGE, OutputLayout, RecordingState,
-    RouteSettings, SettingsProblem, Snapshot, VolumeFollow,
+    LATENCY_MS_RANGE, LFE_FOLD_DEFAULT_DB, LinkState, Live, OUTPUT_GAIN_DB_RANGE, OutputLayout,
+    RecordingState, RouteSettings, SettingsProblem, Snapshot, VolumeFollow,
 };
 
 use super::theme::{Palette, card};
-use super::widgets::{button, checkbox, choice, fields, note, section, size_text};
+use super::widgets::{button, checkbox, choice, fields, section, size_text};
 use super::{LIVE_REPAINT, Page, Tab, UiState};
 use crate::locale::{Locale, t};
 
@@ -27,14 +27,6 @@ pub(super) fn show(
     card(ui, |ui| {
         recorder(ui, snapshot, live, endpoint, state, l, out);
     });
-}
-
-fn layout_text(l: &Locale, layout: OutputLayout) -> String {
-    match layout {
-        OutputLayout::Stereo => t!(l, "layout-stereo"),
-        OutputLayout::Surround51 => t!(l, "layout-surround51"),
-        OutputLayout::Surround71 => t!(l, "layout-surround71"),
-    }
 }
 
 fn follow_text(l: &Locale, follow: VolumeFollow) -> String {
@@ -55,11 +47,12 @@ fn settings(
     let p = Palette::of(ui);
     let view = &snapshot.settings;
     section(ui, &t!(l, "mix-settings"));
-    note(ui, &t!(l, "mix-note"));
+    ui.weak(t!(l, "mix-note"));
     match &view.problem {
         Some(SettingsProblem::Corrupt(error) | SettingsProblem::Unreadable(error)) => {
-            ui.label(
-                RichText::new(t!(l, "settings-unreadable", error = error.as_str())).color(p.error),
+            ui.colored_label(
+                p.error,
+                t!(l, "settings-unreadable", error = error.as_str()),
             );
             ui.label(t!(l, "settings-reset-hint"));
             if button(ui, &t!(l, "settings-reset"), false, true).clicked() {
@@ -67,14 +60,15 @@ fn settings(
             }
         }
         Some(SettingsProblem::SaveFailed(error)) => {
-            ui.label(
-                RichText::new(t!(l, "settings-save-failed", error = error.as_str())).color(p.error),
+            ui.colored_label(
+                p.error,
+                t!(l, "settings-save-failed", error = error.as_str()),
             );
         }
         None => {}
     }
     if view.changed_on_disk {
-        ui.label(RichText::new(t!(l, "settings-changed-on-disk")).color(p.warning));
+        ui.colored_label(p.warning, t!(l, "settings-changed-on-disk"));
     }
     ui.add_space(4.0);
 
@@ -118,12 +112,11 @@ fn settings(
         } else {
             t!(l, "saved")
         };
-        ui.label(RichText::new(status).small().color(p.weak));
+        ui.label(RichText::new(status).small().weak());
     });
 }
 
 fn route_fields(ui: &mut Ui, l: &Locale, route: &mut RouteSettings) {
-    let p = Palette::of(ui);
     choice(
         ui,
         t!(l, "output-layout"),
@@ -134,7 +127,7 @@ fn route_fields(ui: &mut Ui, l: &Locale, route: &mut RouteSettings) {
             OutputLayout::Surround51,
             OutputLayout::Surround71,
         ],
-        |layout| layout_text(l, layout),
+        |layout| l.messages.output_layout(layout),
     );
     let folds = route.output_layout == OutputLayout::Stereo;
     for (title, db) in [
@@ -155,9 +148,9 @@ fn route_fields(ui: &mut Ui, l: &Locale, route: &mut RouteSettings) {
             .labelled_by(label.id)
             .changed()
         {
-            route.lfe_gain_db = on.then_some(-6.0);
+            route.lfe_gain_db = on.then_some(LFE_FOLD_DEFAULT_DB);
         }
-        let mut lfe = route.lfe_gain_db.unwrap_or(-6.0);
+        let mut lfe = route.lfe_gain_db.unwrap_or(LFE_FOLD_DEFAULT_DB);
         if ui
             .add_enabled(
                 folds && on,
@@ -172,7 +165,7 @@ fn route_fields(ui: &mut Ui, l: &Locale, route: &mut RouteSettings) {
     ui.end_row();
     if !folds {
         ui.label("");
-        ui.label(RichText::new(t!(l, "fold-note")).small().color(p.weak));
+        ui.label(RichText::new(t!(l, "fold-note")).small().weak());
         ui.end_row();
     }
 
@@ -241,7 +234,7 @@ fn recorder(
         .filter(|r| r.endpoint != endpoint.id)
         .and_then(|r| snapshot.endpoint(r.endpoint).map(|e| l.endpoint_name(e)));
     if let Some(name) = elsewhere {
-        ui.label(RichText::new(t!(l, "recording-elsewhere", name = name)).color(p.warning));
+        ui.colored_label(p.warning, t!(l, "recording-elsewhere", name = name));
         return;
     }
     // 监测已连通时，以实际连接为准，不按部署状态提示静音。
@@ -254,7 +247,7 @@ fn recorder(
             LinkState::Idle | LinkState::OutOfScope | LinkState::Receiving
         );
     if !endpoint.deployment.entry_present() && !hub_connected {
-        ui.label(RichText::new(t!(l, "recording-silent")).color(p.warning));
+        ui.colored_label(p.warning, t!(l, "recording-silent"));
     }
     ui.horizontal_wrapped(|ui| {
         ui.label(l.capture_summary(&snapshot.capture));
@@ -263,7 +256,7 @@ fn recorder(
         }
     });
     if records_nothing(&snapshot.capture) {
-        ui.label(RichText::new(t!(l, "capture-records-nothing")).color(p.warning));
+        ui.colored_label(p.warning, t!(l, "capture-records-nothing"));
     }
 
     let active = recording.is_some();
@@ -339,7 +332,7 @@ fn recorder(
         ui.add_space(6.0);
         if let Some(error) = error {
             let error = l.recording_error(error);
-            ui.label(RichText::new(t!(l, "recording-ended-early", error = error)).color(p.error));
+            ui.colored_label(p.error, t!(l, "recording-ended-early", error = error));
         }
         if !files.is_empty() {
             ui.label(t!(

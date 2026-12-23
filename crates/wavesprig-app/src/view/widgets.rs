@@ -113,9 +113,8 @@ pub(super) fn fields(id: &str) -> egui::Grid {
 pub(super) const FIELD_SPACING: f32 = 10.0;
 
 // 标题与右侧多行内容的首行对齐。
-pub(super) fn field_title(ui: &mut Ui, title: impl Into<String>) {
-    let p = Palette::of(ui);
-    ui.vertical(|ui| ui.label(RichText::new(title).color(p.weak)));
+pub(super) fn field_title(ui: &mut Ui, title: impl Into<RichText>) {
+    ui.vertical(|ui| ui.weak(title));
 }
 
 pub(super) fn field(ui: &mut Ui, title: String, value: impl Into<egui::WidgetText>) -> Response {
@@ -155,11 +154,6 @@ pub(super) fn section_card(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) 
 
 pub(super) fn section(ui: &mut Ui, title: &str) {
     ui.label(RichText::new(title).strong().size(16.0));
-}
-
-pub(super) fn note(ui: &mut Ui, text: &str) {
-    let p = Palette::of(ui);
-    ui.label(RichText::new(text).color(p.weak));
 }
 
 pub(super) fn elided(
@@ -248,7 +242,7 @@ pub(super) fn preferences_error(ui: &mut Ui, snapshot: &Snapshot, l: &Locale) {
     if let Some(error) = &snapshot.preferences_error {
         let error = l.messages.port_error(error);
         let text = t!(l, "preferences-save-failed", error = error);
-        ui.label(RichText::new(text).color(Palette::of(ui).error));
+        ui.colored_label(Palette::of(ui).error, text);
     }
 }
 
@@ -308,7 +302,7 @@ pub(super) fn meter(ui: &mut Ui, l: &Locale, label: &str, peak: f32, rms: f32) {
     ui.horizontal(|ui| {
         ui.add_sized(
             vec2(36.0, 18.0),
-            egui::Label::new(RichText::new(label).small().color(p.weak)),
+            egui::Label::new(RichText::new(label).small().weak()),
         );
         let width = (ui.available_width() - 80.0).max(120.0);
         let (bar, response) = ui.allocate_exact_size(vec2(width, 12.0), Sense::hover());
@@ -323,13 +317,12 @@ pub(super) fn meter(ui: &mut Ui, l: &Locale, label: &str, peak: f32, rms: f32) {
                 Stroke::new(2.0, level_color(&p, peak)),
             );
         }
-        ui.label(RichText::new(text).small().monospace().color(p.weak));
+        ui.label(RichText::new(text).small().monospace().weak());
     });
 }
 
 pub(super) const LEVEL_WIDTH: f32 = 44.0;
 
-/// 流列表中的峰值电平。
 pub(super) fn stream_level(ui: &mut Ui, l: &Locale, peak: f32) {
     let p = Palette::of(ui);
     let (rect, response) = ui.allocate_exact_size(vec2(LEVEL_WIDTH, 18.0), Sense::hover());

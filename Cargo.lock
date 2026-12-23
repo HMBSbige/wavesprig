@@ -3918,9 +3918,6 @@ version = "0.1.1"
 dependencies = [
  "fluent-syntax",
  "i18n-embed",
- "i18n-embed-fl",
- "rust-embed",
- "wavesprig-i18n",
 ]
 
 [[package]]

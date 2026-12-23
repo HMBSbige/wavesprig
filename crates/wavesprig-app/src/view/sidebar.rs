@@ -23,17 +23,12 @@ pub(super) fn show(
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.label(RichText::new("WaveSprig").strong().size(17.0));
-            ui.label(RichText::new(t!(l, "tagline")).small().color(p.weak));
+            ui.label(RichText::new(t!(l, "tagline")).small().weak());
         });
     });
     ui.add_space(10.0);
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(t!(l, "playback-devices"))
-                .small()
-                .strong()
-                .color(p.weak),
-        );
+        ui.label(RichText::new(t!(l, "playback-devices")).small().weak());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .small_button(t!(l, "refresh"))
@@ -53,8 +48,8 @@ pub(super) fn show(
             ui.spacing_mut().item_spacing.y = 2.0;
             if snapshot.loading {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new());
-                    ui.label(RichText::new(t!(l, "loading-short")).color(p.weak));
+                    ui.spinner();
+                    ui.weak(t!(l, "loading-short"));
                 });
             }
             for endpoint in snapshot.endpoints.iter() {
@@ -125,7 +120,7 @@ pub(super) fn show(
                 }
             }
             if !snapshot.loading && snapshot.endpoints.is_empty() {
-                ui.label(RichText::new(t!(l, "no-endpoints")).color(p.weak));
+                ui.weak(t!(l, "no-endpoints"));
             }
         });
 
@@ -201,8 +196,7 @@ fn language_picker(ui: &mut Ui, l: &Locale) -> Option<Language> {
     };
     let mut choice = l.choice();
     ui.horizontal(|ui| {
-        let p = Palette::of(ui);
-        let label = ui.label(RichText::new(t!(l, "language")).small().color(p.weak));
+        let label = ui.label(RichText::new(t!(l, "language")).small().weak());
         ComboBox::from_id_salt("language")
             .selected_text(name(choice))
             .width(ui.available_width())
