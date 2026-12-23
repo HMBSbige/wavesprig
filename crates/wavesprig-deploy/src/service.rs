@@ -2,12 +2,13 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::iter;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wavesprig_core::EndpointId;
 
-use crate::catalog::{Catalog, chain_clsids};
+use crate::catalog::{Catalog, Role, chain_clsids};
 use crate::component::{APO_CLSID, ComponentRegistration};
 use crate::plan::{self, Assessment, EffectChange, Environment, Merge, Reason};
 use crate::ports::{
@@ -382,8 +383,14 @@ impl<'a> Deployer<'a> {
             let mut next = state.clone();
             let mut steps = Vec::new();
             for (clsid, current) in components {
-                catalog.look_up(current.hosts, self.ports.components)?;
-                let desired = registration(current.hosts, server_path, &catalog, Some(&current))?;
+                // 现有注册的 Hosts 可能缺失，照抄会让代理永久丢失原效果。
+                let hosted = match catalog.role(clsid) {
+                    Role::Host { hosted } => Some(hosted),
+                    Role::Tap | Role::Foreign => None,
+                };
+                catalog.look_up(hosted, self.ports.components)?;
+                let known = iter::once(&current).chain(state.components.get(&clsid));
+                let desired = registration(hosted, server_path, &catalog, known)?;
                 replace_component(&mut steps, &mut next, clsid, Some(current), desired);
             }
             Ok(Change::new(
@@ -630,7 +637,8 @@ impl<'a> Deployer<'a> {
         let mut next = state.clone();
         for (clsid, hosted) in entries {
             let current = self.ports.components.read(clsid)?;
-            let desired = registration(hosted, server_path, &catalog, current.as_ref())?;
+            let known = current.iter().chain(state.components.get(&clsid));
+            let desired = registration(hosted, server_path, &catalog, known)?;
             replace_component(&mut steps, &mut next, clsid, current, desired);
         }
         let reader = self.ports.state.reader(endpoint)?;
@@ -841,11 +849,12 @@ fn check_environment(env: Environment) -> Result<(), DeployError> {
     }
 }
 
-fn registration(
+/// 原效果不可托管时，沿用 `known` 中首个托管它的注册的属性。
+fn registration<'a>(
     hosted: Option<Uuid>,
     server_path: &str,
     catalog: &Catalog,
-    current: Option<&ComponentRegistration>,
+    known: impl IntoIterator<Item = &'a ComponentRegistration>,
 ) -> Result<ComponentRegistration, DeployError> {
     let Some(hosted) = hosted else {
         return Ok(ComponentRegistration::wavesprig(server_path));
@@ -857,8 +866,9 @@ fn registration(
             properties,
         ));
     }
-    current
-        .filter(|c| c.hosts == Some(hosted))
+    known
+        .into_iter()
+        .find(|c| c.hosts == Some(hosted))
         .map(|c| ComponentRegistration {
             server_path: server_path.to_owned(),
             ..c.clone()

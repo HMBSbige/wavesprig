@@ -949,6 +949,26 @@ fn update_rediscovers_unrecorded_proxies() {
 }
 
 #[test]
+fn update_restores_a_lost_hosting_relationship() {
+    let system = system(samples());
+    succeeded(&enable(&system, SINGLE_SFX));
+    // 原效果已注销时，属性取自部署记录。
+    for registered in [true, false] {
+        if !registered {
+            system.external(|w| _ = w.apos.remove(&id(SINGLE_SFX_APO)));
+        }
+        let enabled = system.world();
+        let proxy = proxy_clsid(id(SINGLE_SFX_APO));
+        system.external(|w| w.components.get_mut(&proxy).unwrap().hosts = None);
+        assert_eq!(
+            succeeded(&deployer(&system).update(&OPEN, DLL)),
+            (Outcome::Updated { registered: true }, true)
+        );
+        assert_eq!(system.world(), enabled);
+    }
+}
+
+#[test]
 fn update_repoints_every_registration_without_touching_chains() {
     let system = system(samples());
     let newer = r"C:\Program Files\WaveSprig\apo\ffff\wavesprig_apo.dll";
