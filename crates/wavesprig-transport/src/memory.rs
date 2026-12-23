@@ -110,13 +110,17 @@ impl<M: ?Sized + SharedMemory> Mapped<M> {
         unsafe { self.metadata.as_ref() }
     }
 
-    /// 仅在对应采样页已提交时可解引用。
-    pub(crate) fn ring(&self, slot: usize, samples: usize) -> NonNull<[Word32]> {
+    /// # Safety
+    /// 该槽的前 `samples` 个采样须已提交。
+    pub(crate) unsafe fn ring(&self, slot: usize, samples: usize) -> &[Word32] {
         assert!(slot < STREAM_SLOTS && samples <= SAMPLES_PER_STREAM);
         let range = ring_range(slot, samples);
-        // SAFETY: 范围位于长度不小于 HUB_SIZE 的区域内（见上面的断言与 `ring_range`）。
-        let start = unsafe { self.metadata.cast::<u8>().add(range.start) };
-        NonNull::slice_from_raw_parts(start.cast(), samples)
+        // SAFETY: 断言保证范围位于长度不小于 HUB_SIZE 的映射内，调用方保证已提交；
+        // memory 保活，只做原子访问。
+        unsafe {
+            let start = self.metadata.cast::<u8>().add(range.start);
+            NonNull::slice_from_raw_parts(start.cast(), samples).as_ref()
+        }
     }
 
     pub(crate) fn memory(&self) -> &M {

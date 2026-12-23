@@ -154,13 +154,7 @@ impl Attribution {
         presences: impl Iterator<Item = &'a Presence> + Clone,
     ) -> bool {
         let changed = self.candidates.restrict(presences);
-        if self
-            .guess
-            .as_ref()
-            .is_some_and(|g| !self.candidates.contains(g))
-        {
-            self.guess = None;
-        }
+        self.guess.take_if(|g| !self.candidates.contains(g));
         changed
     }
 

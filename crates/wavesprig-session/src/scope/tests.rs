@@ -9,7 +9,7 @@ use wavesprig_identify::{Identifier, Session, SessionId, SessionState, Snapshot,
 
 use super::*;
 use crate::testing::*;
-use crate::{AttributionStatus, Phase};
+use crate::{AttributionStatus, HubState, Phase};
 
 const ENDPOINT: EndpointId = EndpointId::from_u128(0x5c09_e000_0000_4000_8000_0000_0000_0001);
 use SessionState::{Active, Inactive};
@@ -81,7 +81,7 @@ fn observation(identifier: &Identifier<StreamKey>, key: StreamKey) -> Observatio
 }
 
 fn posted_keys(scope: &Scope) -> Option<BTreeSet<StreamKey>> {
-    match scope.mailbox.take()?.1 {
+    match lock(&scope.mailbox).take()?.1 {
         Posted::Streams {
             endpoint: Some(ENDPOINT),
             keys,
@@ -104,7 +104,7 @@ fn guesses_count_only_when_accepted_and_withdrawals_remove_the_stream() {
         let mut config = rule(CaptureMode::Include, &["a.exe"]);
         config.rule.accept_guesses = accept_guesses;
         let scope = Scope::new(&config);
-        scope.mailbox.take();
+        lock(&scope.mailbox).take();
         scope.set(&config, 0, Some(ENDPOINT), None);
         assert_eq!(posted_keys(&scope), Some(BTreeSet::new()));
         scope
@@ -640,7 +640,11 @@ fn hub_rebuild_starts_identification_afresh() {
     recorder.wait_for_channel(0, 2 * SECOND);
     first.wait();
     wait_until("宿主退出", 5 * SECOND, || {
-        observer.snapshot().host.is_none().then_some(())
+        let engine = recorder.status().engine?;
+        (observer.snapshot().host.is_none()
+            && engine.host.is_none()
+            && matches!(engine.hub, HubState::WaitingForHub { .. }))
+        .then_some(())
     });
     let second_host = ChildHost::start(endpoint, 30);
     let second = second_host.key;
@@ -649,7 +653,9 @@ fn hub_rebuild_starts_identification_afresh() {
     wait_until("观察到新流", 3 * SECOND, || {
         let observation = observer.snapshot();
         let stream = observation.stream(second)?;
-        (stream.receiving && observation.host.is_some()).then_some(())
+        let host = Some(second.owner);
+        (stream.receiving && observation.host == host && recorder.status().engine?.host == host)
+            .then_some(())
     });
     std::thread::sleep(SECOND);
     let observation = observer.snapshot();

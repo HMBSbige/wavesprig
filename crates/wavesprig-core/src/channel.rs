@@ -80,7 +80,7 @@ impl ChannelMask {
     }
 
     /// 未指定布局且超过 8 声道时，从最低位依次分配。
-    pub const fn default_for(channels: usize) -> Self {
+    pub fn default_for(channels: usize) -> Self {
         match channels {
             0 => Self::EMPTY,
             1 => Self::MONO,
@@ -95,25 +95,13 @@ impl ChannelMask {
         }
     }
 
-    pub(crate) const fn lowest(self, n: usize) -> Self {
-        let mut rest = self.0;
-        let mut kept = 0;
-        let mut i = 0;
-        while i < n && rest != 0 {
-            let low = rest.isolate_lowest_one();
-            kept |= low;
-            rest ^= low;
-            i += 1;
-        }
-        Self(kept)
+    pub(crate) fn lowest(self, n: usize) -> Self {
+        self.iter().take(n).fold(Self::EMPTY, |kept, c| kept | c)
     }
 
-    pub const fn index_of(self, channel: Self) -> Option<usize> {
-        if channel.0.is_power_of_two() && self.contains(channel) {
-            Some((self.0 & (channel.0 - 1)).count_ones() as usize)
-        } else {
-            None
-        }
+    pub fn index_of(self, channel: Self) -> Option<usize> {
+        (channel.0.is_power_of_two() && self.contains(channel))
+            .then(|| Self(self.0 & (channel.0 - 1)).count())
     }
 
     pub fn iter(self) -> impl Iterator<Item = Self> {

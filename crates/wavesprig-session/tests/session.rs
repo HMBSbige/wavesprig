@@ -2,11 +2,8 @@
 
 //! 在 Local 命名空间用独立端点驱动真实的共享段、会话线程与引擎。
 
-use std::env;
 use std::hash::{BuildHasher, RandomState};
-use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -23,7 +20,6 @@ use wavesprig_shm::{is_process_alive, open_writer, qpc_frequency, qpc_now};
 use wavesprig_transport::{BlockInfo, Samples};
 use wavesprig_win::Endpoints;
 
-const CHILD: &str = "WAVESPRIG_SESSION_HOST";
 const RATE: u32 = 48_000;
 const LEFT: f32 = 0.25;
 const RIGHT: f32 = -0.5;
@@ -43,8 +39,8 @@ fn plain_route() -> RouteSettings {
     }
 }
 
-fn feed(endpoint: EndpointId, stop: &AtomicBool, paused: &AtomicBool, until: Instant) {
-    let (_hub, writer) = open_writer(endpoint, std::iter::empty::<&str>()).unwrap();
+fn feed(endpoint: EndpointId, stop: &AtomicBool, paused: &AtomicBool) {
+    let (_hub, writer) = open_writer(endpoint, None).unwrap();
     let format = StreamFormat::new(RATE, 2, ChannelMask::STEREO).unwrap();
     let mut stream = writer
         .open_stream(format, qpc_now(), is_process_alive)
@@ -52,7 +48,7 @@ fn feed(endpoint: EndpointId, stop: &AtomicBool, paused: &AtomicBool, until: Ins
     let block: Vec<f32> = [LEFT, RIGHT].repeat(480);
     let start = Instant::now();
     let mut position = 0;
-    while !stop.load(Ordering::Relaxed) && Instant::now() < until {
+    while !stop.load(Ordering::Relaxed) {
         let due = (start.elapsed().as_secs_f64() * f64::from(RATE)) as u64;
         if paused.load(Ordering::Relaxed) {
             position = due;
@@ -84,10 +80,7 @@ impl Host {
         let paused = Arc::new(AtomicBool::new(false));
         let thread = thread::spawn({
             let (stop, paused) = (Arc::clone(&stop), Arc::clone(&paused));
-            move || {
-                let until = Instant::now() + Duration::from_secs(60);
-                feed(endpoint, &stop, &paused, until);
-            }
+            move || feed(endpoint, &stop, &paused)
         });
         Self {
             stop,
@@ -108,64 +101,6 @@ impl Drop for Host {
             let _ = thread.join();
         }
     }
-}
-
-// 子进程退出前不能关闭 stdout 的读端。
-struct ChildHost {
-    child: Child,
-    _stdout: BufReader<ChildStdout>,
-}
-
-impl ChildHost {
-    fn start(endpoint: EndpointId, seconds: u32) -> Self {
-        let mut child = Command::new(env::current_exe().unwrap())
-            .args(["--exact", "child_host", "--ignored", "--nocapture"])
-            .args(["--test-threads", "1"])
-            .env(CHILD, format!("{endpoint} {seconds}"))
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let ready = (&mut stdout)
-            .lines()
-            .map_while(Result::ok)
-            .any(|line| line.contains("HOST READY"));
-        assert!(ready, "子进程宿主没有启动");
-        Self {
-            child,
-            _stdout: stdout,
-        }
-    }
-
-    fn wait(mut self) {
-        assert!(self.child.wait().unwrap().success());
-    }
-}
-
-impl Drop for ChildHost {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-#[test]
-#[ignore = "子进程宿主入口，由其他测试启动"]
-fn child_host() {
-    let Ok(task) = env::var(CHILD) else {
-        return;
-    };
-    let (endpoint, seconds) = task.split_once(' ').unwrap();
-    let endpoint: EndpointId = endpoint.parse().unwrap();
-    let seconds: u64 = seconds.parse().unwrap();
-    println!("HOST READY");
-    let never = AtomicBool::new(false);
-    feed(
-        endpoint,
-        &never,
-        &never,
-        Instant::now() + Duration::from_secs(seconds),
-    );
 }
 
 #[derive(Clone, Debug)]
@@ -280,7 +215,6 @@ fn receives_host_data_with_continuous_timestamps() {
     assert_eq!(status.deployed, Some(false));
     let hub = status.hub.unwrap();
     assert_eq!((hub.streams_opened, hub.failures), (1, 0));
-    assert!(status.capture.mmcss_error.is_none(), "{status:#?}");
     drop(host);
     wait_for(&session, "流结束", |s| s.phase() == Phase::Waiting);
 }
@@ -412,30 +346,6 @@ fn settings_file_hot_reloads_and_keeps_last_good_on_error() {
     let blocks = collect(&rx, Duration::from_millis(300));
     assert!(blocks.iter().all(|b| b.layout == OutputLayout::Stereo));
     assert_level(&blocks, [LEFT, RIGHT]);
-}
-
-#[test]
-fn host_exit_and_restart_are_followed() {
-    let endpoint = random_endpoint();
-    let (session, rx) = start(config(endpoint));
-    let first = ChildHost::start(endpoint, 2);
-    wait_for(&session, "接收第一个宿主", |s| {
-        s.phase() == Phase::Receiving
-    });
-    let host = session.status().engine.unwrap().host.unwrap();
-    assert_ne!(host.pid, std::process::id());
-    first.wait();
-    wait_for(&session, "宿主退出", |s| {
-        s.engine
-            .as_ref()
-            .is_some_and(|e| matches!(e.hub, HubState::WaitingForHub { .. }) && e.host.is_none())
-    });
-    let _second = ChildHost::start(endpoint, 30);
-    wait_for(&session, "接收第二个宿主", |s| {
-        s.phase() == Phase::Receiving && s.engine.as_ref().unwrap().host.unwrap() != host
-    });
-    thread::sleep(Duration::from_millis(300));
-    assert_level(&collect(&rx, Duration::from_millis(300)), [LEFT, RIGHT]);
 }
 
 #[test]

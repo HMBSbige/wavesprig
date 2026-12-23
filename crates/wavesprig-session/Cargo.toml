@@ -23,7 +23,6 @@ wavesprig-win.workspace = true
 workspace = true
 features = [
     "Win32_Media_Audio",
-    "Win32_System_Com",
     "Win32_System_Rpc",
     "Win32_System_Threading",
 ]

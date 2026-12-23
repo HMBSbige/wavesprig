@@ -1,20 +1,19 @@
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use wavesprig_capture::{
-    AudioBlock, Engine, EngineConfig, EngineStatus, HubDiagnostics, HubSource, SourceError,
-};
-use wavesprig_core::{EndpointId, ProcessIdentity, Qpc, QpcFrequency};
+use wavesprig_capture::{AudioBlock, Engine, EngineStatus, HubDiagnostics, HubSource, SourceError};
+use wavesprig_core::{EndpointId, ProcessIdentity, Qpc};
 use wavesprig_shm::{HubName, SharedHubView, is_process_alive, qpc_now};
 use wavesprig_transport::SharedMemory;
-use wavesprig_win::port_error;
+use wavesprig_win::{Mmcss, port_error};
+use windows::core::h;
 
-use crate::os::{Mmcss, Timer};
+use crate::os::Timer;
 use crate::scope::Posted;
 use crate::status::{CaptureHealth, CaptureState, StopReason};
-use crate::{Shared, SinkError, Target, lock, panic_message};
+use crate::{Shared, SinkError, lock, panic_message};
 
 type OpenHub = Box<dyn FnMut() -> Result<Arc<dyn SharedMemory>, SourceError> + Send>;
 type HostAlive = fn(ProcessIdentity) -> bool;
@@ -25,7 +24,7 @@ type HubEngine = Engine<EndpointHub>;
 const PERIOD: Duration = Duration::from_millis(5);
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct CaptureReport {
     pub health: CaptureHealth,
     pub endpoint: Option<EndpointId>,
@@ -35,28 +34,12 @@ pub(crate) struct CaptureReport {
     pub hub: Option<HubDiagnostics>,
 }
 
-impl CaptureReport {
-    pub(crate) fn new() -> Self {
-        Self {
-            health: CaptureHealth {
-                state: CaptureState::Starting,
-                mmcss_error: None,
-                stalled: false,
-            },
-            endpoint: None,
-            scope: 0,
-            engine: None,
-            hub: None,
-        }
-    }
-}
-
 pub(crate) fn run(
     shared: &Shared,
     timer: &Timer,
     mut sink: impl FnMut(&AudioBlock<'_>) -> Result<(), SinkError>,
 ) {
-    let mut report = (**lock(&shared.capture)).clone();
+    let mut report = CaptureReport::default();
     let reason = panic::catch_unwind(AssertUnwindSafe(|| {
         run_loop(shared, timer, &mut report, &mut sink)
     }))
@@ -73,13 +56,9 @@ fn run_loop(
     report: &mut CaptureReport,
     sink: &mut dyn FnMut(&AudioBlock<'_>) -> Result<(), SinkError>,
 ) -> StopReason {
-    let mmcss = Mmcss::join();
-    report.health.mmcss_error = mmcss
-        .as_ref()
-        .err()
-        .map(|e| port_error("join the MMCSS task", e).to_string());
-    let publish_interval =
-        Qpc::from_nanos(PUBLISH_INTERVAL.as_nanos() as u64, shared.frequency).ticks();
+    // 加入失败时仍按普通线程优先级采集。
+    let _mmcss = Mmcss::join(h!("Audio"));
+    let publish_interval = Qpc::from_duration(PUBLISH_INTERVAL, shared.frequency).ticks();
     let mut engine: Option<HubEngine> = None;
     let mut posted = Posted::NOTHING;
     let mut next_publish = 0;
@@ -94,7 +73,7 @@ fn run_loop(
         shared.heartbeat.store(now.ticks(), Ordering::Relaxed);
 
         // 范围或目标生效后立即发布，以便调用方确认代次。
-        if let Some((generation, next)) = shared.scope.mailbox.take() {
+        if let Some((generation, next)) = try_take(&shared.scope.mailbox) {
             posted = next;
             report.scope = generation;
             next_publish = 0;
@@ -102,20 +81,26 @@ fn run_loop(
                 engine.set_selection(posted.selection(report.endpoint));
             }
         }
-        if let Some(target) = shared.target.take() {
+        if let Some(target) = try_take(&shared.target) {
             if let Some(engine) = &mut engine
                 && report.endpoint == target.endpoint
             {
                 engine.set_mix(target.mix);
             } else {
-                engine = Some(build(shared.frequency, shared.sample_rate, target, &posted));
+                engine = Some(Engine::new(
+                    endpoint_hub(target.endpoint),
+                    shared.frequency,
+                    shared.sample_rate,
+                    target.mix,
+                    posted.selection(target.endpoint),
+                ));
             }
             report.endpoint = target.endpoint;
             next_publish = 0;
         }
 
         if let Some(engine) = &mut engine {
-            engine.endpoint_gain().set(shared.gain.get());
+            engine.set_endpoint_gain(f32::from_bits(shared.gain.load(Ordering::Relaxed)));
             while let Some(block) = engine.next_block(now) {
                 match panic::catch_unwind(AssertUnwindSafe(|| sink(&block))) {
                     Ok(Ok(())) => {}
@@ -142,15 +127,9 @@ fn run_loop(
     }
 }
 
-fn build(frequency: QpcFrequency, sample_rate: u32, target: Target, posted: &Posted) -> HubEngine {
-    let mut config = EngineConfig::new(frequency);
-    config.sample_rate = sample_rate;
-    Engine::new(
-        endpoint_hub(target.endpoint),
-        config,
-        target.mix,
-        posted.selection(target.endpoint),
-    )
+/// 投递方正持有锁时留待下次唤醒，不等待。
+fn try_take<T>(slot: &Mutex<Option<T>>) -> Option<T> {
+    slot.try_lock().ok()?.take()
 }
 
 /// 没有默认播放设备时按共享段不存在处理。

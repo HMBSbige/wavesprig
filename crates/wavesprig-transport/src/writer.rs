@@ -1,6 +1,5 @@
 use std::{
-    fmt, mem::offset_of, ops::Range, ptr::NonNull, slice, sync::Arc, sync::atomic::Ordering,
-    time::Duration,
+    fmt, mem::offset_of, ops::Range, slice, sync::Arc, sync::atomic::Ordering, time::Duration,
 };
 
 use wavesprig_core::{ProcessIdentity, Qpc, QpcFrequency, StreamFormat, StreamKey};
@@ -54,7 +53,7 @@ impl HubWriter {
             header.ready.store(write, 1, Ordering::Release);
         } else {
             fence(Ordering::Acquire);
-            validate_header(header)?;
+            header.validate()?;
         }
         header
             .host
@@ -63,7 +62,7 @@ impl HubWriter {
             mapped,
             write,
             host,
-            settle: Qpc::from_nanos(SETTLE.as_nanos() as u64, frequency).ticks(),
+            settle: Qpc::from_duration(SETTLE, frequency).ticks(),
         })
     }
 
@@ -215,9 +214,6 @@ impl HubWriter {
         control.state.store(w, active.0, Ordering::Release);
 
         Some(StreamWriter {
-            ring: self
-                .mapped
-                .ring(index, ring_frames as usize * format.channels()),
             mapped: self.mapped.clone(),
             write: w,
             key: StreamKey {
@@ -233,7 +229,6 @@ impl HubWriter {
             ring_position: 0,
             frame_position: 0,
             discontinuity: false,
-            dropped_blocks: 0,
             last_active: now,
         })
     }
@@ -242,16 +237,6 @@ impl HubWriter {
 fn record_failure(header: &Header, write: Write, failure: Failure) {
     header.failures.increment(write);
     header.last_failure.try_write(write, failure.encode());
-}
-
-pub(crate) fn validate_header(header: &Header) -> Result<(), LayoutError> {
-    let compatible = header.magic.load() == MAGIC
-        && header.version.load() == VERSION
-        && header.hub_size.load() == HUB_SIZE as u64
-        && header.stream_slots.load() == STREAM_SLOTS as u32
-        && header.blocks_per_stream.load() == BLOCKS_PER_STREAM as u32
-        && header.samples_per_stream.load() == SAMPLES_PER_STREAM as u32;
-    compatible.then_some(()).ok_or(LayoutError::Incompatible)
 }
 
 /// 打不开流：该流只直通。两种情况都已计入 Hub 诊断。
@@ -304,7 +289,6 @@ pub enum PushError {
 pub struct StreamWriter {
     mapped: Mapped<dyn WritableMemory>,
     write: Write,
-    ring: NonNull<[Word32]>,
     key: StreamKey,
     state: State,
     format: StreamFormat,
@@ -313,15 +297,9 @@ pub struct StreamWriter {
     ring_position: u64,
     frame_position: u64,
     discontinuity: bool,
-    dropped_blocks: u64,
     /// 打开、最近一块的回调与结束中最晚的时刻。
     last_active: Qpc,
 }
-
-// SAFETY: `ring` 指向 `mapped` 保活的共享内存，其中只有原子整数；其余字段都是 Send + Sync。
-unsafe impl Send for StreamWriter {}
-// SAFETY: 共享字仅经原子访问，本地游标由独占借用保护。
-unsafe impl Sync for StreamWriter {}
 
 impl StreamWriter {
     pub fn key(&self) -> StreamKey {
@@ -345,7 +323,7 @@ impl StreamWriter {
         let metadata = offset_of!(Metadata, slots) + slot * size_of::<Slot>();
         [
             metadata..metadata + size_of::<Slot>(),
-            ring_range(slot, self.ring.len()),
+            ring_range(slot, self.ring_samples()),
         ]
     }
 
@@ -353,9 +331,13 @@ impl StreamWriter {
         self.mapped.hub().slot(self.key.slot)
     }
 
+    fn ring_samples(&self) -> usize {
+        self.ring_frames as usize * self.format.channels()
+    }
+
     fn ring(&self) -> &[Word32] {
-        // SAFETY: 占槽前已提交整个采样环，mapped 保活，只做原子访问。
-        unsafe { self.ring.as_ref() }
+        // SAFETY: 占槽前已提交整个采样环。
+        unsafe { self.mapped.ring(self.key.slot, self.ring_samples()) }
     }
 
     /// 发布一个块。实时安全：无分配、无锁、无系统调用、不等待读者，耗时只与块大小成正比。
@@ -433,18 +415,13 @@ impl StreamWriter {
     fn drop_block(&mut self, block: BlockInfo, error: PushError) -> PushError {
         self.frame_position = self.frame_position.wrapping_add(u64::from(block.frames));
         self.discontinuity = true;
-        self.dropped_blocks = self.dropped_blocks.wrapping_add(1);
-        let hub = self.mapped.hub();
-        let control = &hub.slot(self.key.slot).control;
-        control
-            .dropped_blocks
-            .store(self.write, self.dropped_blocks, Ordering::Relaxed);
+        self.shared().control.dropped_blocks.increment(self.write);
         let code = match error {
             PushError::TooLarge => FailureCode::BlockTooLarge,
             PushError::InvalidBuffer => FailureCode::InvalidBuffer,
         };
         record_failure(
-            &hub.header,
+            &self.mapped.hub().header,
             self.write,
             Failure {
                 code,

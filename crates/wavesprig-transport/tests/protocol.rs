@@ -12,14 +12,10 @@ use std::{
 use common::*;
 use wavesprig_core::{ProcessIdentity, Qpc, StreamKey};
 use wavesprig_transport::{
-    BLOCKS_PER_STREAM, BlockInfo, CommitError, Failure, FailureCode, HUB_SIZE, HeapMemory,
-    HubReader, HubWriter, LayoutError, METADATA_SIZE, OpenError, PushError, Read, STREAM_SLOTS,
-    Samples, SharedMemory, Start, StreamInfo, StreamReader, StreamWriter, WritableMemory,
+    BLOCKS_PER_STREAM, BlockHeader, BlockInfo, CommitError, Failure, FailureCode, HUB_SIZE,
+    HeapMemory, HubReader, HubWriter, LayoutError, METADATA_SIZE, OpenError, PushError, Read,
+    STREAM_SLOTS, Samples, SharedMemory, Start, StreamInfo, StreamReader, WritableMemory,
 };
-
-fn never_dead(_: u32, _: Option<u64>) -> bool {
-    true
-}
 
 fn only(reader: &HubReader) -> StreamInfo {
     let mut streams = reader.streams();
@@ -28,7 +24,7 @@ fn only(reader: &HubReader) -> StreamInfo {
     only
 }
 
-fn read_block(stream: &mut StreamReader, out: &mut [f32]) -> wavesprig_transport::BlockHeader {
+fn read_block(stream: &mut StreamReader, out: &mut [f32]) -> BlockHeader {
     match stream.read(out) {
         Read::Block(header) => {
             check_block(&header, out, stream.format().channels());
@@ -41,9 +37,7 @@ fn read_block(stream: &mut StreamReader, out: &mut [f32]) -> wavesprig_transport
 #[test]
 fn round_trip_preserves_bits_and_metadata() {
     let (_, hub, reader) = hub();
-    let mut stream = hub
-        .open_stream(format(48_000, 2), Qpc::default(), never_dead)
-        .unwrap();
+    let mut stream = open(&hub, format(48_000, 2), Qpc::default());
     let listed = only(&reader);
     assert_eq!((listed.key, listed.ended), (stream.key(), false));
     assert_eq!(listed.key.owner, HOST);
@@ -77,9 +71,7 @@ fn round_trip_preserves_bits_and_metadata() {
 #[test]
 fn silent_blocks_take_no_ring_space() {
     let (_, hub, reader) = hub();
-    let mut stream = hub
-        .open_stream(format(8_000, 1), Qpc::default(), never_dead)
-        .unwrap();
+    let mut stream = open(&hub, format(8_000, 1), Qpc::default());
     let ring = only(&reader).ring_frames;
     let mut sub = reader.attach(&only(&reader), Start::Latest).unwrap();
     let mut out = vec![1.0; ring as usize];
@@ -105,9 +97,7 @@ fn silent_blocks_take_no_ring_space() {
 #[test]
 fn block_sizes_vary_and_wrap_the_ring() {
     let (_, hub, reader) = hub();
-    let mut stream = hub
-        .open_stream(format(48_000, 6), Qpc::default(), never_dead)
-        .unwrap();
+    let mut stream = open(&hub, format(48_000, 6), Qpc::default());
     let ring = only(&reader).ring_frames;
     let mut sub = reader.attach(&only(&reader), Start::Latest).unwrap();
     let mut out = vec![0.0; sub.max_block_samples()];
@@ -123,9 +113,7 @@ fn block_sizes_vary_and_wrap_the_ring() {
 #[test]
 fn rejected_blocks_advance_position_and_mark_discontinuity() {
     let (_, hub, reader) = hub();
-    let mut stream = hub
-        .open_stream(format(48_000, 2), Qpc::default(), never_dead)
-        .unwrap();
+    let mut stream = open(&hub, format(48_000, 2), Qpc::default());
     let ring = only(&reader).ring_frames;
     let mut sub = reader.attach(&only(&reader), Start::Latest).unwrap();
     let mut out = vec![0.0; sub.max_block_samples()];
@@ -158,9 +146,7 @@ fn rejected_blocks_advance_position_and_mark_discontinuity() {
 #[test]
 fn attaches_at_latest_or_earliest() {
     let (_, hub, reader) = hub();
-    let mut stream = hub
-        .open_stream(format(48_000, 2), Qpc::default(), never_dead)
-        .unwrap();
+    let mut stream = open(&hub, format(48_000, 2), Qpc::default());
     for _ in 0..10 {
         push(&mut stream, 100).unwrap();
     }
@@ -179,9 +165,7 @@ fn attaches_at_latest_or_earliest() {
 #[test]
 fn earliest_skips_overwritten_history() {
     let (_, hub, reader) = hub();
-    let mut stream = hub
-        .open_stream(format(8_000, 1), Qpc::default(), never_dead)
-        .unwrap();
+    let mut stream = open(&hub, format(8_000, 1), Qpc::default());
     let ring = u64::from(only(&reader).ring_frames);
     // 采样环被写满三圈，描述环未满：起点由采样环决定。
     for _ in 0..12 {
@@ -197,9 +181,7 @@ fn earliest_skips_overwritten_history() {
 #[test]
 fn lapped_reader_gets_exact_gap() {
     let (_, hub, reader) = hub();
-    let mut stream = hub
-        .open_stream(format(48_000, 1), Qpc::default(), never_dead)
-        .unwrap();
+    let mut stream = open(&hub, format(48_000, 1), Qpc::default());
     let mut sub = reader.attach(&only(&reader), Start::Latest).unwrap();
     let mut out = vec![0.0; sub.max_block_samples()];
     // 描述环被套圈。
@@ -240,9 +222,7 @@ fn lapped_reader_gets_exact_gap() {
 #[test]
 fn small_buffer_keeps_cursor() {
     let (_, hub, reader) = hub();
-    let mut stream = hub
-        .open_stream(format(48_000, 2), Qpc::default(), never_dead)
-        .unwrap();
+    let mut stream = open(&hub, format(48_000, 2), Qpc::default());
     let mut sub = reader.attach(&only(&reader), Start::Latest).unwrap();
     push(&mut stream, 64).unwrap();
     let mut small = vec![0.0; 127];
@@ -254,9 +234,7 @@ fn small_buffer_keeps_cursor() {
 #[test]
 fn ended_stream_drains_before_reporting_end() {
     let (_, hub, reader) = hub();
-    let mut stream = hub
-        .open_stream(format(48_000, 2), Qpc::default(), never_dead)
-        .unwrap();
+    let mut stream = open(&hub, format(48_000, 2), Qpc::default());
     let mut sub = reader.attach(&only(&reader), Start::Latest).unwrap();
     for _ in 0..3 {
         push(&mut stream, 10).unwrap();
@@ -271,15 +249,11 @@ fn ended_stream_drains_before_reporting_end() {
     assert_eq!(sub.read(&mut out), Read::Ended);
 }
 
-fn open(hub: &HubWriter, at: Qpc) -> StreamWriter {
-    hub.open_stream(format(48_000, 2), at, never_dead).unwrap()
-}
-
 #[test]
 fn sixty_four_streams_and_the_sixty_fifth_is_rejected() {
     let (_, hub, reader) = hub();
     let mut streams: Vec<_> = (0..STREAM_SLOTS)
-        .map(|_| open(&hub, seconds(1.0)))
+        .map(|_| open(&hub, format(48_000, 2), seconds(1.0)))
         .collect();
     let infos: Vec<_> = reader.streams().collect();
     assert_eq!(infos.len(), STREAM_SLOTS);
@@ -301,7 +275,7 @@ fn sixty_four_streams_and_the_sixty_fifth_is_rejected() {
 
     let now = seconds(2.0);
     assert_eq!(
-        hub.open_stream(format(48_000, 2), now, never_dead).err(),
+        hub.open_stream(format(48_000, 2), now, |_, _| true).err(),
         Some(OpenError::SlotsExhausted)
     );
     let diagnostics = reader.diagnostics();
@@ -343,7 +317,8 @@ fn sixty_four_streams_and_the_sixty_fifth_is_rejected() {
 #[test]
 fn reuse_prefers_settled_then_free_then_recently_ended_slots() {
     let (_, hub, reader) = hub();
-    let [mut s0, s1, mut s2, _s3] = std::array::from_fn(|_| open(&hub, seconds(1.0)));
+    let [mut s0, s1, mut s2, _s3] =
+        std::array::from_fn(|_| open(&hub, format(48_000, 2), seconds(1.0)));
     let old = reader.stream(0).unwrap();
     let mut old_reader = reader.attach(&old, Start::Latest).unwrap();
     let mut out = vec![0.0; 64];
@@ -366,7 +341,7 @@ fn reuse_prefers_settled_then_free_then_recently_ended_slots() {
 
     let mut alive = Vec::new();
     let mut open_at = |at: f64| {
-        let stream = open(&hub, seconds(at));
+        let stream = open(&hub, format(48_000, 2), seconds(at));
         let key = stream.key();
         alive.push(stream);
         key
@@ -379,7 +354,7 @@ fn reuse_prefers_settled_then_free_then_recently_ended_slots() {
         assert_eq!(open_at(4.4).slot, slot);
     }
     alive.pop().unwrap().end(seconds(4.45));
-    let reopened = open(&hub, seconds(4.4));
+    let reopened = open(&hub, format(48_000, 2), seconds(4.4));
     assert_eq!(reopened.key().slot, 0);
     assert_eq!(
         (reopened.key().generation, reopened.key().opened),
@@ -387,10 +362,10 @@ fn reuse_prefers_settled_then_free_then_recently_ended_slots() {
     );
     assert_eq!(old_reader.read(&mut out), Read::Replaced);
     assert!(reader.attach(&old, Start::Latest).is_none());
-    let last = open(&hub, seconds(4.5));
+    let last = open(&hub, format(48_000, 2), seconds(4.5));
     assert_eq!(last.key().slot, STREAM_SLOTS - 1);
     assert_eq!(
-        hub.open_stream(format(48_000, 2), seconds(4.5), never_dead)
+        hub.open_stream(format(48_000, 2), seconds(4.5), |_, _| true)
             .err(),
         Some(OpenError::SlotsExhausted)
     );
@@ -403,7 +378,7 @@ fn reuse_prefers_settled_then_free_then_recently_ended_slots() {
 #[test]
 fn attach_checks_the_whole_stream_identity() {
     let (_, hub, reader) = hub();
-    let _stream = open(&hub, seconds(1.0));
+    let _stream = open(&hub, format(48_000, 2), seconds(1.0));
     let info = reader.stream(0).unwrap();
     for forged in [
         StreamInfo {
@@ -437,7 +412,7 @@ fn attach_checks_the_whole_stream_identity() {
 
     // 重建的共享段：世代号从头开始，宿主不变。
     let (_, rebuilt, rebuilt_reader) = common::hub();
-    let _again = open(&rebuilt, seconds(3.0));
+    let _again = open(&rebuilt, format(48_000, 2), seconds(3.0));
     let again = rebuilt_reader.stream(0).unwrap();
     assert_eq!(
         (again.key.slot, again.key.generation, again.key.owner),
@@ -456,7 +431,7 @@ fn opening_commits_the_ring_and_reports_commit_failures() {
 
     *memory.fail.lock().unwrap() = Some(0x8007_05af_u32 as i32);
     let now = seconds(1.0);
-    let failed = hub.open_stream(format(48_000, 2), now, never_dead).err();
+    let failed = hub.open_stream(format(48_000, 2), now, |_, _| true).err();
     let error = CommitError {
         hresult: 0x8007_05af_u32 as i32,
     };
@@ -477,10 +452,8 @@ fn opening_commits_the_ring_and_reports_commit_failures() {
     );
 
     *memory.fail.lock().unwrap() = None;
-    let stereo = open(&hub, seconds(2.0));
-    let surround = hub
-        .open_stream(format(48_000, 8), seconds(2.0), never_dead)
-        .unwrap();
+    let stereo = open(&hub, format(48_000, 2), seconds(2.0));
+    let surround = open(&hub, format(48_000, 8), seconds(2.0));
     assert_eq!((stereo.key().slot, surround.key().slot), (0, 1));
     let ring = 2 * 1024 * 1024;
     assert_eq!(
@@ -522,7 +495,7 @@ fn only_committed_ranges_are_accessed() {
     *memory.readable.lock().unwrap() = METADATA_SIZE;
     let hub = HubWriter::new(memory.clone(), HOST, frequency()).unwrap();
     let reader = HubReader::new(memory.clone()).unwrap();
-    let _stream = open(&hub, seconds(1.0));
+    let _stream = open(&hub, format(48_000, 2), seconds(1.0));
     let info = reader.stream(0).unwrap();
     assert!(reader.attach(&info, Start::Latest).is_none());
     *memory.readable.lock().unwrap() = usize::MAX;
@@ -573,7 +546,7 @@ unsafe impl WritableMemory for Committing {
 fn stream_info_reports_latest_block_time() {
     let (_, hub, reader) = hub();
     let mut streams: Vec<_> = (0..STREAM_SLOTS)
-        .map(|_| open(&hub, Qpc::default()))
+        .map(|_| open(&hub, format(48_000, 2), Qpc::default()))
         .collect();
     let last = |slot| reader.stream(slot).unwrap().last_block;
     assert_eq!(last(0), None);
@@ -600,7 +573,7 @@ fn stream_info_reports_latest_block_time() {
         ended.last_block,
         Some(Qpc::from_ticks(BLOCKS_PER_STREAM as u64 + 2))
     );
-    let reopened = open(&hub, Qpc::default());
+    let reopened = open(&hub, format(48_000, 2), Qpc::default());
     assert_eq!(reopened.key().slot, 1);
     assert_eq!(last(1), None);
     drop(streams);
@@ -610,7 +583,7 @@ fn stream_info_reports_latest_block_time() {
 fn dead_owner_slots_are_reclaimed() {
     let (memory, hub, reader) = hub();
     let streams: Vec<_> = (0..STREAM_SLOTS)
-        .map(|_| open(&hub, Qpc::default()))
+        .map(|_| open(&hub, format(48_000, 2), Qpc::default()))
         .collect();
     let mut out = vec![0.0; 64];
     let mut orphan = reader

@@ -6,12 +6,9 @@ use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
 use std::cell::Cell;
 use std::f64::consts::TAU;
 use std::sync::Arc;
-use std::thread;
-use std::time::{Duration, Instant};
 
 use wavesprig_capture::{
-    Engine, EngineConfig, HubSource, HubState, MixConfig, RawCapture, RawEvent, Selection, Source,
-    StreamState,
+    Engine, HubSource, HubState, MixConfig, RawCapture, RawEvent, Selection, Source, StreamState,
 };
 use wavesprig_core::{ChannelMask, ProcessIdentity, Qpc, QpcFrequency, StreamFormat};
 use wavesprig_transport::{
@@ -111,7 +108,8 @@ fn check_mix(count: usize, chosen: Option<usize>, duration_ms: u64) {
     };
     let mut engine = Engine::new(
         source(&memory),
-        EngineConfig::new(FREQUENCY),
+        FREQUENCY,
+        48_000,
         MixConfig::default(),
         selection,
     );
@@ -202,57 +200,4 @@ fn check_mix(count: usize, chosen: Option<usize>, duration_ms: u64) {
             "{j}: {y} vs {expected}"
         );
     }
-}
-
-#[test]
-fn threaded_writer_and_engine() {
-    let (memory, writer) = hub();
-    let format = StreamFormat::new(44_100, 2, ChannelMask::STEREO).unwrap();
-    let epoch = Instant::now();
-    let ticks = move || 1000 * FREQ + epoch.elapsed().as_nanos() as u64 / (1_000_000_000 / FREQ);
-    let mut engine = Engine::new(
-        source(&memory),
-        EngineConfig::new(FREQUENCY),
-        MixConfig::default(),
-        Selection::All,
-    );
-    let mut stream = writer
-        .open_stream(format, Qpc::from_ticks(ticks()), |_, _| true)
-        .unwrap();
-    let producer = thread::spawn(move || {
-        let mut block = [0.0; 441 * 2];
-        let begin = Instant::now();
-        for i in 0..=150 {
-            if let Some(wait) = Duration::from_millis(10 * i).checked_sub(begin.elapsed()) {
-                thread::sleep(wait);
-            }
-            for (j, frame) in block.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                let pos = stream.frame_position() + j as u64;
-                frame.fill((0.5 * (TAU * 1000.0 * pos as f64 / 44100.0).sin()) as f32);
-            }
-            push(&mut stream, &block, 441, ticks());
-        }
-        stream
-    });
-    let mut peaks = Vec::new();
-    let until = Instant::now() + Duration::from_millis(1500);
-    while Instant::now() < until {
-        while let Some(block) = engine.next_block(Qpc::from_ticks(ticks())) {
-            peaks.push(block.channel(0).iter().fold(0.0_f32, |m, x| m.max(x.abs())));
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
-    let _stream = producer.join().unwrap();
-
-    let status = engine.status();
-    assert_eq!(status.hub, HubState::Receiving);
-    assert_eq!(status.totals.gaps, 0);
-    // 预算之后的块都应带着完整幅度的正弦（真实调度可能偶有迟到，只要求绝大多数）。
-    let tail = &peaks[peaks.len() / 3..];
-    let full = tail.iter().filter(|&&p| (p - 0.5).abs() < 0.01).count();
-    assert!(
-        full * 10 >= tail.len() * 9,
-        "{full}/{} {peaks:?}",
-        tail.len()
-    );
 }

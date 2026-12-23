@@ -141,9 +141,9 @@ fn test_config(temp: &TempDir) -> Config {
         diagnostics_dir: dir.join("diagnostics"),
         launcher: Arc::new(NoElevation),
         observers: system_observers(),
-        preview: system_preview(),
+        preview: Arc::new(SystemPreview),
         update: update::Config {
-            http: Arc::new(FakeHttp::Offline),
+            http: FakeHttp::Offline.into_port(),
             exe: dir.join("wavesprig.exe"),
         },
     }

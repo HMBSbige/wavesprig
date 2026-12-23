@@ -8,8 +8,8 @@ use wavesprig_capture::Selection;
 use wavesprig_core::{EndpointId, StreamKey};
 use wavesprig_identify::{CaptureMode, CaptureRule, Decision, decide};
 
+use crate::lock;
 use crate::watch::{IdentifyError, Observation, Observer, Subscriber};
-use crate::{Mailbox, lock};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CaptureScope {
@@ -64,7 +64,8 @@ impl Posted {
 }
 
 pub(crate) struct Scope {
-    pub mailbox: Mailbox<(u64, Posted)>,
+    /// 待采集线程取走的最新代次与选择。
+    pub mailbox: Mutex<Option<(u64, Posted)>>,
     state: Mutex<ScopeState>,
 }
 
@@ -77,16 +78,14 @@ struct ScopeState {
 impl Scope {
     pub(crate) fn new(scope: &CaptureScope) -> Arc<Self> {
         let posted = (0, Posted::initial(scope));
-        let this = Arc::new(Self {
-            mailbox: Mailbox::default(),
+        Arc::new(Self {
+            mailbox: Mutex::new(Some(posted.clone())),
             state: Mutex::new(ScopeState {
                 rule: None,
-                posted: posted.clone(),
+                posted,
                 status: ScopeStatus::default(),
             }),
-        });
-        this.mailbox.post(posted);
-        this
+        })
     }
 
     pub(crate) fn set(
@@ -159,7 +158,7 @@ impl Scope {
         let posted = (generation, posted);
         if state.posted != posted {
             state.posted = posted.clone();
-            self.mailbox.post(posted);
+            *lock(&self.mailbox) = Some(posted);
         }
     }
 }

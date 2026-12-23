@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,6 +11,7 @@ use wavesprig_deploy::ports::PortError;
 use wavesprig_deploy::{Operation, ProtectionBlock, Reason, SignatureStatus};
 pub use wavesprig_dsp::ChannelLevel as Level;
 use wavesprig_identify::CaptureRule;
+pub use wavesprig_session::CaptureScope as CaptureView;
 use wavesprig_session::{
     AttributionStatus, ConfirmedBy, IdentifyError, RunningApp, SessionError, SourceError,
     StreamState,
@@ -35,6 +35,7 @@ pub struct Snapshot {
     pub obs: Arc<ObsView>,
     pub report: Option<Result<ReportView, PortError>>,
     pub language: Option<String>,
+    /// 勾选的流只对当前这一代流有效，不保存，流结束即移除。
     pub capture: CaptureView,
     pub update: UpdateView,
     /// 最近一次保存偏好失败的原因；改动在本次运行中仍然生效。
@@ -307,13 +308,6 @@ pub enum TaskOutcome {
         error: PortError,
     },
     NoEndpoint,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CaptureView {
-    pub rule: CaptureRule,
-    /// 逐流选择模式下勾选的流；只对当前这一代流有效，不保存，流结束即移除。
-    pub streams: BTreeSet<StreamKey>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

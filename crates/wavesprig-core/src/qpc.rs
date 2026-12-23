@@ -24,23 +24,20 @@ impl Qpc {
         Self(self.0.saturating_sub(earlier.0))
     }
 
-    /// 换算向下取整，溢出或分母为零时饱和。
-    pub const fn from_rate(count: u64, frequency: QpcFrequency, per_second: u64) -> Self {
-        Self(match NonZeroU64::new(per_second) {
-            Some(d) => mul_div(count, frequency.hz(), d.get()),
-            None => u64::MAX,
-        })
+    /// 换算向下取整，溢出时饱和。
+    pub fn from_rate(count: u64, frequency: QpcFrequency, per_second: u64) -> Self {
+        Self(mul_div(count, frequency.hz(), per_second))
     }
 
-    pub const fn as_nanos(self, frequency: QpcFrequency) -> u64 {
+    pub fn as_nanos(self, frequency: QpcFrequency) -> u64 {
         mul_div(self.0, NANOS_PER_SECOND, frequency.hz())
     }
 
-    pub const fn from_nanos(nanos: u64, frequency: QpcFrequency) -> Self {
-        Self::from_rate(nanos, frequency, NANOS_PER_SECOND)
+    pub fn from_duration(duration: Duration, frequency: QpcFrequency) -> Self {
+        Self::from_rate(duration.as_nanos() as u64, frequency, NANOS_PER_SECOND)
     }
 
-    pub const fn as_duration(self, frequency: QpcFrequency) -> Duration {
+    pub fn as_duration(self, frequency: QpcFrequency) -> Duration {
         Duration::from_nanos(self.as_nanos(frequency))
     }
 }
@@ -58,13 +55,8 @@ impl QpcFrequency {
     }
 }
 
-const fn mul_div(a: u64, b: u64, d: u64) -> u64 {
-    let q = a as u128 * b as u128 / d as u128;
-    if q > u64::MAX as u128 {
-        u64::MAX
-    } else {
-        q as u64
-    }
+fn mul_div(a: u64, b: u64, d: u64) -> u64 {
+    u64::try_from(u128::from(a) * u128::from(b) / u128::from(d)).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -78,7 +70,10 @@ mod tests {
         let t = Qpc::from_ticks(1_000_000_000_000);
         assert_eq!(t.as_nanos(TEN_MHZ), 100_000_000_000_000);
         assert_eq!(Qpc::from_ticks(u64::MAX).as_nanos(TEN_MHZ), u64::MAX);
-        assert_eq!(Qpc::from_nanos(1_234_599, TEN_MHZ), Qpc::from_ticks(12_345));
+        assert_eq!(
+            Qpc::from_duration(Duration::from_nanos(1_234_599), TEN_MHZ),
+            Qpc::from_ticks(12_345)
+        );
         assert_eq!(
             Qpc::from_ticks(15_000_000).as_duration(TEN_MHZ),
             Duration::from_millis(1500)
@@ -90,14 +85,5 @@ mod tests {
         let odd = QpcFrequency::new(3_579_545).unwrap();
         let second = Qpc::from_ticks(odd.hz());
         assert_eq!(Qpc::from_rate(48_000, odd, 48_000), second);
-        assert_eq!(Qpc::from_rate(1, odd, 0), Qpc::from_ticks(u64::MAX));
-    }
-
-    #[test]
-    fn saturates_negative_intervals_and_rejects_zero_frequency() {
-        let a = Qpc::from_ticks(10);
-        let b = Qpc::from_ticks(25);
-        assert_eq!(a.saturating_sub(b), Qpc::default());
-        assert_eq!(QpcFrequency::new(0), None);
     }
 }

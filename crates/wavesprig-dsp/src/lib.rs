@@ -9,7 +9,7 @@ mod meter;
 mod resample;
 
 pub use gain::SmoothedGain;
-pub use limiter::{DEFAULT_CEILING_DB, Limiter};
+pub use limiter::Limiter;
 pub use matrix::{ChannelMatrix, MixGains};
 pub use meter::{ChannelLevel, LevelMeter};
 pub use resample::{Interpolator, Planar, PlanarMut, SincKernel};
@@ -23,6 +23,7 @@ fn planar_capacity(len: usize, channels: usize, stride: usize) -> usize {
     len.saturating_sub(last).min(stride)
 }
 
+// 非有限采样只在混音链的入口（ChannelMatrix）和出口（Limiter）清零，中间各级不检查。
 #[inline]
 fn finite_or_zero(x: f32) -> f32 {
     if x.is_finite() { x } else { 0.0 }

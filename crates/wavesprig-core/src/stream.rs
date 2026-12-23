@@ -52,28 +52,25 @@ impl FromStr for StreamKey {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let mut fields = s.split('-');
         let key = Self {
-            slot: canonical(fields.next())?,
-            generation: canonical(fields.next())?,
+            slot: parse(fields.next())?,
+            generation: parse(fields.next())?,
             owner: ProcessIdentity {
-                pid: canonical(fields.next())?,
-                created: canonical(fields.next())?,
+                pid: parse(fields.next())?,
+                created: parse(fields.next())?,
             },
-            opened: Qpc::from_ticks(canonical(fields.next())?),
+            opened: Qpc::from_ticks(parse(fields.next())?),
         };
-        fields
-            .next()
-            .is_none()
+        // 往返比较拒绝加号、前导零和多余字段。
+        (key.to_string() == s)
             .then_some(key)
             .ok_or(ParseStreamKeyError)
     }
 }
 
-fn canonical<T: FromStr>(field: Option<&str>) -> Result<T, ParseStreamKeyError> {
-    let field = field.ok_or(ParseStreamKeyError)?;
-    if field.starts_with('+') || (field.len() > 1 && field.starts_with('0')) {
-        return Err(ParseStreamKeyError);
-    }
-    field.parse().map_err(|_| ParseStreamKeyError)
+fn parse<T: FromStr>(field: Option<&str>) -> Result<T, ParseStreamKeyError> {
+    field
+        .and_then(|f| f.parse().ok())
+        .ok_or(ParseStreamKeyError)
 }
 
 impl Serialize for StreamKey {

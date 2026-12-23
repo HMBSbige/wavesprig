@@ -33,6 +33,10 @@ pub(crate) fn format(sample_rate: u32, channels: usize) -> StreamFormat {
     StreamFormat::new(sample_rate, channels, ChannelMask::EMPTY).unwrap()
 }
 
+pub(crate) fn open(hub: &HubWriter, format: StreamFormat, at: Qpc) -> StreamWriter {
+    hub.open_stream(format, at, |_, _| true).unwrap()
+}
+
 /// 唯一标识（帧，声道）的有限 float 位模式。
 pub(crate) fn sample_bits(frame: u64, channel: usize) -> u32 {
     (frame as u32).wrapping_mul(16).wrapping_add(channel as u32) & 0x3fff_ffff

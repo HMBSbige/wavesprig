@@ -95,7 +95,7 @@ pub(crate) struct Scan {
 
 impl<S: Source> HubLink<S> {
     pub(crate) fn new(source: S, frequency: QpcFrequency) -> Self {
-        let ticks = |d: Duration| Qpc::from_nanos(d.as_nanos() as u64, frequency).ticks();
+        let ticks = |d: Duration| Qpc::from_duration(d, frequency).ticks();
         Self {
             source,
             host: None,
@@ -200,32 +200,30 @@ impl<S: Source> HubLink<S> {
                 continue;
             };
             let key = info.key;
+            if self.host.is_some_and(|h| h != key.owner) {
+                continue;
+            }
             #[expect(
                 clippy::indexing_slicing,
                 reason = "scan 的槽位范围不超过 seen 的长度 STREAM_SLOTS"
             )]
             let seen = &mut self.seen[slot];
-            let mark = seen.filter(|(k, _)| *k == key).map(|(_, m)| m);
-            if matches!(mark, Some(Mark::Attached | Mark::Residue))
-                || self.host.is_some_and(|h| h != key.owner)
-            {
-                continue;
-            }
-            let start = if mark == Some(Mark::Skipped) {
-                match revive(&info).filter(|_| selection.contains(&key)) {
-                    Some(start) => start,
-                    None => continue,
+            let start = match seen.filter(|(k, _)| *k == key) {
+                Some((_, Mark::Attached | Mark::Residue)) => None,
+                Some((_, Mark::Skipped)) => revive(&info).filter(|_| selection.contains(&key)),
+                None if scan.fresh == Some(Start::Latest) && info.ended => {
+                    *seen = Some((key, Mark::Residue));
+                    None
                 }
-            } else if scan.fresh == Some(Start::Latest) && info.ended {
-                *seen = Some((key, Mark::Residue));
-                continue;
-            } else if !selection.contains(&key) {
-                *seen = Some((key, Mark::Skipped));
-                continue;
-            } else {
-                scan.fresh.unwrap_or(Start::Earliest)
+                None if !selection.contains(&key) => {
+                    *seen = Some((key, Mark::Skipped));
+                    None
+                }
+                None => Some(scan.fresh.unwrap_or(Start::Earliest)),
             };
-            if let Some(stream) = self.source.attach(&info, start) {
+            if let Some(start) = start
+                && let Some(stream) = self.source.attach(&info, start)
+            {
                 *seen = Some((key, Mark::Attached));
                 return Some((info, stream));
             }

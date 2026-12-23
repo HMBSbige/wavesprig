@@ -19,6 +19,7 @@ const MODULE: &str = "wavesprig";
 const STEAM_APP: &str = "1905180";
 
 pub(crate) struct Plugin {
+    dir: PathBuf,
     path: PathBuf,
     data: &'static [u8],
 }
@@ -33,18 +34,12 @@ impl Plugin {
     }
 
     pub(crate) fn new(root: &Path, data: &'static [u8]) -> Self {
+        let dir = root.join(MODULE);
         Self {
-            path: root.join(MODULE).join(format!("{MODULE}.dll")),
+            path: dir.join(format!("{MODULE}.dll")),
+            dir,
             data,
         }
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "Plugin::new 总在模块目录下追加 DLL 文件名，之后路径不变"
-    )]
-    fn dir(&self) -> &Path {
-        self.path.parent().expect("plugin has a module directory")
     }
 
     fn state(&self) -> PluginState {
@@ -60,7 +55,7 @@ impl Plugin {
         ObsView {
             installs,
             detection_errors,
-            plugin_dir: self.dir().to_owned(),
+            plugin_dir: self.dir.clone(),
             plugin: self.state(),
             last_result,
         }
@@ -90,7 +85,7 @@ impl Plugin {
                 return self.failed(io_error(format_args!("remove {}", self.path.display()), &e));
             }
         };
-        prune(self.dir());
+        prune(&self.dir);
         result
     }
 
@@ -209,11 +204,7 @@ fn detect() -> (Vec<ObsInstall>, Vec<PortError>) {
         if !exe.is_file() {
             continue;
         }
-        let key = fs::canonicalize(&path)
-            .unwrap_or_else(|_| path.clone())
-            .to_string_lossy()
-            .to_lowercase();
-        if !seen.insert(key) {
+        if !seen.insert(fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
             continue;
         }
         installs.push(ObsInstall {
@@ -241,8 +232,6 @@ fn steam_libraries(roots: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
             }
         }
     }
-    let mut seen = BTreeSet::new();
-    libraries.retain(|l| seen.insert(l.to_string_lossy().to_lowercase().replace('/', "\\")));
     libraries
 }
 
@@ -298,7 +287,7 @@ mod tests {
         });
         assert_eq!(plugin.remove(), ObsResult::Removed);
         scanner.join().unwrap();
-        assert!(!plugin.dir().exists());
+        assert!(!plugin.dir.exists());
     }
 
     #[test]
@@ -319,7 +308,7 @@ mod tests {
         assert_eq!(plugin.remove(), in_use);
         drop(held);
         assert_eq!(fs::read(&plugin.path).unwrap(), b"v1");
-        let names: Vec<_> = fs::read_dir(plugin.dir())
+        let names: Vec<_> = fs::read_dir(&plugin.dir)
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();

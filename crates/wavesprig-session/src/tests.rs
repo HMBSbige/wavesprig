@@ -4,7 +4,7 @@ use wavesprig_core::OutputLayout;
 use wavesprig_settings::{LimiterSettings, RouteSettings, VolumeFollow};
 
 use crate::control::follow_gain;
-use crate::{MixGains, mix_config};
+use crate::mix_config;
 use wavesprig_win::VolumeLevel;
 
 fn close(a: f32, b: f32) -> bool {
@@ -28,7 +28,6 @@ fn route_settings_convert_to_mix_config() {
     };
     let mix = mix_config(&route);
     assert_eq!(mix.layout, OutputLayout::Surround51);
-    assert_eq!(mix.gains.front, MixGains::default().front);
     assert!(close(mix.gains.center, 0.501_187));
     assert!(close(mix.gains.surround, 1.0));
     assert!(close(mix.gains.lfe, 0.1));

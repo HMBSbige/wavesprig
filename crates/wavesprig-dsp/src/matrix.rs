@@ -7,7 +7,6 @@ use crate::{finite_or_zero, planar_capacity};
 /// 仅折叠目标中缺失的位置，其余直通。默认系数取 ITU-R BS.775，LFE 不混入。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MixGains {
-    pub front: f32,
     pub center: f32,
     pub surround: f32,
     pub lfe: f32,
@@ -16,7 +15,6 @@ pub struct MixGains {
 impl Default for MixGains {
     fn default() -> Self {
         Self {
-            front: 1.0,
             center: FRAC_1_SQRT_2,
             surround: FRAC_1_SQRT_2,
             lfe: 0.0,
@@ -75,9 +73,6 @@ impl ChannelMatrix {
     #[expect(clippy::indexing_slicing, reason = "声道和帧号均在已检查的输出容量内")]
     pub fn apply(&self, input: &[f32], output: &mut [f32], stride: usize) {
         let frames = input.len() / self.inputs;
-        if frames == 0 {
-            return;
-        }
         assert!(frames <= planar_capacity(output.len(), self.outputs, stride));
         if self.identity {
             for (j, frame) in input.chunks_exact(self.inputs).enumerate() {
@@ -173,8 +168,8 @@ fn route(
             to(M::FRONT_LEFT, gains.lfe);
             to(M::FRONT_RIGHT, gains.lfe);
         }
-        M::FRONT_LEFT_OF_CENTER => to(M::FRONT_LEFT, gains.front),
-        M::FRONT_RIGHT_OF_CENTER => to(M::FRONT_RIGHT, gains.front),
+        M::FRONT_LEFT_OF_CENTER => to(M::FRONT_LEFT, 1.0),
+        M::FRONT_RIGHT_OF_CENTER => to(M::FRONT_RIGHT, 1.0),
         M::BACK_LEFT | M::BACK_RIGHT | M::SIDE_LEFT | M::SIDE_RIGHT => {
             let left = matches!(position, M::BACK_LEFT | M::SIDE_LEFT);
             let back = matches!(position, M::BACK_LEFT | M::BACK_RIGHT);
@@ -202,9 +197,9 @@ fn route(
                 to(M::FRONT_RIGHT, gains.surround * FRAC_1_SQRT_2);
             }
         }
-        M::TOP_FRONT_LEFT => to(M::FRONT_LEFT, HEIGHT * gains.front),
-        M::TOP_FRONT_RIGHT => to(M::FRONT_RIGHT, HEIGHT * gains.front),
-        M::TOP_FRONT_CENTER => to(M::FRONT_CENTER, HEIGHT * gains.front),
+        M::TOP_FRONT_LEFT => to(M::FRONT_LEFT, HEIGHT),
+        M::TOP_FRONT_RIGHT => to(M::FRONT_RIGHT, HEIGHT),
+        M::TOP_FRONT_CENTER => to(M::FRONT_CENTER, HEIGHT),
         M::TOP_BACK_LEFT => to(M::BACK_LEFT, HEIGHT),
         M::TOP_BACK_RIGHT => to(M::BACK_RIGHT, HEIGHT),
         M::TOP_BACK_CENTER => to(M::BACK_CENTER, HEIGHT),
@@ -277,6 +272,8 @@ mod tests {
         let m = matrix(8, ChannelMask::SURROUND_7_1, OutputLayout::Surround51);
         assert_eq!(response(&m, 4, 4), h);
         assert_eq!(response(&m, 4, 6), 1.0);
+        assert_eq!(response(&m, 5, 5), h);
+        assert_eq!(response(&m, 5, 7), 1.0);
         assert_eq!(response(&m, 3, 3), 1.0, "LFE 直通");
         let m = matrix(6, ChannelMask::SURROUND_5_1, OutputLayout::Surround51);
         assert_eq!(response(&m, 4, 4), 1.0);
@@ -318,7 +315,6 @@ mod tests {
             center: 0.5,
             surround: 0.25,
             lfe: 0.3,
-            ..MixGains::default()
         };
         let m = ChannelMatrix::new(
             format(6, ChannelMask::SURROUND_5_1),

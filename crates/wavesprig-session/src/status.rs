@@ -39,17 +39,16 @@ pub struct VolumeStatus {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CaptureHealth {
     pub state: CaptureState,
-    /// 失败时仍按普通线程优先级采集。
-    pub mmcss_error: Option<String>,
     /// 运行中但超过 1 秒没有唤醒，通常是 sink 阻塞。
     pub stalled: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum CaptureState {
+    #[default]
     Starting,
     Running,
     Stopped(StopReason),

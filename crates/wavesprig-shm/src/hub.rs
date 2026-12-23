@@ -1,10 +1,4 @@
-use std::{
-    fmt,
-    ops::Range,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    ptr::NonNull,
-    sync::Arc,
-};
+use std::{fmt, ops::Range, ptr::NonNull, sync::Arc};
 
 use wavesprig_core::EndpointId;
 use wavesprig_transport::{
@@ -28,7 +22,7 @@ use windows::{
             RemoteDesktop::ProcessIdToSessionId,
         },
     },
-    core::{Error, HSTRING},
+    core::{Error, HSTRING, Owned},
 };
 
 use crate::{
@@ -103,16 +97,31 @@ impl From<Error> for ShmError {
 }
 
 // SEC_RESERVE 仅保留地址空间。MEM_COMMIT 对所有视图可见，段销毁前不可撤销。
-struct View {
+pub struct SharedHubView {
     // 最后一个句柄关闭时段就失去名称，即使视图仍在。
-    _handle: OwnedHandle,
+    _handle: Owned<HANDLE>,
     base: NonNull<u8>,
 }
 
-impl View {
-    fn map(handle: OwnedHandle, access: FILE_MAP) -> Result<Self, ShmError> {
+impl SharedHubView {
+    /// 依次尝试以只读方式打开 `Global\` 与 `Local\`。两处都不存在时返回 `Ok(None)`。
+    pub fn open(name: &HubName) -> Result<Option<Self>, ShmError> {
+        let mut failure = None;
+        for object in &name.0 {
+            match open_named(object, FILE_MAP_READ.0) {
+                Ok(handle) => return Self::map(handle, FILE_MAP_READ).map(Some),
+                Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => {}
+                Err(e) => {
+                    failure.get_or_insert(e);
+                }
+            }
+        }
+        failure.map_or(Ok(None), |e| Err(e.into()))
+    }
+
+    fn map(handle: Owned<HANDLE>, access: FILE_MAP) -> Result<Self, ShmError> {
         // SAFETY: 句柄有效；映射整个段。
-        let address = unsafe { MapViewOfFile(HANDLE(handle.as_raw_handle()), access, 0, 0, 0) };
+        let address = unsafe { MapViewOfFile(*handle, access, 0, 0, 0) };
         let base = NonNull::new(address.Value.cast()).ok_or_else(Error::from_thread)?;
         let view = Self {
             _handle: handle,
@@ -138,6 +147,28 @@ impl View {
         }
     }
 
+    fn commit(&self, range: Range<usize>) -> windows::core::Result<()> {
+        if range.start > range.end || range.end > HUB_SIZE {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        let start = self.base.as_ptr().wrapping_add(range.start);
+        // SAFETY: 范围位于以可写方式映射的保留段视图内；提交不改变已提交页的内容。
+        let committed =
+            unsafe { VirtualAlloc(Some(start.cast()), range.len(), MEM_COMMIT, PAGE_READWRITE) };
+        if committed.is_null() {
+            Err(Error::from_thread())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+// SAFETY: 句柄与映射保活整个段，已提交页持续可读；只读视图上 transport 仅做 Relaxed 原子读。
+unsafe impl SharedMemory for SharedHubView {
+    fn region(&self) -> NonNull<[u8]> {
+        NonNull::slice_from_raw_parts(self.base, HUB_SIZE)
+    }
+
     fn committed(&self, range: Range<usize>) -> bool {
         if range.start > range.end || range.end > HUB_SIZE {
             return false;
@@ -153,25 +184,6 @@ impl View {
         }
         true
     }
-
-    fn commit(&self, range: Range<usize>) -> windows::core::Result<()> {
-        if range.start > range.end || range.end > HUB_SIZE {
-            return Err(Error::from_hresult(E_INVALIDARG));
-        }
-        let start = self.base.as_ptr().wrapping_add(range.start);
-        // SAFETY: 范围位于以可写方式映射的保留段视图内；提交不改变已提交页的内容。
-        let committed =
-            unsafe { VirtualAlloc(Some(start.cast()), range.len(), MEM_COMMIT, PAGE_READWRITE) };
-        if committed.is_null() {
-            Err(Error::from_thread())
-        } else {
-            Ok(())
-        }
-    }
-
-    fn region(&self) -> NonNull<[u8]> {
-        NonNull::slice_from_raw_parts(self.base, HUB_SIZE)
-    }
 }
 
 pub(crate) fn query(address: *const u8) -> windows::core::Result<MEMORY_BASIC_INFORMATION> {
@@ -183,7 +195,7 @@ pub(crate) fn query(address: *const u8) -> windows::core::Result<MEMORY_BASIC_IN
     Ok(info)
 }
 
-impl Drop for View {
+impl Drop for SharedHubView {
     fn drop(&mut self) {
         let address = MEMORY_MAPPED_VIEW_ADDRESS {
             Value: self.base.as_ptr().cast(),
@@ -194,23 +206,18 @@ impl Drop for View {
 }
 
 // SAFETY: 视图与句柄可在线程间转移和共享；对内容的访问只经原子操作。
-unsafe impl Send for View {}
+unsafe impl Send for SharedHubView {}
 // SAFETY: 视图保活期间只通过原子操作并发访问。
-unsafe impl Sync for View {}
+unsafe impl Sync for SharedHubView {}
 
 pub struct SharedHub {
-    view: View,
-    #[cfg(test)]
-    pub(crate) created: bool,
+    view: SharedHubView,
 }
 
 impl SharedHub {
     /// 会话 0 只为已登记的读者创建全局段，SYSTEM 和宿主完全控制，读者只读。
     /// 其他会话只允许当前用户访问本地段。复用同名段前须核对所有者和大小。
-    pub(crate) fn create<S: AsRef<str>>(
-        endpoint: EndpointId,
-        readers: impl IntoIterator<Item = S>,
-    ) -> Result<Self, ShmError> {
+    pub(crate) fn create(endpoint: EndpointId, reader: Option<&str>) -> Result<Self, ShmError> {
         let me = Identity::current()?;
         let mut session = 0;
         // SAFETY: 输出指针有效。
@@ -218,25 +225,22 @@ impl SharedHub {
         if session != 0 {
             let dacl = Dacl {
                 full: vec![me.user.clone()],
-                read: Vec::new(),
+                read: None,
             };
             return Self::create_in(endpoint, Namespace::Local, &dacl, &me);
         }
-        let read = readers
-            .into_iter()
-            .map(|sid| {
-                let sid = sid.as_ref();
-                canonical_sid(sid).ok_or_else(|| ShmError::InvalidReaderSid(sid.to_owned()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if read.is_empty() {
-            return Err(ShmError::NoRegisteredReader);
-        }
+        let reader = reader.ok_or(ShmError::NoRegisteredReader)?;
+        let reader =
+            canonical_sid(reader).ok_or_else(|| ShmError::InvalidReaderSid(reader.to_owned()))?;
         let mut full = vec![SYSTEM_SID.to_owned()];
         if me.user != SYSTEM_SID {
             full.push(me.user.clone());
         }
-        Self::create_in(endpoint, Namespace::Global, &Dacl { full, read }, &me)
+        let dacl = Dacl {
+            full,
+            read: Some(reader),
+        };
+        Self::create_in(endpoint, Namespace::Global, &dacl, &me)
     }
 
     pub(crate) fn create_in(
@@ -265,33 +269,25 @@ impl SharedHub {
         }?;
         // SAFETY: 紧接在成功的 CreateFileMappingW 之后读取。
         let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-        // SAFETY: 句柄刚创建，交由 OwnedHandle 关闭。
-        let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+        // SAFETY: 句柄刚创建，归调用方独占。
+        let handle = unsafe { Owned::new(handle) };
         if existed {
-            let owner = owner_of(HANDLE(handle.as_raw_handle()))?;
+            let owner = owner_of(*handle)?;
             if !me.trusts(&owner) {
                 return Err(ShmError::UntrustedOwner(owner));
             }
         }
-        let view = View::map(handle, FILE_MAP_WRITE)?;
+        let view = SharedHubView::map(handle, FILE_MAP_WRITE)?;
         view.commit(0..METADATA_SIZE)?;
-        Ok(Self {
-            view,
-            #[cfg(test)]
-            created: !existed,
-        })
+        Ok(Self { view })
     }
 
     pub fn lock(self: &Arc<Self>, range: Range<usize>) -> windows::core::Result<MemoryLock> {
         MemoryLock::new(Arc::clone(self), range)
     }
-
-    pub(crate) fn base(&self) -> NonNull<u8> {
-        self.view.base
-    }
 }
 
-// SAFETY: View 保活整个映射，已提交页持续可读，内容只经原子访问。
+// SAFETY: 由 SharedHubView 保证。
 unsafe impl SharedMemory for SharedHub {
     fn region(&self) -> NonNull<[u8]> {
         self.view.region()
@@ -311,10 +307,6 @@ unsafe impl WritableMemory for SharedHub {
     }
 }
 
-pub struct SharedHubView {
-    view: View,
-}
-
 /// 端点共享段在 `Global\` 与 `Local\` 中的名称。反复打开同一端点时预先构造，打开失败不分配。
 pub struct HubName([HSTRING; 2]);
 
@@ -324,63 +316,16 @@ impl HubName {
     }
 }
 
-impl SharedHubView {
-    /// 依次尝试 `Global\` 与 `Local\`。两处都不存在时返回 `Ok(None)`。
-    pub fn open(name: &HubName) -> Result<Option<Self>, ShmError> {
-        let mut failure = None;
-        for object in &name.0 {
-            match open_named(object, FILE_MAP_READ.0) {
-                Ok(handle) => {
-                    let view = View::map(handle, FILE_MAP_READ)?;
-                    return Ok(Some(Self { view }));
-                }
-                Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => {}
-                Err(e) => {
-                    failure.get_or_insert(e);
-                }
-            }
-        }
-        failure.map_or(Ok(None), |e| Err(e.into()))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn base(&self) -> NonNull<u8> {
-        self.view.base
-    }
+pub(crate) fn open_named(name: &HSTRING, access: u32) -> windows::core::Result<Owned<HANDLE>> {
+    // SAFETY: 名称有效；打开的句柄归调用方独占。
+    unsafe { Ok(Owned::new(OpenFileMappingW(access, false, name)?)) }
 }
 
-// SAFETY: View 保活，已提交页持续可读，transport 在只读视图上仅做 Relaxed 原子读。
-unsafe impl SharedMemory for SharedHubView {
-    fn region(&self) -> NonNull<[u8]> {
-        self.view.region()
-    }
-
-    fn committed(&self, range: Range<usize>) -> bool {
-        self.view.committed(range)
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn open_section(
-    namespace: Namespace,
+pub fn open_writer(
     endpoint: EndpointId,
-    access: u32,
-) -> windows::core::Result<OwnedHandle> {
-    open_named(&namespace.object_name(endpoint).into(), access)
-}
-
-fn open_named(name: &HSTRING, access: u32) -> windows::core::Result<OwnedHandle> {
-    // SAFETY: 名称有效。
-    let handle = unsafe { OpenFileMappingW(access, false, name) }?;
-    // SAFETY: 句柄刚打开，交由 OwnedHandle 关闭。
-    Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
-}
-
-pub fn open_writer<S: AsRef<str>>(
-    endpoint: EndpointId,
-    readers: impl IntoIterator<Item = S>,
+    reader: Option<&str>,
 ) -> Result<(Arc<SharedHub>, HubWriter), ShmError> {
-    let hub = Arc::new(SharedHub::create(endpoint, readers)?);
+    let hub = Arc::new(SharedHub::create(endpoint, reader)?);
     let writer = HubWriter::new(hub.clone(), current_process()?, qpc_frequency())
         .map_err(ShmError::Layout)?;
     Ok((hub, writer))

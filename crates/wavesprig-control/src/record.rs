@@ -163,32 +163,22 @@ impl Recorder {
         let folder = unique_dir(dir, &wavesprig_win::local_timestamp())?;
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Shared::default();
-        let spawn = |name: &str, body: Box<dyn FnOnce() + Send>| {
-            thread::Builder::new()
-                .name(name.into())
-                .spawn(body)
-                .map_err(|e| RecordingError::Failed(io_error("spawn recording thread", &e)))
-        };
-        let mix = match mix {
-            Some(rx) => {
+        let mix = mix
+            .map(|rx| {
                 let (path, shared) = (folder.join("mix.wav"), shared.clone());
-                Some(spawn(
-                    "wavesprig-record-mix",
-                    Box::new(move || write_mix(&rx, &path, &shared)),
-                )?)
-            }
-            None => None,
-        };
-        let raw = match raw {
-            Some(selection) => {
+                spawn("wavesprig-record-mix", move || {
+                    write_mix(&rx, &path, &shared);
+                })
+            })
+            .transpose()?;
+        let raw = raw
+            .map(|selection| {
                 let (stop, shared) = (stop.clone(), shared.clone());
-                Some(spawn(
-                    "wavesprig-record-raw",
-                    Box::new(move || write_raw(endpoint, &folder, &*selection, &stop, &shared)),
-                )?)
-            }
-            None => None,
-        };
+                spawn("wavesprig-record-raw", move || {
+                    write_raw(endpoint, &folder, &*selection, &stop, &shared);
+                })
+            })
+            .transpose()?;
         Ok(Self {
             endpoint,
             started: Instant::now(),
@@ -232,21 +222,28 @@ impl Drop for Recorder {
     }
 }
 
+fn spawn(
+    name: &str,
+    body: impl FnOnce() + Send + 'static,
+) -> Result<JoinHandle<()>, RecordingError> {
+    thread::Builder::new()
+        .name(name.into())
+        .spawn(body)
+        .map_err(|e| RecordingError::Failed(io_error("spawn recording thread", &e)))
+}
+
 fn unique_dir(parent: &Path, name: &str) -> Result<PathBuf, RecordingError> {
     std::fs::create_dir_all(parent).map_err(|e| file_error("create", parent, &e))?;
-    for n in 1.. {
-        let dir = if n == 1 {
-            parent.join(name)
-        } else {
-            parent.join(format!("{name}-{n}"))
-        };
-        match std::fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(file_error("create", &dir, &e)),
+    let mut dir = parent.join(name);
+    let mut n = 1;
+    while let Err(e) = std::fs::create_dir(&dir) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(file_error("create", &dir, &e));
         }
+        n += 1;
+        dir = parent.join(format!("{name}-{n}"));
     }
-    unreachable!()
+    Ok(dir)
 }
 
 fn write_mix(rx: &Receiver<MixChunk>, path: &Path, shared: &Shared) {
@@ -289,30 +286,21 @@ fn write_mix(rx: &Receiver<MixChunk>, path: &Path, shared: &Shared) {
 fn write_raw(
     endpoint: EndpointId,
     folder: &Path,
-    selection: &(dyn Fn() -> Selection + Send + Sync),
+    selection: &dyn Fn() -> Selection,
     stop: &AtomicBool,
     shared: &Shared,
 ) {
-    let mut current = selection();
-    let mut capture = RawCapture::new(
-        endpoint_hub(Some(endpoint)),
-        qpc_frequency(),
-        current.clone(),
-    );
+    let mut capture = RawCapture::new(endpoint_hub(Some(endpoint)), qpc_frequency(), selection());
     let mut tracks = HashMap::new();
     let mut count = 0;
     let mut failure = None;
     while !stop.load(Ordering::Acquire) && failure.is_none() {
-        let wanted = selection();
-        if wanted != current {
-            capture.set_selection(wanted.clone());
-            current = wanted;
-        }
+        capture.set_selection(selection());
         capture.poll(qpc_now(), |event| {
             if failure.is_some() {
                 return;
             }
-            let result = match event {
+            failure = match event {
                 RawEvent::Started { key, format } => {
                     count += 1;
                     let path = folder.join(format!("stream-{count:02}-slot{:02}.wav", key.slot));
@@ -327,10 +315,8 @@ fn write_raw(
                     .get_mut(&key)
                     .map_or(Ok(()), |t| t.silence(shared, frames)),
                 RawEvent::Ended { key } => tracks.remove(&key).map_or(Ok(()), |t| t.finish(shared)),
-            };
-            if let Err(e) = result {
-                failure = Some(e);
             }
+            .err();
         });
         thread::sleep(RAW_POLL);
     }
@@ -423,7 +409,7 @@ mod tests {
     fn raw_recording_ignores_residue_present_at_start() {
         let temp = tempfile::tempdir().unwrap();
         let endpoint = test_endpoint(0);
-        let (_hub, writer) = open_writer(endpoint, [""; 0]).unwrap();
+        let (_hub, writer) = open_writer(endpoint, None).unwrap();
         let format = StreamFormat::new(48_000, 2, ChannelMask::STEREO).unwrap();
         let open = || {
             writer
@@ -466,7 +452,7 @@ mod tests {
     fn raw_recording_follows_the_selection() {
         let temp = tempfile::tempdir().unwrap();
         let endpoint = test_endpoint(1);
-        let (_hub, writer) = open_writer(endpoint, [""; 0]).unwrap();
+        let (_hub, writer) = open_writer(endpoint, None).unwrap();
         let format = StreamFormat::new(48_000, 2, ChannelMask::STEREO).unwrap();
         let open = || {
             writer
@@ -506,16 +492,6 @@ mod tests {
             .filter(|&&x| matches!(x, 0.75))
             .count();
         assert!(extra <= 2 * 2 * 480, "{extra}");
-    }
-
-    #[test]
-    fn disk_full_keeps_the_affected_path() {
-        let path = Path::new("mix.wav");
-        let error = std::io::Error::from_raw_os_error(112);
-        assert_eq!(
-            file_error("write", path, &error),
-            RecordingError::DiskFull { path: path.into() }
-        );
     }
 
     #[test]

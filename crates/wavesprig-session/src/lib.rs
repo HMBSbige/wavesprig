@@ -8,9 +8,8 @@ mod scope;
 mod status;
 mod watch;
 
-use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -33,7 +32,7 @@ pub use wavesprig_capture::{
     AudioBlock, EngineStatus, FailureCode, HubState, Selection, SourceError, StreamState,
     StreamStatus, receiving,
 };
-use wavesprig_capture::{MixConfig, MixGains, SharedGain};
+use wavesprig_capture::{MixConfig, MixGains};
 pub use wavesprig_identify::{Attribution, Candidates, ConfirmedBy, Status as AttributionStatus};
 
 use capture::CaptureReport;
@@ -75,7 +74,6 @@ pub enum StartError {
     Os(PortError),
 }
 
-// 未配置的前置声道折叠系数沿用引擎默认值。
 fn mix_config(route: &RouteSettings) -> MixConfig {
     MixConfig {
         layout: route.output_layout,
@@ -83,7 +81,6 @@ fn mix_config(route: &RouteSettings) -> MixConfig {
             center: db_to_gain(route.center_gain_db),
             surround: db_to_gain(route.surround_gain_db),
             lfe: route.lfe_gain_db.map_or(0.0, db_to_gain),
-            ..MixGains::default()
         },
         output_gain: db_to_gain(route.output_gain_db),
         limiter: route.limiter.enabled,
@@ -98,48 +95,15 @@ struct Target {
     mix: MixConfig,
 }
 
-/// 多次投递只保留最新值，取件方不能等待写入。
-struct Mailbox<T> {
-    slot: Mutex<Option<T>>,
-    ready: AtomicBool,
-}
-
-impl<T> Default for Mailbox<T> {
-    fn default() -> Self {
-        Self {
-            slot: Mutex::new(None),
-            ready: AtomicBool::new(false),
-        }
-    }
-}
-
-impl<T> Mailbox<T> {
-    fn post(&self, value: T) {
-        *lock(&self.slot) = Some(value);
-        self.ready.store(true, Ordering::Release);
-    }
-
-    fn take(&self) -> Option<T> {
-        if !self.ready.swap(false, Ordering::Acquire) {
-            return None;
-        }
-        if let Ok(mut slot) = self.slot.try_lock() {
-            slot.take()
-        } else {
-            self.ready.store(true, Ordering::Release);
-            None
-        }
-    }
-}
-
 struct Shared {
     sample_rate: u32,
     frequency: QpcFrequency,
     stopping: AtomicBool,
     stop: os::Event,
-    // 控制线程写入，采集线程每次唤醒时同步到引擎。
-    gain: SharedGain,
-    target: Mailbox<Target>,
+    /// 端点增益的 `f32` 位模式，由控制线程写入，采集线程每次唤醒时同步到引擎。
+    gain: AtomicU32,
+    /// 待采集线程取走的最新目标。
+    target: Mutex<Option<Target>>,
     scope: Arc<Scope>,
     /// 最近一次 [`Session::set_scope`] 的代次，启动时为 0。
     requested: AtomicU64,
@@ -165,7 +129,7 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 pub struct Session {
     shared: Arc<Shared>,
     control_tx: Sender<Message>,
-    threads: [Option<JoinHandle<()>>; 2],
+    threads: Vec<JoinHandle<()>>,
 }
 
 impl Session {
@@ -198,23 +162,23 @@ impl Session {
             frequency: qpc_frequency(),
             stopping: AtomicBool::new(false),
             stop: os::Event::new().map_err(|e| StartError::Os(port_error("create event", &e)))?,
-            gain: SharedGain::default(),
-            target: Mailbox::default(),
+            gain: AtomicU32::new(1.0_f32.to_bits()),
+            target: Mutex::default(),
             scope: Scope::new(&config.scope),
             requested: AtomicU64::new(0),
             heartbeat: AtomicU64::new(0),
-            capture: Mutex::new(Arc::new(CaptureReport::new())),
+            capture: Mutex::default(),
             control: Mutex::new(ControlReport::new(route)),
         });
         let (control_tx, control_rx) = mpsc::channel();
         let mut session = Self {
             shared: Arc::clone(&shared),
             control_tx: control_tx.clone(),
-            threads: [None, None],
+            threads: Vec::new(),
         };
         // 失败时 session 的 Drop 会停止已启动的线程。
         let spawn_error = |e| StartError::Os(io_error("spawn thread", &e));
-        session.threads[0] = Some(
+        session.threads.push(
             thread::Builder::new()
                 .name("wavesprig-session-control".into())
                 .spawn({
@@ -224,7 +188,7 @@ impl Session {
                 })
                 .map_err(spawn_error)?,
         );
-        session.threads[1] = Some(
+        session.threads.push(
             thread::Builder::new()
                 .name("wavesprig-session-capture".into())
                 .spawn(move || {
@@ -256,24 +220,20 @@ impl Session {
     pub fn status(&self) -> SessionStatus {
         status::assemble(&self.shared)
     }
+}
 
-    fn shutdown(&mut self) {
+impl Drop for Session {
+    fn drop(&mut self) {
         self.shared.stopping.store(true, Ordering::Release);
         self.shared.stop.set();
         let _ = self.control_tx.send(Message::Stop);
         let current = thread::current().id();
-        for handle in self.threads.iter_mut().filter_map(Option::take) {
+        for handle in self.threads.drain(..) {
             // sink 内释放会话时，采集线程从 sink 返回后自行退出。
             if handle.thread().id() != current {
                 let _ = handle.join();
             }
         }
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        let _ = panic::catch_unwind(AssertUnwindSafe(|| self.shutdown()));
     }
 }
 

@@ -1,7 +1,6 @@
 //! 只试听选中的一条流，以 RAW 模式送回同一端点。
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use wavesprig_core::{EndpointId, StreamKey};
 use wavesprig_deploy::ports::PortError;
@@ -34,11 +33,7 @@ pub(crate) enum PreviewError {
     Failed(PortError),
 }
 
-pub(crate) fn system_preview() -> Arc<dyn PreviewPort> {
-    Arc::new(SystemPreview)
-}
-
-struct SystemPreview;
+pub(crate) struct SystemPreview;
 
 impl PreviewPort for SystemPreview {
     fn supports_raw(&self, endpoint: EndpointId) -> Result<bool, PortError> {
@@ -71,9 +66,7 @@ impl PreviewPort for SystemPreview {
                 },
             },
             move |block| {
-                let mut stereo = vec![0.0; block.frames * block.channels()];
-                block.write_interleaved(&mut stereo);
-                feed.push(stereo);
+                feed.push(block.interleaved());
                 Ok(())
             },
         )

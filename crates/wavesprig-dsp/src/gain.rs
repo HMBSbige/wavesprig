@@ -36,9 +36,6 @@ impl SmoothedGain {
     }
 
     pub fn apply(&mut self, block: &mut [f32], frames: usize) {
-        if frames == 0 {
-            return;
-        }
         let ramped = self.remaining.min(frames);
         let gain_at = |elapsed: usize| {
             if elapsed >= self.remaining {
@@ -50,10 +47,10 @@ impl SmoothedGain {
         for channel in block.chunks_exact_mut(frames) {
             let (ramp, steady) = channel.split_at_mut(ramped);
             for (j, x) in ramp.iter_mut().enumerate() {
-                *x = finite_or_zero(*x) * gain_at(j + 1);
+                *x *= gain_at(j + 1);
             }
             for x in steady {
-                *x = finite_or_zero(*x) * self.target;
+                *x *= self.target;
             }
         }
         self.current = gain_at(ramped);
@@ -112,14 +109,10 @@ mod tests {
     }
 
     #[test]
-    fn non_finite_samples_and_targets_are_silence() {
+    fn non_finite_gain_is_silence() {
         let mut gain = SmoothedGain::new(f32::NAN, 4);
         let mut sample = [1.0];
         gain.apply(&mut sample, 1);
         assert_eq!(sample, [0.0]);
-        gain = SmoothedGain::new(1.0, 4);
-        let mut block = [f32::INFINITY, f32::NAN, 0.5];
-        gain.apply(&mut block, 3);
-        assert_eq!(block, [0.0, 0.0, 0.5]);
     }
 }

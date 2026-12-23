@@ -25,13 +25,16 @@ pub(crate) const READ_ACCESS: u32 = 0x5;
 /// 受保护、不继承的 DACL，SID 必须是规范字符串。
 pub(crate) struct Dacl {
     pub full: Vec<String>,
-    pub read: Vec<String>,
+    pub read: Option<String>,
 }
 
 impl Dacl {
     pub(crate) fn descriptor(&self) -> Result<Owned<HLOCAL>> {
         let mut sddl = String::from("D:P");
-        for (sids, access) in [(&self.full, FULL_ACCESS), (&self.read, READ_ACCESS)] {
+        for (sids, access) in [
+            (self.full.as_slice(), FULL_ACCESS),
+            (self.read.as_slice(), READ_ACCESS),
+        ] {
             for sid in sids {
                 let _ = write!(sddl, "(A;;{access:#x};;;{sid})");
             }

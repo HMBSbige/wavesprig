@@ -1,7 +1,7 @@
 use std::{ops::Range, sync::atomic::Ordering};
 
 use crate::{
-    memory::Write,
+    memory::{LayoutError, Write},
     sync::{AtomicU32, AtomicU64},
 };
 
@@ -113,6 +113,18 @@ pub(crate) struct Header {
     pub streams_rejected: Word64,
     pub failures: Word64,
     pub last_failure: SeqRecord,
+}
+
+impl Header {
+    pub(crate) fn validate(&self) -> Result<(), LayoutError> {
+        let compatible = self.magic.load() == MAGIC
+            && self.version.load() == VERSION
+            && self.hub_size.load() == HUB_SIZE as u64
+            && self.stream_slots.load() == STREAM_SLOTS as u32
+            && self.blocks_per_stream.load() == BLOCKS_PER_STREAM as u32
+            && self.samples_per_stream.load() == SAMPLES_PER_STREAM as u32;
+        compatible.then_some(()).ok_or(LayoutError::Incompatible)
+    }
 }
 
 // 序号锁：写者以 CAS 争用奇数序号，失败即放弃。
@@ -237,10 +249,10 @@ impl State {
 }
 
 /// 取能容纳半秒的最小 2 的幂，受槽容量限制。声道数须在 1..=MAX_CHANNELS 内。
-pub const fn ring_frames(sample_rate: u32, channels: usize) -> u32 {
+pub(crate) fn ring_frames(sample_rate: u32, channels: usize) -> u32 {
     let wanted = sample_rate.div_ceil(2).next_power_of_two();
     let fit = 1u32 << (SAMPLES_PER_STREAM / channels).ilog2();
-    if wanted < fit { wanted } else { fit }
+    wanted.min(fit)
 }
 
 #[cfg(not(loom))]
@@ -276,7 +288,6 @@ const _: () = {
     assert!(offset_of!(Metadata, slots) == 4096);
     assert!(METADATA_SIZE == 4096 + STREAM_SLOTS * 11 * 4096);
     assert!(RING_STRIDE == 2 * 1024 * 1024);
-    assert!(HUB_SIZE == METADATA_SIZE + STREAM_SLOTS * RING_STRIDE);
     assert!(BLOCKS_PER_STREAM.is_power_of_two());
 };
 

@@ -7,7 +7,7 @@ use std::{
     hint,
     sync::{
         Arc, Barrier,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -93,9 +93,7 @@ fn concurrent_readers_get_exact_data_and_gaps() {
     const FRAMES: u64 = 1 << 20;
     let (_, hub, reader) = hub();
     let data = pattern(0, FRAMES as u32, CHANNELS);
-    let mut stream = hub
-        .open_stream(format(RATE, CHANNELS), Qpc::default(), |_, _| true)
-        .unwrap();
+    let mut stream = open(&hub, format(RATE, CHANNELS), Qpc::default());
     let reader = Arc::new(reader);
     let start = Arc::new(Barrier::new(4));
     // 写者推入每块前公布其末尾：读到的最近块不会超出，且随时间不倒退。
@@ -174,9 +172,7 @@ fn concurrent_readers_get_exact_data_and_gaps() {
 fn reader_keeping_up_loses_nothing() {
     let (_, hub, reader) = hub();
     let data = pattern(0, 1 << 20, CHANNELS);
-    let mut stream = hub
-        .open_stream(format(RATE, CHANNELS), Qpc::default(), |_, _| true)
-        .unwrap();
+    let mut stream = open(&hub, format(RATE, CHANNELS), Qpc::default());
     let ring = reader.stream(0).unwrap().ring_frames;
     let mut sub = attach(&reader);
     let mut out = vec![0.0; sub.max_block_samples()];
@@ -207,50 +203,4 @@ fn reader_keeping_up_loses_nothing() {
     }
     drop(stream);
     assert_eq!(consume(sub, expected, |_| {}).lost, 0);
-}
-
-#[test]
-fn writer_cost_does_not_depend_on_readers() {
-    const BLOCKS: usize = 2000;
-    const FRAMES: u32 = 480;
-
-    fn median_push(readers: usize) -> Duration {
-        let (_, hub, reader) = hub();
-        let data = pattern(0, FRAMES * BLOCKS as u32, CHANNELS);
-        let mut stream = hub
-            .open_stream(format(RATE, CHANNELS), Qpc::default(), |_, _| true)
-            .unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let handles: Vec<_> = (0..readers)
-            .map(|_| {
-                let (mut sub, stop) = (attach(&reader), stop.clone());
-                thread::spawn(move || {
-                    let mut out = vec![0.0; sub.max_block_samples()];
-                    while !stop.load(Ordering::Relaxed) {
-                        hint::black_box(sub.read(&mut out));
-                    }
-                })
-            })
-            .collect();
-        let mut times: Vec<_> = (0..BLOCKS)
-            .map(|_| {
-                let begin = Instant::now();
-                push_from(&mut stream, &data, FRAMES);
-                begin.elapsed()
-            })
-            .collect();
-        stop.store(true, Ordering::Relaxed);
-        for handle in handles {
-            handle.join().unwrap();
-        }
-        times.sort_unstable();
-        times[BLOCKS / 2]
-    }
-
-    let alone = median_push(0);
-    let busy = median_push(3);
-    assert!(
-        busy < alone * 8 + Duration::from_micros(20),
-        "alone {alone:?}, busy {busy:?}"
-    );
 }

@@ -1,6 +1,7 @@
 //! 设置的编辑模型：编辑即时作用于监测会话，保存时原子写入；损坏的文件原样保留，由用户决定是否重置。
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -75,11 +76,12 @@ impl SettingsModel {
     }
 
     /// 文件无法读取时拒绝保存，以免覆盖它；须先 [`Self::reset`]。
-    pub(crate) fn save(&mut self) -> Result<(), SettingsProblem> {
-        if let Some(problem @ (SettingsProblem::Corrupt(_) | SettingsProblem::Unreadable(_))) =
-            &self.problem
-        {
-            return Err(problem.clone());
+    pub(crate) fn save(&mut self) {
+        if matches!(
+            self.problem,
+            Some(SettingsProblem::Corrupt(_) | SettingsProblem::Unreadable(_))
+        ) {
+            return;
         }
         match self.current.save(self.path()) {
             Ok(()) => {
@@ -88,13 +90,8 @@ impl SettingsModel {
                 self.changed_on_disk = false;
                 // 以刚写入的文件为基准，不把自己的保存当作外部修改。
                 self.watcher = SettingsWatcher::new(self.path());
-                Ok(())
             }
-            Err(e) => {
-                let problem = SettingsProblem::SaveFailed(e.to_string());
-                self.problem = Some(problem.clone());
-                Err(problem)
-            }
+            Err(e) => self.problem = Some(SettingsProblem::SaveFailed(e.to_string())),
         }
     }
 
@@ -107,28 +104,23 @@ impl SettingsModel {
         self.apply(loaded);
     }
 
-    pub(crate) fn reset(&mut self) -> Result<Option<PathBuf>, SettingsProblem> {
-        let path = self.path().to_owned();
-        let backup = path.exists().then(|| {
-            let stamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            path.with_file_name(format!("settings.bad-{stamp}.json"))
-        });
-        if let Some(backup) = &backup {
-            fs::rename(&path, backup).map_err(|e| {
-                // 原文件还没有备份，仍须拒绝保存。
-                let problem = SettingsProblem::Unreadable(
-                    io_error(format!("back up {}", path.display()), &e).to_string(),
-                );
-                self.problem = Some(problem.clone());
-                problem
-            })?;
+    pub(crate) fn reset(&mut self) {
+        let path = self.path();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let backup = path.with_file_name(format!("settings.bad-{stamp}.json"));
+        if let Err(e) = fs::rename(path, backup)
+            && e.kind() != ErrorKind::NotFound
+        {
+            // 原文件还没有备份，仍须拒绝保存。
+            let error = io_error(format_args!("back up {}", path.display()), &e);
+            self.problem = Some(SettingsProblem::Unreadable(error.to_string()));
+            return;
         }
         self.problem = None;
         self.current = Settings::default();
-        self.save()?;
-        Ok(backup)
+        self.save();
     }
 
     /// 外部修改也可能只改变冲突或错误提示，仍须发布快照。
@@ -176,7 +168,7 @@ mod tests {
         assert_eq!(route.latency_ms, 500);
         assert!(model.dirty());
         assert!(!path.exists(), "editing must not write the file");
-        model.save().unwrap();
+        model.save();
         assert!(!model.dirty());
         assert_eq!(Settings::load(&path).unwrap().route(EP), route);
         assert!(!model.poll(), "our own save is not an external change");
@@ -233,7 +225,7 @@ mod tests {
             Some(SettingsProblem::Corrupt(_))
         ));
         model.edit(EP, RouteSettings::default());
-        assert!(model.save().is_err());
+        model.save();
         assert_eq!(fs::read(&path).unwrap(), b"{ broken");
 
         // 被其他程序占用时无法备份；占用解除后仍不能直接保存。
@@ -242,13 +234,18 @@ mod tests {
             .share_mode(1)
             .open(&path)
             .unwrap();
-        assert!(model.reset().is_err());
+        model.reset();
         drop(held);
-        assert!(model.save().is_err());
+        model.save();
         assert_eq!(fs::read(&path).unwrap(), b"{ broken");
 
-        let backup = model.reset().unwrap().unwrap();
-        assert_eq!(fs::read(&backup).unwrap(), b"{ broken");
+        model.reset();
+        let backup = fs::read_dir(&temp)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|p| p.to_string_lossy().contains("settings.bad-"))
+            .unwrap();
+        assert_eq!(fs::read(backup).unwrap(), b"{ broken");
         assert_eq!(Settings::load(&path).unwrap(), Settings::default());
         assert_eq!(model.view().problem, None);
         assert!(!model.dirty());

@@ -1,6 +1,7 @@
-//! COM 对象在控制线程的 MTA 中创建和释放，系统通知回调只投递消息。
+//! COM 对象在控制线程上创建和释放，MTA 由 [`Endpoints`] 保持；系统通知回调只投递消息。
 
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -15,7 +16,6 @@ use wavesprig_win::{
     port_error,
 };
 
-use crate::os::ComApartment;
 use crate::scope::CaptureScope;
 use crate::status::VolumeStatus;
 use crate::watch::{Observer, Registry, Subscriber};
@@ -72,7 +72,6 @@ pub(crate) fn run(
     rx: &Receiver<Message>,
     tx: Sender<Message>,
 ) {
-    let _com = ComApartment::multithreaded();
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut control = Control::new(shared, registry, config, tx);
         control.start();
@@ -313,7 +312,7 @@ impl<'a> Control<'a> {
             mix: mix_config(&route),
         };
         if self.sent != Some(target) {
-            self.shared.target.post(target);
+            *lock(&self.shared.target) = Some(target);
             self.sent = Some(target);
         }
         self.apply_gain();
@@ -393,7 +392,7 @@ impl<'a> Control<'a> {
     fn apply_gain(&mut self) {
         let gain = follow_gain(self.follow(), self.report.volume.level);
         self.report.volume.gain = gain;
-        self.shared.gain.set(gain);
+        self.shared.gain.store(gain.to_bits(), Ordering::Relaxed);
     }
 
     fn refresh_deployed(&mut self) {

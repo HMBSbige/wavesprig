@@ -90,9 +90,6 @@ impl Interpolator {
         output: PlanarMut<'_>,
         frames: usize,
     ) {
-        if frames == 0 || input.channels == 0 {
-            return;
-        }
         let PlanarMut { data, stride } = output;
         assert!(frames <= planar_capacity(data.len(), input.channels, stride));
         let kernel = &self.kernel;
@@ -186,64 +183,22 @@ fn bessel_i0(x: f64) -> f64 {
 mod tests {
     use super::*;
 
-    /// 最小二乘拟合 `a·sin + b·cos + c` 后的（幅度，残差相对拟合信号的 dB）。
-    fn fit(y: &[f32], w: f64) -> (f64, f64) {
-        let mut m = [[0.0_f64; 3]; 3];
-        let mut v = [0.0_f64; 3];
-        let basis = |j: usize| [(w * j as f64).sin(), (w * j as f64).cos(), 1.0];
-        for (j, &s) in y.iter().enumerate() {
-            let b = basis(j);
-            for r in 0..3 {
-                for c in 0..3 {
-                    m[r][c] += b[r] * b[c];
-                }
-                v[r] += b[r] * f64::from(s);
-            }
-        }
-        let det = |m: &[[f64; 3]; 3]| {
-            m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-                - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-                + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
-        };
-        let d = det(&m);
-        let sol: [f64; 3] = std::array::from_fn(|k| {
-            let mut mk = m;
-            for r in 0..3 {
-                mk[r][k] = v[r];
-            }
-            det(&mk) / d
-        });
-        let (mut err, mut sig) = (0.0, 0.0);
-        for (j, &s) in y.iter().enumerate() {
-            let b = basis(j);
-            let model = sol[0] * b[0] + sol[1] * b[1] + sol[2];
-            err += (f64::from(s) - model).powi(2);
-            sig += model * model;
-        }
-        (sol[0].hypot(sol[1]), 10.0 * (err / sig).log10())
-    }
-
-    /// 以 `ppm` 偏离标称比率重采样 `tone` Hz 正弦，返回（增益 dB，THD+N dB）。
-    fn measure(input_rate: u32, output_rate: u32, ppm: f64, tone: f64) -> (f64, f64) {
-        let kernel = Arc::new(SincKernel::new(input_rate, output_rate));
-        let half = kernel.half_len();
-        let mut interpolator = Interpolator::new(kernel);
-        let amplitude = 0.5;
-        let w_in = 2.0 * PI * tone / f64::from(input_rate);
-        let len = 120_000;
-        let input: Vec<f32> = (0..len)
-            .map(|k| (amplitude * (w_in * k as f64).sin()) as f32)
-            .collect();
-        let step = f64::from(input_rate) / f64::from(output_rate) * (1.0 + ppm * 1e-6);
-        let frames = 9600;
-        let mut output = vec![0.0; frames];
-        interpolator.render(
+    fn render(
+        kernel: SincKernel,
+        input: &[f32],
+        channels: usize,
+        start: f64,
+        step: f64,
+        frames: usize,
+    ) -> Vec<f32> {
+        let mut output = vec![0.0; frames * channels];
+        Interpolator::new(Arc::new(kernel)).render(
             Planar {
-                data: &input,
-                stride: len,
-                channels: 1,
+                data: input,
+                stride: input.len() / channels,
+                channels,
             },
-            half as f64 + 1234.567,
+            start,
             step,
             PlanarMut {
                 data: &mut output,
@@ -251,6 +206,44 @@ mod tests {
             },
             frames,
         );
+        output
+    }
+
+    /// 最小二乘拟合 `a·sin + b·cos` 后的（幅度，残差相对拟合信号的 dB）。
+    fn fit(y: &[f32], w: f64) -> (f64, f64) {
+        let (mut ss, mut sc, mut cc, mut sy, mut cy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for (j, &y) in y.iter().enumerate() {
+            let (s, c) = (w * j as f64).sin_cos();
+            let y = f64::from(y);
+            ss += s * s;
+            sc += s * c;
+            cc += c * c;
+            sy += s * y;
+            cy += c * y;
+        }
+        let det = ss * cc - sc * sc;
+        let (a, b) = ((sy * cc - cy * sc) / det, (cy * ss - sy * sc) / det);
+        let (mut err, mut sig) = (0.0, 0.0);
+        for (j, &y) in y.iter().enumerate() {
+            let (s, c) = (w * j as f64).sin_cos();
+            let model = a * s + b * c;
+            err += (f64::from(y) - model).powi(2);
+            sig += model * model;
+        }
+        (a.hypot(b), 10.0 * (err / sig).log10())
+    }
+
+    /// 以 `ppm` 偏离标称比率重采样 `tone` Hz 正弦，返回（增益 dB，THD+N dB）。
+    fn measure(input_rate: u32, output_rate: u32, ppm: f64, tone: f64) -> (f64, f64) {
+        let kernel = SincKernel::new(input_rate, output_rate);
+        let start = kernel.half_len() as f64 + 1234.567;
+        let amplitude = 0.5;
+        let w_in = 2.0 * PI * tone / f64::from(input_rate);
+        let input: Vec<f32> = (0..120_000)
+            .map(|k| (amplitude * (w_in * f64::from(k)).sin()) as f32)
+            .collect();
+        let step = f64::from(input_rate) / f64::from(output_rate) * (1.0 + ppm * 1e-6);
+        let output = render(kernel, &input, 1, start, step, 9600);
         let (a, thdn) = fit(&output, w_in * step);
         (20.0 * (a / amplitude).log10(), thdn)
     }
@@ -286,83 +279,41 @@ mod tests {
     #[test]
     fn rejects_out_of_band_input_when_downsampling() {
         // 96 kHz 中的 30 kHz 会混叠到 48 kHz 输出的 18 kHz。
-        let kernel = Arc::new(SincKernel::new(96_000, 48_000));
-        let half = kernel.half_len();
-        let mut interpolator = Interpolator::new(kernel);
+        let kernel = SincKernel::new(96_000, 48_000);
+        let start = kernel.half_len() as f64 + 0.25;
         let input: Vec<f32> = (0..40_000)
             .map(|k| (2.0 * PI * 30_000.0 * f64::from(k) / 96_000.0).sin() as f32)
             .collect();
-        let mut output = vec![0.0; 4800];
-        interpolator.render(
-            Planar {
-                data: &input,
-                stride: input.len(),
-                channels: 1,
-            },
-            half as f64 + 0.25,
-            2.000_1,
-            PlanarMut {
-                data: &mut output,
-                stride: 4800,
-            },
-            4800,
-        );
+        let output = render(kernel, &input, 1, start, 2.000_1, 4800);
         let peak = output.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
         assert!(peak < 1e-6, "{peak}");
     }
 
     #[test]
     fn unit_step_on_integer_positions_is_bit_exact_copy() {
-        let kernel = Arc::new(SincKernel::new(48_000, 48_000));
-        let half = kernel.half_len();
-        let mut interpolator = Interpolator::new(kernel);
+        let kernel = SincKernel::new(48_000, 48_000);
+        let first = kernel.half_len() + 10;
         let input: Vec<f32> = (0..1000)
             .map(|k| ((k * 7919) % 1000) as f32 / 1000.0 - 0.5)
             .collect();
-        let mut output = vec![0.0; 2 * 100];
-        interpolator.render(
-            Planar {
-                data: &input,
-                stride: 500,
-                channels: 2,
-            },
-            half as f64 + 10.0,
-            1.0,
-            PlanarMut {
-                data: &mut output,
-                stride: 100,
-            },
-            100,
-        );
+        let output = render(kernel, &input, 2, first as f64, 1.0, 100);
         for j in 0..100 {
-            assert_eq!(output[j].to_bits(), input[half + 10 + j].to_bits());
-            assert_eq!(
-                output[100 + j].to_bits(),
-                input[500 + half + 10 + j].to_bits()
-            );
+            assert_eq!(output[j].to_bits(), input[first + j].to_bits());
+            assert_eq!(output[100 + j].to_bits(), input[500 + first + j].to_bits());
         }
     }
 
     #[test]
     fn render_with_no_extra_padding() {
-        let kernel = Arc::new(SincKernel::new(44_100, 48_000));
+        let kernel = SincKernel::new(44_100, 48_000);
         let half = kernel.half_len();
-        let mut interpolator = Interpolator::new(kernel);
         let len = 2 * half + (0.75_f64 + 479.0 * 0.918_75).floor() as usize;
-        let input = vec![0.25; len];
-        let mut output = vec![0.0; 480];
-        interpolator.render(
-            Planar {
-                data: &input,
-                stride: len,
-                channels: 1,
-            },
+        let output = render(
+            kernel,
+            &vec![0.25; len],
+            1,
             half as f64 - 0.25,
             0.918_75,
-            PlanarMut {
-                data: &mut output,
-                stride: 480,
-            },
             480,
         );
         assert!(output.iter().all(|&x| (x - 0.25).abs() < 1e-6));

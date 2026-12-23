@@ -269,27 +269,18 @@ impl Device {
         if self.stop.is_some_and(|s| self.pos >= s) {
             return None;
         }
-        if let Some((at, pause)) = self.pause
-            && self.pos >= at
-        {
+        if let Some((_, pause)) = self.pause.take_if(|(at, _)| self.pos >= *at) {
             self.origin += pause;
-            self.pause = None;
             self.prefill = 3;
         }
-        if let Some((at, lost)) = self.overrun_at
-            && self.pos >= at
-        {
+        if let Some((_, lost)) = self.overrun_at.take_if(|(at, _)| self.pos >= *at) {
             self.pos += lost;
             self.pending_overrun = Some(lost);
-            self.overrun_at = None;
         }
-        let stall = match self.stall_at {
-            Some((at, extra)) if self.pos >= at => {
-                self.stall_at = None;
-                extra
-            }
-            _ => 0.0,
-        };
+        let stall = self
+            .stall_at
+            .take_if(|(at, _)| self.pos >= *at)
+            .map_or(0.0, |(_, extra)| extra);
         let ideal = if self.prefill > 0 {
             self.ideal(self.pos + u64::from(self.period * (self.prefill - 1)))
         } else {
@@ -387,45 +378,28 @@ impl Recording {
     }
 }
 
-/// 拟合正弦和直流分量，返回幅度、相位与相对残差（dB）。
+/// 最小二乘拟合正弦，返回幅度、相位与相对残差（dB）。
 fn fit(y: &[f32], w: f64) -> (f64, f64, f64) {
-    let mut m = [[0.0_f64; 3]; 3];
-    let mut v = [0.0_f64; 3];
-    let basis = |j: usize| [(w * j as f64).sin(), (w * j as f64).cos(), 1.0];
-    for (j, &s) in y.iter().enumerate() {
-        let b = basis(j);
-        for r in 0..3 {
-            for c in 0..3 {
-                m[r][c] += b[r] * b[c];
-            }
-            v[r] += b[r] * f64::from(s);
-        }
+    let (mut ss, mut sc, mut cc, mut sy, mut cy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for (j, &y) in y.iter().enumerate() {
+        let (s, c) = (w * j as f64).sin_cos();
+        let y = f64::from(y);
+        ss += s * s;
+        sc += s * c;
+        cc += c * c;
+        sy += s * y;
+        cy += c * y;
     }
-    let det = |m: &[[f64; 3]; 3]| {
-        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
-    };
-    let d = det(&m);
-    let sol: [f64; 3] = std::array::from_fn(|k| {
-        let mut mk = m;
-        for r in 0..3 {
-            mk[r][k] = v[r];
-        }
-        det(&mk) / d
-    });
+    let det = ss * cc - sc * sc;
+    let (a, b) = ((sy * cc - cy * sc) / det, (cy * ss - sy * sc) / det);
     let (mut err, mut sig) = (0.0, 0.0);
-    for (j, &s) in y.iter().enumerate() {
-        let b = basis(j);
-        let model = sol[0] * b[0] + sol[1] * b[1] + sol[2];
-        err += (f64::from(s) - model).powi(2);
+    for (j, &y) in y.iter().enumerate() {
+        let (s, c) = (w * j as f64).sin_cos();
+        let model = a * s + b * c;
+        err += (f64::from(y) - model).powi(2);
         sig += model * model;
     }
-    (
-        sol[0].hypot(sol[1]),
-        sol[1].atan2(sol[0]),
-        10.0 * (err / sig).log10(),
-    )
+    (a.hypot(b), b.atan2(a), 10.0 * (err / sig).log10())
 }
 
 /// 相对理想时刻的误差（微秒，正值为晚）、幅度和 THD+N。
@@ -457,8 +431,8 @@ struct Sim {
 impl Sim {
     fn new(mix: MixConfig) -> Self {
         let hub = Rc::new(RefCell::new(Hub::live()));
-        let config = EngineConfig::new(FREQUENCY);
-        let engine = Engine::new(FakeSource(Rc::clone(&hub)), config, mix, Selection::All);
+        let source = FakeSource(Rc::clone(&hub));
+        let engine = Engine::new(source, FREQUENCY, 48_000, mix, Selection::All);
         Self {
             hub,
             engine,
@@ -566,25 +540,6 @@ fn silence_without_hub_keeps_strict_timeline_and_paces_retries() {
     assert_eq!(sim.hub.borrow().opens, 4);
 }
 
-fn worst_timing(
-    rec: &Recording,
-    ch: usize,
-    device: &Device,
-    freq: f64,
-    from: f64,
-    to: f64,
-    every: f64,
-) -> (f64, f64) {
-    let mut worst = (0.0_f64, f64::NEG_INFINITY);
-    let mut t = from;
-    while t + 0.1 <= to {
-        let (err, _, thdn) = timing(rec, ch, rec.range(T0 + t * FREQ as f64, 0.1), device, freq);
-        worst = (worst.0.max(err.abs()), worst.1.max(thdn));
-        t += every;
-    }
-    worst
-}
-
 fn status_of(sim: &Sim) -> StreamStatus {
     sim.engine
         .status()
@@ -605,8 +560,8 @@ fn record_device(device: Device, until: f64) -> (Recording, Device, StreamStatus
 
 fn max_step(samples: &[f32]) -> f32 {
     samples
-        .windows(2)
-        .map(|w| (w[1] - w[0]).abs())
+        .array_windows()
+        .map(|[a, b]| (b - a).abs())
         .fold(0.0, f32::max)
 }
 
@@ -675,12 +630,16 @@ fn timing_stays_locked_with_drift_jitter_and_prefill() {
             );
             assert!((amp - 0.5).abs() < 2e-3, "t = {t}: {amp}");
         }
-        let (from, to, every) = window;
-        let (err, thdn) = worst_timing(&rec, 0, &device, 1000.0, from, to, every);
-        assert!(
-            err < max_error && thdn < max_thdn,
-            "{ppm} ppm: {err} us, {thdn} dB"
-        );
+        let (mut t, to, every) = window;
+        while t + 0.1 <= to {
+            let range = rec.range(T0 + t * FREQ as f64, 0.1);
+            let (err, _, thdn) = timing(&rec, 0, range, &device, 1000.0);
+            assert!(
+                err.abs() < max_error && thdn < max_thdn,
+                "{ppm} ppm, t = {t}: {err} us, {thdn} dB"
+            );
+            t += every;
+        }
     }
 }
 
@@ -865,15 +824,11 @@ fn hub_loss_and_host_restart_are_recovered() {
     }
     sim.record(2.0, &mut rec);
     let status = sim.engine.status();
-    assert!(
-        matches!(
-            status.hub,
-            HubState::WaitingForHub {
-                reason: SourceError::Missing,
-                ..
-            }
-        ),
-        "{status:?}"
+    assert_eq!(
+        status.hub,
+        HubState::WaitingForHub {
+            reason: SourceError::Missing
+        }
     );
     assert_eq!(status.streams, []);
     let quiet = rec.range(T0 + 1.6 * FREQ as f64, 0.3);
@@ -903,13 +858,12 @@ fn hub_loss_and_host_restart_are_recovered() {
     sim.hub.borrow_mut().host_alive = false;
     sim.record(5.0, &mut rec);
     let status = sim.engine.status();
-    assert!(matches!(
+    assert_eq!(
         status.hub,
         HubState::WaitingForHub {
-            reason: SourceError::HostExited,
-            ..
+            reason: SourceError::HostExited
         }
-    ));
+    );
     assert_eq!(status.streams, []);
 }
 
@@ -1104,59 +1058,32 @@ fn high_rate_and_44k1_sources_are_resampled_cleanly() {
 }
 
 #[test]
-fn eight_channel_downmix_follows_matrix_levels() {
-    let h = std::f64::consts::FRAC_1_SQRT_2;
-    let freqs = [500.0, 700.0, 900.0, 1100.0, 1300.0, 1500.0, 1700.0, 1900.0];
-    let signal = move |pos: u64, data: &mut [f32]| {
-        for (j, frame) in data.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            let t = (pos + j as u64) as f64 / 48_000.0;
-            for (y, f) in frame.iter_mut().zip(freqs) {
-                *y = (0.1 * (TAU * f * t).sin()) as f32;
+fn surround_channels_stay_separate() {
+    let freq = |c: usize| 500.0 + 200.0 * c as f64;
+    let mut sim = Sim::new(MixConfig {
+        layout: OutputLayout::Surround71,
+        ..MixConfig::default()
+    });
+    let index = sim.add(
+        Device::new(0, 48_000, 8, ChannelMask::SURROUND_7_1, 0.0).with_signal(move |pos, data| {
+            for (j, frame) in data.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let t = (pos + j as u64) as f64 / 48_000.0;
+                for (c, y) in frame.iter_mut().enumerate() {
+                    *y = (0.1 * (TAU * freq(c) * t).sin()) as f32;
+                }
             }
-        }
-        true
-    };
-    let expected: [(OutputLayout, &[&[f64]]); 2] = [
-        (
-            OutputLayout::Stereo,
-            &[
-                &[1.0, 0.0, h, 0.0, h, 0.0, h, 0.0],
-                &[0.0, 1.0, h, 0.0, 0.0, h, 0.0, h],
-            ],
-        ),
-        (
-            OutputLayout::Surround51,
-            &[
-                &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                &[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                &[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
-                &[0.0, 0.0, 0.0, 0.0, h, 0.0, 1.0, 0.0],
-                &[0.0, 0.0, 0.0, 0.0, 0.0, h, 0.0, 1.0],
-            ],
-        ),
-    ];
-    for (layout, rows) in expected {
-        let mut sim = Sim::new(MixConfig {
-            layout,
-            limiter: false,
-            ..MixConfig::default()
-        });
-        let index =
-            sim.add(Device::new(0, 48_000, 8, ChannelMask::SURROUND_7_1, 0.0).with_signal(signal));
-        let mut rec = Recording::default();
-        sim.record(1.5, &mut rec);
-        assert_eq!(rec.channels.len(), layout.channels());
-        let range = rec.range(T0 + 1.0 * FREQ as f64, 0.1);
-        for (out, row) in rows.iter().enumerate() {
-            for (input, (&coef, f)) in row.iter().zip(freqs).enumerate() {
-                let (_, amp, _) = timing(&rec, out, range.clone(), &sim.devices[index], f);
-                assert!(
-                    (amp - 0.1 * coef).abs() < 1e-5,
-                    "{layout:?} 输出 {out} ← 输入 {input}: {amp}"
-                );
-            }
-        }
+            true
+        }),
+    );
+    let mut rec = Recording::default();
+    sim.record(1.5, &mut rec);
+    let range = rec.range(T0 + FREQ as f64, 0.1);
+    for c in 0..8 {
+        let (_, amp, thdn) = timing(&rec, c, range.clone(), &sim.devices[index], freq(c));
+        assert!(
+            (amp - 0.1).abs() < 1e-5 && thdn < -100.0,
+            "声道 {c}: {amp}, {thdn} dB"
+        );
     }
 }
 
@@ -1185,7 +1112,7 @@ fn limiter_caps_peaks_and_settings_change_smoothly() {
     let peak = tail.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
     assert!((peak - 0.5).abs() < 1e-3, "{peak}");
 
-    sim.engine.endpoint_gain().set(0.0);
+    sim.engine.set_endpoint_gain(0.0);
     let from = rec.channels[0].len();
     sim.record(2.5, &mut rec);
     assert!(max_step(&rec.channels[0][from..]) < 0.02);

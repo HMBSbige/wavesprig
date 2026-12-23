@@ -20,12 +20,12 @@ use wavesprig_identify::{
 use wavesprig_settings::{Confirmations, ConfirmationsWatcher, Present, SettingsError};
 use wavesprig_shm::{qpc_frequency, qpc_now};
 use wavesprig_win::{Endpoints, SessionScanner, port_error};
-use windows::Win32::Foundation::{RPC_E_DISCONNECTED, WIN32_ERROR};
+use windows::Win32::Foundation::RPC_E_DISCONNECTED;
 use windows::Win32::Media::Audio::{AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING};
 use windows::Win32::System::Rpc::RPC_S_SERVER_UNAVAILABLE;
 
 use crate::capture::{EndpointHub, endpoint_hub};
-use crate::os::{ComApartment, Event, Timer};
+use crate::os::{Event, Timer};
 use crate::{lock, panic_message};
 
 mod peak;
@@ -155,7 +155,7 @@ fn scan_error(context: &str, error: &windows::core::Error) -> ScanError {
         AUDCLNT_E_DEVICE_INVALIDATED,
         AUDCLNT_E_SERVICE_NOT_RUNNING,
         RPC_E_DISCONNECTED,
-        WIN32_ERROR(RPC_S_SERVER_UNAVAILABLE.0.cast_unsigned()).to_hresult(),
+        RPC_S_SERVER_UNAVAILABLE.to_hresult(),
     ]
     .contains(&error.code());
     ScanError {
@@ -243,7 +243,7 @@ impl Observer {
                 .filter(|s| s.open)
                 .map(|s| s.key)
                 .collect();
-            let margin = Qpc::from_nanos(OBSERVED_MARGIN.as_nanos() as u64, qpc_frequency());
+            let margin = Qpc::from_duration(OBSERVED_MARGIN, qpc_frequency());
             let present = Present {
                 host,
                 streams: &live,
@@ -373,7 +373,6 @@ impl State {
 }
 
 fn run(state: &State, wake: &Arc<Event>, connect: &Connect, confirmations: Option<PathBuf>) {
-    let _com = ComApartment::multithreaded();
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
         let timer = Timer::new().map_err(|e| port_error("create timer", &e).to_string())?;
         // 会话通知可能在观察线程退出之后仍到达，所以只持有事件本身。
@@ -423,10 +422,9 @@ struct Worker<'a> {
     last_scan: Option<u64>,
     retry_scan: u64,
     apps: Vec<RunningApp>,
-    scan_error: Option<String>,
-    levels: Vec<SessionId>,
+    scan_error: Option<IdentifyError>,
     file: Option<(ConfirmationsWatcher, HashMap<StreamKey, App>)>,
-    file_error: Option<String>,
+    file_error: Option<IdentifyError>,
     next_file_poll: u64,
 }
 
@@ -458,7 +456,6 @@ impl<'a> Worker<'a> {
             retry_scan: 0,
             apps: Vec::new(),
             scan_error: None,
-            levels: Vec::new(),
             file: confirmations.map(|path| (ConfirmationsWatcher::new(path), HashMap::new())),
             file_error: None,
             next_file_poll: 0,
@@ -469,7 +466,7 @@ impl<'a> Worker<'a> {
     }
 
     fn ticks(&self, d: Duration) -> u64 {
-        Qpc::from_nanos(d.as_nanos() as u64, self.frequency).ticks()
+        Qpc::from_duration(d, self.frequency).ticks()
     }
 
     fn peak_bucket(&self, now: Qpc) -> u64 {
@@ -499,14 +496,15 @@ impl<'a> Worker<'a> {
         let collected = self.collect(now);
         self.publish(now, changed || collected);
         // 启动对照可提前唤醒；到期后至少等 1 ms，避免空转。
-        let wake = [self.identifier.due(), self.scan_wanted()]
+        [self.identifier.due(), self.scan_wanted()]
             .into_iter()
             .flatten()
             .min()
-            .map(|at| at.saturating_sub(qpc_now()).as_nanos(self.frequency));
-        wake.map_or(STEP, |nanos| {
-            Duration::from_nanos(nanos).clamp(Duration::from_millis(1), STEP)
-        })
+            .map_or(STEP, |at| {
+                at.saturating_sub(qpc_now())
+                    .as_duration(self.frequency)
+                    .clamp(Duration::from_millis(1), STEP)
+            })
     }
 
     // 扫描器不可用或尚在退避时，启动对照也不能触发枚举。
@@ -580,12 +578,11 @@ impl<'a> Worker<'a> {
                         .filter(|x| x.is_finite())
                         .fold(0.0_f32, |m, x| m.max(x.abs()))
                 });
-                let nanos = u64::from(header.frames) * 1_000_000_000
-                    / u64::from(stream.format.sample_rate());
+                let rate = stream.format.sample_rate().into();
                 identifier.block(
                     key,
                     header.qpc,
-                    Qpc::from_nanos(nanos, *frequency),
+                    Qpc::from_rate(header.frames.into(), *frequency, rate),
                     header.frame_position,
                     peak,
                 );
@@ -652,7 +649,7 @@ impl<'a> Worker<'a> {
                 );
                 self.file_error = None;
             }
-            Err(e) => self.file_error = Some(e.to_string()),
+            Err(e) => self.file_error = Some(IdentifyError::Confirmations(e.to_string())),
         }
         for (&key, stream) in &mut self.streams {
             if self.file_error.is_none() {
@@ -677,7 +674,7 @@ impl<'a> Worker<'a> {
             self.next_connect = now + self.ticks(RECONNECT);
             match (self.connect)(self.state.endpoint, Arc::clone(&self.waker)) {
                 Ok(sessions) => self.sessions = Some(sessions),
-                Err(e) => self.scan_error = Some(e.detail),
+                Err(e) => self.scan_error = Some(IdentifyError::Sessions(e.detail)),
             }
         }
         let interval = self.ticks(self.scan_interval());
@@ -707,7 +704,7 @@ impl<'a> Worker<'a> {
                 } else {
                     self.retry_scan = now + self.ticks(SCAN_RETRY);
                 }
-                self.scan_error = Some(e.detail);
+                self.scan_error = Some(IdentifyError::Sessions(e.detail));
             }
         }
         // 先交快照再交通知，枚举期间补报的会话才有对应的应用。
@@ -736,10 +733,7 @@ impl<'a> Worker<'a> {
         let Some(sessions) = &self.sessions else {
             return;
         };
-        self.levels.clear();
-        self.levels
-            .extend_from_slice(self.identifier.needs_levels());
-        for &id in &self.levels {
+        for id in self.identifier.needs_levels() {
             if let Some(peak) = sessions.level(id) {
                 self.identifier.session_level(id, qpc_now(), peak);
             }
@@ -765,15 +759,10 @@ impl<'a> Worker<'a> {
     }
 
     fn publish(&self, now: Qpc, changed: bool) {
-        let errors: Vec<_> = self
-            .scan_error
-            .iter()
-            .map(|e| IdentifyError::Sessions(e.clone()))
-            .chain(
-                self.file_error
-                    .iter()
-                    .map(|e| IdentifyError::Confirmations(e.clone())),
-            )
+        let errors: Vec<_> = [&self.scan_error, &self.file_error]
+            .into_iter()
+            .flatten()
+            .cloned()
             .collect();
         let previous = Arc::clone(&lock(&self.state.observation));
         let host = self.raw.host();
@@ -812,10 +801,8 @@ impl<'a> Worker<'a> {
 fn running_apps(snapshot: &Snapshot) -> Vec<RunningApp> {
     let mut apps = BTreeMap::<&App, bool>::new();
     for session in &snapshot.sessions {
-        if let Some(app) = session
-            .app
-            .as_ref()
-            .filter(|_| session.state != SessionState::Expired)
+        if session.state != SessionState::Expired
+            && let Some(app) = &session.app
         {
             *apps.entry(app).or_default() |= session.state == SessionState::Active;
         }

@@ -1,5 +1,6 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
@@ -15,15 +16,9 @@ pub(crate) enum FakeHttp {
     Stalled,
 }
 
-impl Http for FakeHttp {
-    fn get(
-        &self,
-        _: &str,
-        _: u64,
-        cancelled: &AtomicBool,
-        receive: &mut dyn FnMut(&[u8]) -> Result<(), PortError>,
-    ) -> Result<(), PortError> {
-        match self {
+impl FakeHttp {
+    pub(crate) fn into_port(self) -> Arc<Http> {
+        Arc::new(move |_, _, cancelled, receive| match &self {
             Self::Offline => Err(PortError::other("offline")),
             Self::Body(body) => body.chunks(8).try_for_each(receive),
             Self::Stalled => {
@@ -33,7 +28,7 @@ impl Http for FakeHttp {
                 }
                 Err(PortError::other("cancelled"))
             }
-        }
+        })
     }
 }
 

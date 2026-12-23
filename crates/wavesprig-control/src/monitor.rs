@@ -1,6 +1,6 @@
 //! 监测会话合并来源观察与引擎统计，混音与原始录音共享会话的流选择。
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -71,32 +71,23 @@ impl Tap {
         }
         if let Some(tx) = &*lock(&self.mix) {
             let format = StreamFormat::new(block.sample_rate, channels, block.layout.mask())?;
-            let mut samples = vec![0.0; block.frames * channels];
-            block.write_interleaved(&mut samples);
             // 写入线程落后时丢弃，它按帧号补静音并计为缺口。
             let _ = tx.try_send(MixChunk {
                 frame: block.frame,
                 format,
-                samples,
+                samples: block.interleaved(),
             });
         }
         Ok(())
     }
 
     fn take_levels(&self) -> Vec<Level> {
-        let mut meter = lock(&self.meter);
-        let Some(meter) = meter.as_mut() else {
-            return Vec::new();
-        };
-        let mut levels = vec![Level::default(); meter.channels()];
-        meter.take(&mut levels);
-        levels
+        lock(&self.meter).as_mut().map_or_default(LevelMeter::take)
     }
 }
 
 pub(crate) struct Monitor {
     endpoint: EndpointId,
-    /// 原始录音线程经弱引用读取流选择。
     session: Arc<Session>,
     observer: Box<dyn Observe>,
     tap: Arc<Tap>,
@@ -154,14 +145,10 @@ impl Monitor {
         self.observer.confirm(stream, app)
     }
 
-    /// 会话当前的流选择，供原始录音与混音采用同一范围；会话已停止时什么也不选。
+    /// 会话当前的流选择，供原始录音与混音采用同一范围。
     pub(crate) fn selection(&self) -> SelectionSource {
-        let session = Arc::downgrade(&self.session);
-        Arc::new(move || {
-            session
-                .upgrade()
-                .map_or_else(|| Selection::Streams(BTreeSet::new()), |s| s.selection())
-        })
+        let session = Arc::clone(&self.session);
+        Arc::new(move || session.selection())
     }
 
     pub(crate) fn tap_mix(&self) -> Receiver<MixChunk> {
@@ -210,13 +197,13 @@ impl Monitor {
 
 fn link(engine: &EngineStatus) -> LinkState {
     match &engine.hub {
-        HubState::WaitingForHub { reason, .. } => LinkState::WaitingForHub {
+        HubState::WaitingForHub { reason } => LinkState::WaitingForHub {
             reason: reason.clone(),
         },
         HubState::Idle if engine.unselected_receiving > 0 => LinkState::OutOfScope,
         HubState::Idle => LinkState::Idle,
         HubState::Receiving => LinkState::Receiving,
-        HubState::Failed { reason, .. } => LinkState::Failed {
+        HubState::Failed { reason } => LinkState::Failed {
             reason: reason.clone(),
         },
     }
@@ -252,7 +239,7 @@ impl Rows {
         selection: &Selection,
         rule: &CaptureRule,
     ) -> Vec<StreamRow> {
-        let engine_streams = engine.map_or(&[][..], |e| &e.streams);
+        let engine_streams = engine.map_or_default(|e| e.streams.as_slice());
         let observed = observation.streams.iter().filter(|s| s.open).map(|s| Open {
             key: s.key,
             format: s.format,
@@ -309,12 +296,10 @@ impl Rows {
                     dormant: !s.receiving && now.duration_since(state.heard) >= DORMANT_AFTER,
                     level: state.level,
                     source: s.attribution.map_or(Source::Unknown, source),
-                    candidates: s
-                        .attribution
-                        .map_or_else(Vec::new, |a| match a.candidates() {
-                            Candidates::Any => Vec::new(),
-                            Candidates::Among { apps, .. } => apps.iter().cloned().collect(),
-                        }),
+                    candidates: s.attribution.map_or_default(|a| match a.candidates() {
+                        Candidates::Any => Vec::new(),
+                        Candidates::Among { apps, .. } => apps.iter().cloned().collect(),
+                    }),
                     capture: capture(selection, rule, &s),
                     stats,
                 }

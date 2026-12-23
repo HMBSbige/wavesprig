@@ -9,9 +9,7 @@ mod source;
 mod stream;
 mod wav;
 
-pub use engine::{
-    AudioBlock, Engine, EngineConfig, EngineStatus, MixConfig, SharedGain, StreamStatus,
-};
+pub use engine::{AudioBlock, Engine, EngineStatus, MixConfig, StreamStatus};
 pub use hub::{HubState, RECEIVING_WINDOW, Selection, receiving};
 pub use raw::{RawCapture, RawEvent};
 pub use source::{

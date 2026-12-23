@@ -31,41 +31,28 @@ const PACKAGED_EXE: &str = "wavesprig.exe";
 const DELETE: u32 = 0x0001_0000;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-pub(crate) trait Http: Send + Sync {
-    /// 语义见 [`http_get`]。
-    fn get(
-        &self,
-        url: &str,
-        limit: u64,
-        cancelled: &AtomicBool,
-        receive: &mut dyn FnMut(&[u8]) -> Result<(), PortError>,
-    ) -> Result<(), PortError>;
-}
-
-struct SystemHttp;
-
-impl Http for SystemHttp {
-    fn get(
-        &self,
-        url: &str,
-        limit: u64,
-        cancelled: &AtomicBool,
-        receive: &mut dyn FnMut(&[u8]) -> Result<(), PortError>,
-    ) -> Result<(), PortError> {
-        http_get(url, limit, cancelled, receive)
-    }
-}
+/// 参数与语义同 [`http_get`]。
+pub(crate) type Http = dyn Fn(
+        &str,
+        u64,
+        &AtomicBool,
+        &mut dyn FnMut(&[u8]) -> Result<(), PortError>,
+    ) -> Result<(), PortError>
+    + Send
+    + Sync;
 
 #[derive(Clone)]
 pub(crate) struct Config {
-    pub(crate) http: Arc<dyn Http>,
+    pub(crate) http: Arc<Http>,
     pub(crate) exe: PathBuf,
 }
 
 impl Config {
     pub(crate) fn system() -> Result<Self, String> {
         Ok(Self {
-            http: Arc::new(SystemHttp),
+            http: Arc::new(|url, limit, cancelled, receive| {
+                http_get(url, limit, cancelled, receive)
+            }),
             exe: std::env::current_exe().map_err(|e| format!("locate the executable: {e}"))?,
         })
     }
@@ -287,12 +274,8 @@ impl Version {
     }
 
     fn parse(text: &str) -> Option<Self> {
-        let parts: Vec<_> = text
-            .split('.')
-            .map(str::parse)
-            .collect::<Result<_, _>>()
-            .ok()?;
-        parts.try_into().ok().map(Self)
+        let parts: Option<Vec<_>> = text.split('.').map(|part| part.parse().ok()).collect();
+        parts?.try_into().ok().map(Self)
     }
 }
 
@@ -311,9 +294,9 @@ fn package_name(version: Version) -> String {
     format!("WaveSprig-{version}-win-x64.zip")
 }
 
-fn latest(http: &dyn Http, cancelled: &AtomicBool) -> Result<Release, PortError> {
+fn latest(http: &Http, cancelled: &AtomicBool) -> Result<Release, PortError> {
     let mut json = Vec::new();
-    http.get(
+    http(
         LATEST_RELEASE,
         RELEASE_INFO_LIMIT,
         cancelled,
@@ -364,7 +347,7 @@ fn parse_release(json: &[u8]) -> Result<Release, PortError> {
 }
 
 fn install(
-    http: &dyn Http,
+    http: &Http,
     exe: &Path,
     release: Release,
     cancelled: &AtomicBool,
@@ -385,7 +368,7 @@ fn install(
 
 /// 新程序放在当前程序旁边，保证同卷可以改名。
 fn stage(
-    http: &dyn Http,
+    http: &Http,
     exe: &Path,
     release: &Release,
     cancelled: &AtomicBool,
@@ -421,7 +404,7 @@ fn create_package(exe: &Path, dir: &Path) -> Result<File, UpdateError> {
 }
 
 fn download(
-    http: &dyn Http,
+    http: &Http,
     release: &Release,
     package: &mut File,
     cancelled: &AtomicBool,
@@ -431,7 +414,7 @@ fn download(
     let mut hasher = Sha256::new();
     let mut received = 0;
     let mut reported = Instant::now();
-    http.get(&url, release.size, cancelled, &mut |chunk| {
+    http(&url, release.size, cancelled, &mut |chunk| {
         package
             .write_all(chunk)
             .map_err(|e| io_error("save the package", &e))?;

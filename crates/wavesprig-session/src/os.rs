@@ -2,13 +2,11 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE,
     ResetEvent, SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects,
 };
-use windows::core::{Error, Result, w};
+use windows::core::{Error, Result};
 
 fn raw(handle: &OwnedHandle) -> HANDLE {
     HANDLE(handle.as_raw_handle())
@@ -66,42 +64,6 @@ impl Timer {
             0 => Ok(true),
             1 => Ok(false),
             _ => Err(Error::from_thread()),
-        }
-    }
-}
-
-pub(crate) struct Mmcss(HANDLE);
-
-impl Mmcss {
-    pub(crate) fn join() -> Result<Self> {
-        let mut index = 0;
-        // SAFETY: 任务名是系统预置的以 NUL 结尾的字符串，输出指针有效。
-        unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &raw mut index) }.map(Self)
-    }
-}
-
-impl Drop for Mmcss {
-    fn drop(&mut self) {
-        // SAFETY: 句柄来自本线程的 AvSetMmThreadCharacteristicsW，只退出一次。
-        let _ = unsafe { AvRevertMmThreadCharacteristics(self.0) };
-    }
-}
-
-/// 初始化成功（含 S_FALSE）才在同一线程上配对注销。
-pub(crate) struct ComApartment(bool);
-
-impl ComApartment {
-    pub(crate) fn multithreaded() -> Self {
-        // SAFETY: 在本线程初始化 COM，不传保留参数。
-        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
-    }
-}
-
-impl Drop for ComApartment {
-    fn drop(&mut self) {
-        if self.0 {
-            // SAFETY: 与本线程成功的 CoInitializeEx 配对；COM 对象已先于本对象释放。
-            unsafe { CoUninitialize() };
         }
     }
 }

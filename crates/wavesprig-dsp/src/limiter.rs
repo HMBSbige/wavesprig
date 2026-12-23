@@ -7,8 +7,6 @@ const RELEASE_SECONDS: f64 = 0.08;
 // 释放尾部归位到 1，恢复逐位直通。
 const SNAP: f64 = 1e-9;
 
-pub const DEFAULT_CEILING_DB: f32 = -1.0;
-
 /// 多声道共用增益。前瞻窗口的最小增益经指数释放、等长滑动平均后作用于延迟音频。
 /// 峰值到达输出时，平均窗口内每项都已受该峰值约束。
 #[derive(Debug)]
@@ -166,7 +164,7 @@ mod tests {
 
     #[test]
     fn untriggered_is_exact_delay() {
-        let ceiling = db_to_gain(DEFAULT_CEILING_DB);
+        let ceiling = db_to_gain(-1.0);
         let mut limiter = Limiter::new(2, 48_000, ceiling);
         let d = limiter.latency();
         assert_eq!(d, 72);
@@ -243,7 +241,7 @@ mod tests {
         assert!(block.iter().all(|x| x.abs() <= 0.5));
         let ramp = &block[499..500 + d];
         assert_eq!(ramp[0], 0.4);
-        assert!(ramp.windows(2).all(|w| w[1] < w[0] && w[0] - w[1] < 0.01));
+        assert!(ramp.array_windows().all(|[a, b]| b < a && a - b < 0.01));
         assert!((block[500 + d / 2] - 0.4 * (37.0 * 0.125 + 35.0) / 72.0).abs() < 1e-6);
     }
 
@@ -271,8 +269,8 @@ mod tests {
         let mut more = vec![1.0; 480];
         limiter.process(&mut more, 480);
         let steps: f32 = more
-            .windows(2)
-            .map(|w| (w[1] - w[0]).abs())
+            .array_windows()
+            .map(|[a, b]| (b - a).abs())
             .fold(0.0, f32::max);
         assert!(steps < 1e-3, "{steps}");
         assert!(more[479] < 1.0);

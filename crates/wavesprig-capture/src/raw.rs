@@ -56,7 +56,7 @@ impl<S: Source> RawCapture<S> {
         self.link.host
     }
 
-    /// 更换选择。移出的流在下一次 [`Self::poll`] 时报告结束。
+    /// 移出的流在下一次 [`Self::poll`] 时报告结束。
     pub fn set_selection(&mut self, selection: Selection) {
         for s in &mut self.streams {
             if !selection.contains(&s.key) && !s.ended {
@@ -123,11 +123,8 @@ impl<S: Source> RawCapture<S> {
                 }
             }
         }
-        self.streams.retain(|s| {
-            if s.ended {
-                sink(RawEvent::Ended { key: s.key });
-            }
-            !s.ended
-        });
+        for s in self.streams.extract_if(.., |s| s.ended) {
+            sink(RawEvent::Ended { key: s.key });
+        }
     }
 }

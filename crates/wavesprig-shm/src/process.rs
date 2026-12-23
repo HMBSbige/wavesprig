@@ -1,5 +1,3 @@
-use std::sync::{LazyLock, OnceLock};
-
 use wavesprig_core::{ProcessIdentity, Qpc, QpcFrequency};
 use windows::{
     Win32::{
@@ -23,32 +21,23 @@ pub fn qpc_now() -> Qpc {
     Qpc::from_ticks(ticks as u64)
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "受支持的 Windows 系统保证 QueryPerformanceFrequency 返回正频率"
+)]
 pub fn qpc_frequency() -> QpcFrequency {
-    #[expect(
-        clippy::expect_used,
-        reason = "受支持的 Windows 系统保证 QueryPerformanceFrequency 返回正频率"
-    )]
-    static FREQUENCY: LazyLock<QpcFrequency> = LazyLock::new(|| {
-        let mut hz = 0;
-        // SAFETY: 输出指针有效。
-        let _ = unsafe { QueryPerformanceFrequency(&raw mut hz) };
-        QpcFrequency::new(hz as u64).expect("QueryPerformanceFrequency is always positive")
-    });
-    *FREQUENCY
+    let mut hz = 0;
+    // SAFETY: 输出指针有效。
+    let _ = unsafe { QueryPerformanceFrequency(&raw mut hz) };
+    QpcFrequency::new(hz as u64).expect("QueryPerformanceFrequency is always positive")
 }
 
 pub(crate) fn current_process() -> windows::core::Result<ProcessIdentity> {
-    static CURRENT: OnceLock<ProcessIdentity> = OnceLock::new();
-    if let Some(&identity) = CURRENT.get() {
-        return Ok(identity);
-    }
-    // SAFETY: 当前进程伪句柄始终有效。
-    let process = unsafe { GetCurrentProcess() };
-    let created = creation_time(process)?;
-    Ok(*CURRENT.get_or_init(|| ProcessIdentity {
+    Ok(ProcessIdentity {
         pid: std::process::id(),
-        created,
-    }))
+        // SAFETY: 当前进程伪句柄始终有效。
+        created: creation_time(unsafe { GetCurrentProcess() })?,
+    })
 }
 
 /// 无权查询时按存活处理；提供创建时间时还须排除 PID 复用。

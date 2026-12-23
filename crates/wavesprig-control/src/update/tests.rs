@@ -28,7 +28,7 @@ impl Fixture {
     fn start(&self, http: FakeHttp) -> (Updater, Receiver<Event>) {
         let (tx, rx) = mpsc::channel();
         let config = Config {
-            http: Arc::new(http),
+            http: http.into_port(),
             exe: self.exe(),
         };
         let updater = Updater::new(config, &UpdatePreferences::default(), move |event| {

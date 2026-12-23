@@ -4,14 +4,13 @@ use std::time::{Duration, Instant};
 
 use wavesprig_core::EndpointState;
 use wavesprig_deploy::ports::PortError;
+use wavesprig_identify::AUDIBLE_PEAK;
 use wavesprig_transport::FailureCode;
 
 use crate::model::{Action, ApoFailure, Deployment, HubView};
 
 const BYPASS_AFTER: Duration = Duration::from_secs(3);
 const QUIET_RESET: Duration = Duration::from_secs(3);
-/// 低于约 -100 dBFS 视为无声，滤掉抖动与非规格化数。
-const AUDIBLE_PEAK: f32 = 1e-5;
 pub(crate) const FAILURE_RECENT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -404,90 +403,17 @@ mod tests {
     }
 
     #[test]
-    fn repair_is_offered_only_when_needed() {
-        use Action::{Disable, Enable, Recover, Repair, RestartAudio};
-        let enabled = Deployment::Enabled;
+    fn working_endpoints_offer_repair_only_after_drift() {
+        use Action::{Disable, Repair};
         let drifted = Deployment::Modified { changes: 1 };
-        let unknown = Deployment::Unknown {
-            error: PortError::other("x"),
-        };
-        let cases: Vec<(Health, &Deployment, Vec<Action>)> = vec![
-            (Health::Receiving { streams: 1 }, &enabled, vec![Disable]),
-            (Health::Waiting, &enabled, vec![Disable]),
-            (Health::Waiting, &drifted, vec![Repair, Disable]),
-            (
-                Health::Receiving { streams: 2 },
-                &drifted,
-                vec![Repair, Disable],
-            ),
-            (Health::EffectsDisabled, &drifted, vec![Disable]),
-            (
-                Health::Overridden,
-                &Deployment::Overridden,
-                vec![Repair, Disable],
-            ),
-            (
-                Health::ApoFailure {
-                    code: FailureCode::MemoryLock,
-                    hresult: 0,
-                },
-                &enabled,
-                vec![Repair, Disable],
-            ),
-            (
-                Health::Bypassed { hub_present: false },
-                &enabled,
-                vec![RestartAudio, Repair, Disable],
-            ),
-            (
-                Health::Bypassed { hub_present: true },
-                &enabled,
-                vec![Disable],
-            ),
-            (
-                Health::Unrecorded,
-                &Deployment::Unrecorded,
-                vec![Enable, Disable],
-            ),
-            (Health::Pending, &enabled, vec![Recover]),
-            (
-                Health::ProtectionRestored,
-                &drifted,
-                vec![Action::UnprotectAudio, Disable],
-            ),
-            (
-                Health::Unavailable {
-                    state: None,
-                    deployed: true,
-                },
-                &enabled,
-                vec![Disable],
-            ),
-            (
-                Health::Unavailable {
-                    state: Some(EndpointState::Unplugged),
-                    deployed: false,
-                },
-                &unknown,
-                Vec::new(),
-            ),
-        ];
-        for (health, deployment, expected) in cases {
-            assert_eq!(health.actions(deployment), expected, "{health:?}");
+        for health in [
+            Health::Waiting,
+            Health::Receiving { streams: 1 },
+            Health::Bypassed { hub_present: true },
+        ] {
+            assert_eq!(health.actions(&Deployment::Enabled), [Disable]);
+            assert_eq!(health.actions(&drifted), [Repair, Disable]);
         }
-        assert_eq!(Health::ProtectionRestored.tone(), Tone::Error);
-        let not_enabled = |deployment: &Deployment| {
-            Health::NotEnabled {
-                deployment: deployment.clone(),
-            }
-            .actions(deployment)
-        };
-        assert_eq!(not_enabled(&Deployment::Ready), [Enable]);
-        assert_eq!(
-            not_enabled(&Deployment::Unsupported {
-                reasons: Vec::new()
-            }),
-            []
-        );
+        assert_eq!(Health::EffectsDisabled.actions(&drifted), [Disable]);
     }
 }

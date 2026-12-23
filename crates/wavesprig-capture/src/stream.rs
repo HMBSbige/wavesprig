@@ -80,17 +80,20 @@ struct Head {
     frac: f64,
 }
 
+impl Head {
+    fn advance(&mut self, frames: usize, step: f64) {
+        let x = self.frac + frames as f64 * step;
+        let whole = x.floor();
+        self.frame += frames as i64;
+        self.int += whole as i64;
+        self.frac = x - whole;
+    }
+}
+
 struct MatrixRamp {
     from: ChannelMatrix,
     start: u64,
     len: u64,
-}
-
-pub(crate) struct StreamSetup {
-    pub kernel: Arc<SincKernel>,
-    pub matrix: ChannelMatrix,
-    pub latency: Duration,
-    pub drift_ppm: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,13 +139,15 @@ pub(crate) struct Stream<R> {
 }
 
 impl<R> Stream<R> {
-    pub(crate) fn new(info: StreamInfo, reader: R, setup: StreamSetup, timeline: Timeline) -> Self {
-        let StreamSetup {
-            kernel,
-            matrix,
-            latency,
-            drift_ppm,
-        } = setup;
+    pub(crate) fn new(
+        info: StreamInfo,
+        reader: R,
+        timeline: Timeline,
+        kernel: Arc<SincKernel>,
+        matrix: ChannelMatrix,
+        latency: Duration,
+        drift_ppm: f64,
+    ) -> Self {
         let format = info.format;
         let nominal_hz = f64::from(format.sample_rate());
         let rate_hz = nominal_hz * (1.0 + drift_ppm * 1e-6);
@@ -211,9 +216,9 @@ impl<R> Stream<R> {
     pub(crate) fn set_matrix(&mut self, matrix: ChannelMatrix, ramp: Duration) {
         let outputs = matrix.outputs();
         if outputs == self.matrix.outputs() {
-            let start = match self.head {
-                Some(head) => (head.int.max(0) as u64).max(self.segment_start()),
-                None => self.data_end.unwrap_or(0),
+            let start = match (self.head, self.segments.front()) {
+                (Some(head), Some(seg)) => seg.start.max(head.int.max(0) as u64),
+                _ => self.data_end.unwrap_or(0),
             };
             let len = (ramp.as_secs_f64() * self.nominal_hz).ceil().max(1.0) as u64;
             let from = std::mem::replace(&mut self.matrix, matrix);
@@ -224,10 +229,6 @@ impl<R> Stream<R> {
             self.window = vec![0.0; outputs * self.window_stride].into_boxed_slice();
             self.out = vec![0.0; outputs * self.timeline.block].into_boxed_slice();
         }
-    }
-
-    fn segment_start(&self) -> u64 {
-        self.segments.front().map_or(0, |s| s.start)
     }
 
     // 结束时没有后续块可供核对，提交剩余段并排空。
@@ -438,8 +439,7 @@ impl<R> Stream<R> {
     pub(crate) fn skip(&mut self, frames: usize) {
         let step = self.rate_hz / f64::from(self.timeline.rate);
         if let Some(head) = &mut self.head {
-            advance(head, frames, step);
-            head.frame += frames as i64;
+            head.advance(frames, step);
         }
         self.fade_in = 0.0;
     }
@@ -474,8 +474,7 @@ impl<R> Stream<R> {
             j = until;
         }
         if let Some(head) = &mut self.head {
-            advance(head, block, step);
-            head.frame = n0 + block as i64;
+            head.advance(block, step);
         }
         self.retire();
         if let Some(faded) = &mut self.cut {
@@ -630,9 +629,7 @@ impl<R> Stream<R> {
         let gains = &self.gains[run.clone()];
         for channel in self.out.chunks_exact_mut(block) {
             for (y, &g) in channel[run.clone()].iter_mut().zip(gains) {
-                if g < 1.0 {
-                    *y *= g;
-                }
+                *y *= g;
             }
         }
         true
@@ -681,24 +678,9 @@ impl<R> Stream<R> {
         let behind = head.int - self.half as i64;
         while self
             .holes
-            .front()
-            .is_some_and(|&(_, b)| (b as i64) < behind)
-        {
-            self.holes.pop_front();
-        }
-        if self
-            .ramp
-            .as_ref()
-            .is_some_and(|r| ((r.start + r.len) as i64) < behind)
-        {
-            self.ramp = None;
-        }
+            .pop_front_if(|&mut (_, end)| (end as i64) < behind)
+            .is_some()
+        {}
+        self.ramp.take_if(|r| ((r.start + r.len) as i64) < behind);
     }
-}
-
-fn advance(head: &mut Head, frames: usize, step: f64) {
-    let x = head.frac + frames as f64 * step;
-    let whole = x.floor();
-    head.int += whole as i64;
-    head.frac = x - whole;
 }

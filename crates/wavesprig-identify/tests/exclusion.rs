@@ -350,16 +350,16 @@ fn levels_are_needed_only_while_undecided_and_sounding() {
     ));
     play(&mut id, 1, 1400, 1600, 0.5);
     id.advance(ms(1600));
-    let ids = [1, 2, 3].map(SessionId::new);
+    let ids = BTreeSet::from([1, 2, 3].map(SessionId::new));
     assert_eq!(id.needs_levels(), ids);
     id.advance(ms(2700));
-    assert_eq!(id.needs_levels(), []);
+    assert!(id.needs_levels().is_empty());
     play(&mut id, 1, 2700, 2800, 0.5);
     id.advance(ms(2800));
     assert_eq!(id.needs_levels(), ids);
     id.confirm(1, Some(a));
     id.advance(ms(2810));
-    assert_eq!(id.needs_levels(), []);
+    assert!(id.needs_levels().is_empty());
 }
 
 #[derive(Clone, Copy, Debug)]

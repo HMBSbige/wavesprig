@@ -44,11 +44,9 @@ pub fn decide(rule: &CaptureRule, attribution: &Attribution) -> Option<Decision>
     let listed = match attribution.status() {
         Status::Confirmed { app, .. } => rule.apps.contains(app),
         Status::Guessed(app) if rule.accept_guesses => rule.apps.contains(app),
+        // 空白名单一定不录；空黑名单也不能放行未知来源。
+        _ if include_listed && rule.apps.is_empty() => false,
         _ => {
-            // 空白名单一定不录；空黑名单也不能放行未知来源。
-            if include_listed && rule.apps.is_empty() {
-                return Some(Decision::Exclude);
-            }
             let Candidates::Among {
                 apps,
                 unidentified: false,
@@ -56,15 +54,11 @@ pub fn decide(rule: &CaptureRule, attribution: &Attribution) -> Option<Decision>
             else {
                 return Some(Decision::Undecided);
             };
-            if apps.is_empty() {
-                return Some(Decision::Undecided);
-            }
-            if apps.is_subset(&rule.apps) {
-                true
-            } else if apps.is_disjoint(&rule.apps) {
-                false
-            } else {
-                return Some(Decision::Undecided);
+            match (apps.is_subset(&rule.apps), apps.is_disjoint(&rule.apps)) {
+                (true, false) => true,
+                (false, true) => false,
+                // 只有部分候选在名单中，或观察矛盾、候选为空。
+                _ => return Some(Decision::Undecided),
             }
         }
     };

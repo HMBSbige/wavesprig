@@ -1,4 +1,4 @@
-use std::{ptr::NonNull, sync::Arc, sync::atomic::Ordering};
+use std::sync::{Arc, atomic::Ordering};
 
 use wavesprig_core::{ChannelMask, ProcessIdentity, Qpc, StreamFormat, StreamKey};
 
@@ -10,7 +10,6 @@ use crate::{
     },
     memory::{LayoutError, Mapped, SharedMemory},
     sync::fence,
-    writer::validate_header,
 };
 
 const BLOCKS: u64 = BLOCKS_PER_STREAM as u64;
@@ -28,7 +27,7 @@ impl HubReader {
             return Err(LayoutError::NotReady);
         }
         fence(Ordering::Acquire);
-        validate_header(header)?;
+        header.validate()?;
         Ok(Self { mapped })
     }
 
@@ -115,7 +114,6 @@ impl HubReader {
             return None;
         }
         let mut reader = StreamReader {
-            ring: self.mapped.ring(key.slot, samples),
             mapped: self.mapped.clone(),
             key,
             state: State::new(Status::Active, key.generation, key.owner.pid).key(),
@@ -178,7 +176,6 @@ pub struct BlockHeader {
     pub discontinuity: bool,
 }
 
-/// [`StreamReader::read`] 的结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Read {
     Block(BlockHeader),
@@ -198,7 +195,6 @@ pub enum Read {
 
 pub struct StreamReader {
     mapped: Mapped<dyn SharedMemory>,
-    ring: NonNull<[Word32]>,
     key: StreamKey,
     state: u64,
     format: StreamFormat,
@@ -206,11 +202,6 @@ pub struct StreamReader {
     next_block: u64,
     next_frame: u64,
 }
-
-// SAFETY: `ring` 指向 `mapped` 保活的共享内存，其中只有原子整数；其余字段都是 Send + Sync。
-unsafe impl Send for StreamReader {}
-// SAFETY: 共享访问仅读原子字，更新本地游标需要独占借用。
-unsafe impl Sync for StreamReader {}
 
 impl StreamReader {
     #[cfg(loom)]
@@ -223,13 +214,8 @@ impl StreamReader {
         self.format
     }
 
-    #[cfg(loom)]
-    pub fn ring_frames(&self) -> u32 {
-        self.ring_frames
-    }
-
     pub fn max_block_samples(&self) -> usize {
-        self.ring.len()
+        self.ring_frames as usize * self.format.channels()
     }
 
     fn shared(&self) -> &Slot {
@@ -237,8 +223,8 @@ impl StreamReader {
     }
 
     fn ring(&self) -> &[Word32] {
-        // SAFETY: attach 已确认采样页提交；mapped 保活且提交不可撤销，只做原子访问。
-        unsafe { self.ring.as_ref() }
+        // SAFETY: attach 已确认采样页提交，提交不可撤销。
+        unsafe { self.mapped.ring(self.key.slot, self.max_block_samples()) }
     }
 
     fn committed(&self) -> u64 {

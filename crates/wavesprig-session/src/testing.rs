@@ -297,10 +297,10 @@ impl Drop for Host {
 }
 
 fn feed(endpoint: EndpointId, rx: &Receiver<HostCommand>) {
-    let (_hub, writer) = open_writer(endpoint, std::iter::empty::<&str>()).unwrap();
+    let (_hub, writer) = open_writer(endpoint, None).unwrap();
     let mut streams: [Option<(StreamWriter, f32)>; 8] = Default::default();
     let (start, origin) = (Instant::now(), qpc_now());
-    let period = Qpc::from_nanos(10_000_000, qpc_frequency());
+    let period = Qpc::from_duration(Duration::from_millis(10), qpc_frequency());
     let mut written = 0_u64;
     let mut block = [0.0_f32; 480];
     loop {

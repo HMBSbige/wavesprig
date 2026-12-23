@@ -6,7 +6,7 @@
 //! 带数据的块（含数字零）和缺失区间都算可能运行，已关闭的流也算。
 //! 若真实流绕过分流点或只送静音标志，恰好同时启动的其他流仍可能被误认。
 
-use std::collections::VecDeque;
+use std::time::Duration;
 
 use wavesprig_core::{App, Qpc, QpcFrequency};
 
@@ -50,7 +50,7 @@ pub(crate) struct Track {
     // 只有从位置零开始观察的流才有启动时刻。
     launch: Option<(u64, u64)>,
     // 按时间排序、互不相交的可能运行区间。
-    running: VecDeque<(u64, u64)>,
+    running: Vec<(u64, u64)>,
     end: Option<u64>,
     gap: bool,
 }
@@ -60,7 +60,7 @@ impl Track {
         Self {
             opened,
             launch: None,
-            running: VecDeque::new(),
+            running: Vec::new(),
             end: None,
             gap: false,
         }
@@ -85,9 +85,9 @@ impl Track {
     }
 
     fn mark(&mut self, from: u64, to: u64, slack: u64) {
-        match self.running.back_mut() {
+        match self.running.last_mut() {
             Some(last) if from <= last.1 + slack => last.1 = last.1.max(to),
-            _ => self.running.push_back((from, to)),
+            _ => self.running.push((from, to)),
         }
     }
 
@@ -100,9 +100,7 @@ impl Track {
     }
 
     fn forget(&mut self, before: u64) {
-        while self.running.front().is_some_and(|&(_, end)| end < before) {
-            self.running.pop_front();
-        }
+        self.running.retain(|&(_, end)| end >= before);
     }
 }
 
@@ -115,12 +113,6 @@ struct Edge {
     done: bool,
 }
 
-pub(crate) struct Reading<'a> {
-    pub(crate) started: u64,
-    pub(crate) finished: u64,
-    pub(crate) active: &'a [SessionId],
-}
-
 pub(crate) struct Starts {
     clock: Clock,
     period: u64,
@@ -130,7 +122,11 @@ pub(crate) struct Starts {
 
 impl Starts {
     pub(crate) fn new(frequency: QpcFrequency) -> Self {
-        let ms = |ms: u64| Qpc::from_nanos(ms * 1_000_000, frequency).ticks().max(1);
+        let ms = |ms| {
+            Qpc::from_duration(Duration::from_millis(ms), frequency)
+                .ticks()
+                .max(1)
+        };
         Self {
             clock: Clock {
                 lag: ms(LAG_MS),
@@ -209,15 +205,15 @@ impl Starts {
 
     pub(crate) fn check<'a, K: Copy + 'a>(
         &mut self,
-        reading: &Reading<'_>,
+        started: u64,
+        finished: u64,
+        active: &[SessionId],
         open: impl Iterator<Item = (K, &'a Track, &'a Attribution)> + Clone,
         adopted: &mut Vec<(K, App)>,
     ) {
         let clock = self.clock;
-        let from = reading
-            .started
-            .saturating_sub(clock.lag + self.period + clock.margin);
-        let to = self.until(reading.finished);
+        let from = started.saturating_sub(clock.lag + self.period + clock.margin);
+        let to = self.until(finished);
         let streams = open
             .map(|(key, track, attribution)| (Some(key), track, attribution))
             .chain(self.closed.iter().map(|(t, a)| (None, t, a)));
@@ -228,9 +224,7 @@ impl Starts {
         for i in 0..self.edges.len() {
             let edge = &self.edges[i];
             let Some(app) = edge.app.as_ref().filter(|_| {
-                !edge.done
-                    && reading.started <= edge.by + clock.life
-                    && reading.active.contains(&edge.session)
+                !edge.done && started <= edge.by + clock.life && active.contains(&edge.session)
             }) else {
                 continue;
             };
@@ -242,8 +236,7 @@ impl Starts {
                 continue;
             };
             let Some((at, duration)) = track.launch.filter(|&(at, duration)| {
-                clock.matches(edge.by, at, duration)
-                    && at.max(edge.by) + clock.after <= reading.started
+                clock.matches(edge.by, at, duration) && at.max(edge.by) + clock.after <= started
             }) else {
                 continue;
             };

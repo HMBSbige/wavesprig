@@ -1,14 +1,15 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
 use std::iter;
 use std::sync::Arc;
+use std::time::Duration;
 
 use wavesprig_core::{App, Qpc, QpcFrequency};
 
 use crate::attribution::{Attribution, Presence};
 use crate::matching::{self, FrameRing, Matcher};
 use crate::snapshot::{Session, SessionActivated, SessionId, SessionState, Snapshot};
-use crate::start::{Reading, Starts, Track};
+use crate::start::{Starts, Track};
 
 // 两条排除规则都要等会话可枚举后才能使用快照。
 const OPEN_BEFORE_MS: u64 = 100;
@@ -18,7 +19,7 @@ const ACTIVE_GUARD_MS: u64 = 100;
 // 周期内停止又启动时，流可连续出声而会话短暂不活动。三次均不活动才排除；
 // 三次恰好各读到一次短暂停止仍可能误排。
 const ACTIVE_READINGS: usize = 3;
-/// 排除法的出声门限，约 -100 dBFS。
+/// 出声门限，约 -100 dBFS，滤掉抖动与非规格化数。
 pub const AUDIBLE_PEAK: f32 = 1e-5;
 // 流仍打开时会话应未过期；须覆盖客户端释放到 APO 解锁并关闭流槽的延迟。
 const OPEN_AFTER_MS: u64 = 500;
@@ -38,7 +39,11 @@ struct Clock {
 
 impl Clock {
     fn new(frequency: QpcFrequency) -> Self {
-        let ms = |ms: u64| Qpc::from_nanos(ms * 1_000_000, frequency).ticks().max(1);
+        let ms = |ms| {
+            Qpc::from_duration(Duration::from_millis(ms), frequency)
+                .ticks()
+                .max(1)
+        };
         Self {
             active_guard: ms(ACTIVE_GUARD_MS),
             open_before: ms(OPEN_BEFORE_MS),
@@ -90,7 +95,7 @@ impl Stream {
         self.matcher.sync(&self.attribution.candidates, sessions);
     }
 
-    fn settle_active(&mut self, pending: &VecDeque<Pending>, clock: &Clock) -> bool {
+    fn settle_active(&mut self, pending: &[Pending], clock: &Clock) -> bool {
         let Some(run) = &mut self.run else {
             return false;
         };
@@ -113,7 +118,7 @@ impl Stream {
         changed
     }
 
-    fn settle_present(&mut self, pending: &VecDeque<Pending>, clock: &Clock, now: u64) -> bool {
+    fn settle_present(&mut self, pending: &[Pending], clock: &Clock, now: u64) -> bool {
         let mut changed = false;
         for p in after(pending, self.next_present) {
             if now < p.finished.saturating_add(clock.open_after) {
@@ -139,11 +144,8 @@ impl Stream {
     }
 }
 
-fn after(pending: &VecDeque<Pending>, seq: u64) -> impl Iterator<Item = &Pending> {
-    let skip = pending.front().map_or(0, |p| seq.saturating_sub(p.seq));
-    pending
-        .iter()
-        .skip(usize::try_from(skip).unwrap_or(usize::MAX))
+fn after(pending: &[Pending], seq: u64) -> impl Iterator<Item = &Pending> {
+    pending.iter().skip_while(move |p| p.seq < seq)
 }
 
 /// 每端点一个实例。所有事件共用 QPC 时钟，同一流的块按时间、快照按枚举顺序提交。
@@ -152,12 +154,11 @@ pub struct Identifier<K> {
     now: u64,
     streams: HashMap<K, Stream>,
     starts: Starts,
-    pending: VecDeque<Pending>,
+    pending: Vec<Pending>,
     next_seq: u64,
     next_check: u64,
     sessions: Vec<Session>,
     levels: HashMap<SessionId, FrameRing>,
-    needs: Vec<SessionId>,
 }
 
 impl<K: Copy + Eq + Hash> Identifier<K> {
@@ -167,12 +168,11 @@ impl<K: Copy + Eq + Hash> Identifier<K> {
             now: 0,
             streams: HashMap::new(),
             starts: Starts::new(frequency),
-            pending: VecDeque::new(),
+            pending: Vec::new(),
             next_seq: 0,
             next_check: 0,
             sessions: Vec::new(),
             levels: HashMap::new(),
-            needs: Vec::new(),
         }
     }
 
@@ -209,7 +209,7 @@ impl<K: Copy + Eq + Hash> Identifier<K> {
             .block(&mut stream.track, start, period, position, peak.is_some());
         let peak = peak.unwrap_or(0.0);
         if peak > AUDIBLE_PEAK {
-            stream.last_audible = Some(stream.last_audible.map_or(end, |t| t.max(end)));
+            stream.last_audible = stream.last_audible.max(Some(end));
             match &mut stream.run {
                 Some(run) if run.continues(start) => {
                     run.end = run.end.max(end);
@@ -250,7 +250,7 @@ impl<K: Copy + Eq + Hash> Identifier<K> {
         }
         self.starts
             .scanned(started, &self.streams.values().map(|s| &s.track));
-        self.pending.push_back(Pending {
+        self.pending.push(Pending {
             seq: self.next_seq,
             started,
             finished,
@@ -274,7 +274,6 @@ impl<K: Copy + Eq + Hash> Identifier<K> {
             stream.settle_present(&self.pending, &self.clock, self.now);
             stream.sync(&self.sessions);
         }
-        self.refresh_needs();
     }
 
     /// 最新快照中未列出的会话按未知来源处理。
@@ -327,14 +326,8 @@ impl<K: Copy + Eq + Hash> Identifier<K> {
                 stream.matcher.idle(until);
             }
         }
-        while self
-            .pending
-            .front()
-            .is_some_and(|p| p.finished.saturating_add(self.clock.retain) <= self.now)
-        {
-            self.pending.pop_front();
-        }
-        self.refresh_needs();
+        self.pending
+            .retain(|p| p.finished.saturating_add(self.clock.retain) > self.now);
     }
 
     /// 下一次应调用 `advance` 核对启动的时刻。
@@ -356,8 +349,12 @@ impl<K: Copy + Eq + Hash> Identifier<K> {
         self.streams.get(&key).map(|s| &s.attribution)
     }
 
-    pub fn needs_levels(&self) -> &[SessionId] {
-        &self.needs
+    pub fn needs_levels(&self) -> BTreeSet<SessionId> {
+        self.streams
+            .values()
+            .filter(|s| s.wants_levels(self.now, &self.clock))
+            .flat_map(|s| s.matcher.sessions())
+            .collect()
     }
 
     fn check_starts(&mut self) {
@@ -366,16 +363,17 @@ impl<K: Copy + Eq + Hash> Identifier<K> {
             if self.starts.until(p.finished) > self.now {
                 break;
             }
-            let reading = Reading {
-                started: p.started,
-                finished: p.finished,
-                active: &p.active_sessions,
-            };
             let open = self
                 .streams
                 .iter()
                 .map(|(key, s)| (*key, &s.track, &s.attribution));
-            self.starts.check(&reading, open, &mut adopted);
+            self.starts.check(
+                p.started,
+                p.finished,
+                &p.active_sessions,
+                open,
+                &mut adopted,
+            );
             self.next_check = p.seq + 1;
         }
         // 所有核对都基于同一轮排除结果，不能让其中一次认领影响另一次。
@@ -392,16 +390,5 @@ impl<K: Copy + Eq + Hash> Identifier<K> {
             .map_or(self.now, |p| p.started.min(self.now));
         self.starts
             .forget(horizon, self.streams.values_mut().map(|s| &mut s.track));
-    }
-
-    fn refresh_needs(&mut self) {
-        self.needs.clear();
-        for stream in self.streams.values() {
-            if stream.wants_levels(self.now, &self.clock) {
-                self.needs.extend(stream.matcher.sessions());
-            }
-        }
-        self.needs.sort_unstable();
-        self.needs.dedup();
     }
 }

@@ -21,8 +21,7 @@ fn sample(n: u64, channel: usize) -> f32 {
 }
 
 fn fake_host(endpoint: EndpointId, stop: Arc<AtomicBool>) -> thread::JoinHandle<u64> {
-    let sid = wavesprig_win::current_user_sid().unwrap();
-    let (hub, writer) = open_writer(endpoint, [sid]).unwrap();
+    let (hub, writer) = open_writer(endpoint, None).unwrap();
     let format = StreamFormat::new(RATE, 2, ChannelMask::STEREO).unwrap();
     let mut stream = writer
         .open_stream(format, qpc_now(), is_process_alive)

@@ -155,7 +155,7 @@ const AMBIGUOUS: &[Scenario] = &[
 ];
 
 fn run(scenario: &Scenario, seed: u64) -> Vec<bool> {
-    let mut rng = Prng::new(seed);
+    let mut rng = Prng::new(seed * 7919 + 17);
     let periods = (scenario.seconds * 1000 / PERIOD_MS) as usize + 50;
     let shared = scenario
         .same_envelope
@@ -302,9 +302,9 @@ fn matching_never_guesses_wrong() {
         },
         mixed,
     ];
-    for scenario in cases.iter().chain(AMBIGUOUS) {
+    for scenario in &cases {
         for seed in 0..12 {
-            run(scenario, seed * 7919 + 17);
+            run(scenario, seed);
         }
     }
 }
@@ -312,7 +312,7 @@ fn matching_never_guesses_wrong() {
 #[test]
 fn distinct_envelopes_are_usually_identified() {
     let correct = (0..12)
-        .flat_map(|seed| run(&SPEAKERS, seed * 7919 + 17))
+        .flat_map(|seed| run(&SPEAKERS, seed))
         .filter(|&v| v)
         .count();
     assert!(correct * 10 >= 12 * 3 * 9, "{correct}/36");
@@ -321,7 +321,7 @@ fn distinct_envelopes_are_usually_identified() {
 #[test]
 fn ambiguous_streams_stay_unknown() {
     for scenario in AMBIGUOUS {
-        for seed in 0..6 {
+        for seed in 0..12 {
             assert!(!run(scenario, seed)[0], "{scenario:?}, seed {seed}");
         }
     }

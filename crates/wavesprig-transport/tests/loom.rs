@@ -8,7 +8,7 @@ use std::sync::Arc;
 use common::*;
 use loom::{model::Builder, thread};
 use wavesprig_core::{ProcessIdentity, Qpc};
-use wavesprig_transport::{HeapMemory, HubWriter, Read, Start, ring_frames};
+use wavesprig_transport::{HeapMemory, HubWriter, Read, Start, StreamReader};
 
 fn model(f: impl Fn() + Sync + Send + 'static) {
     let mut builder = Builder::new();
@@ -23,9 +23,7 @@ fn lapped_reader_sees_whole_blocks_or_exact_gaps() {
     model(|| {
         let (_, hub, reader) = hub();
         // 单声道 8 Hz：采样环 4 帧，正好两块。
-        let mut stream = hub
-            .open_stream(format(8, 1), Qpc::default(), |_, _| true)
-            .unwrap();
+        let mut stream = open(&hub, format(8, 1), Qpc::default());
         let info = reader.streams().next().unwrap();
         let mut sub = reader.attach(&info, Start::Latest).unwrap();
 
@@ -38,7 +36,7 @@ fn lapped_reader_sees_whole_blocks_or_exact_gaps() {
         let mut out = [0.0; 4];
         let mut expected = 0;
         let mut ended = false;
-        let mut step = |sub: &mut wavesprig_transport::StreamReader| match sub.read(&mut out) {
+        let mut step = |sub: &mut StreamReader| match sub.read(&mut out) {
             Read::Block(header) => {
                 assert_eq!(header.frame_position, expected);
                 check_block(&header, &out, 1);
@@ -78,11 +76,10 @@ fn concurrent_claims_take_distinct_slots() {
             frequency(),
         )
         .unwrap();
-        let other =
-            thread::spawn(move || second.open_stream(format(8, 1), Qpc::default(), |_, _| true));
-        let mine = first.open_stream(format(8, 1), Qpc::default(), |_, _| true);
+        let other = thread::spawn(move || open(&second, format(8, 1), Qpc::default()));
+        let mine = open(&first, format(8, 1), Qpc::default());
         let theirs = other.join().unwrap();
-        assert_ne!(mine.unwrap().key().slot, theirs.unwrap().key().slot);
+        assert_ne!(mine.key().slot, theirs.key().slot);
     });
 }
 
@@ -90,18 +87,12 @@ fn concurrent_claims_take_distinct_slots() {
 fn attach_racing_with_reuse_sees_one_generation() {
     model(|| {
         let (_, hub, reader) = hub();
-        let first = hub
-            .open_stream(format(8, 1), Qpc::from_ticks(1), |_, _| true)
-            .unwrap();
+        let first = open(&hub, format(8, 1), Qpc::from_ticks(1));
         // 占住另一个槽，复用只能落在槽 0。
-        let _other = hub
-            .open_stream(format(8, 1), Qpc::from_ticks(1), |_, _| true)
-            .unwrap();
+        let _other = open(&hub, format(8, 1), Qpc::from_ticks(1));
         let writer = thread::spawn(move || {
             first.end(Qpc::from_ticks(2));
-            hub.open_stream(format(8, 2), Qpc::from_ticks(3), |_, _| true)
-                .unwrap()
-                .key()
+            open(&hub, format(8, 2), Qpc::from_ticks(3)).key()
         });
         let attached = reader
             .stream(0)
@@ -116,7 +107,6 @@ fn attach_racing_with_reuse_sees_one_generation() {
             };
             assert_eq!(sub.key().opened, Qpc::from_ticks(opened));
             assert_eq!(sub.format(), format(8, channels));
-            assert_eq!(sub.ring_frames(), ring_frames(8, channels));
         }
     });
 }

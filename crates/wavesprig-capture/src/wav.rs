@@ -1,6 +1,6 @@
 //! WAVE_FORMAT_EXTENSIBLE 浮点 WAV。尺寸溢出时按 EBU Tech 3306 将预留的 JUNK 块回填为 RF64 的 ds64。
 
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use wavesprig_core::StreamFormat;
 
@@ -84,21 +84,12 @@ impl<W: Write + Seek> WavWriter<W> {
         })
     }
 
-    /// 写 `frames` 帧静音，用于按时间补齐缺口。
     pub fn write_silence(&mut self, frames: u64) -> io::Result<()> {
-        const ZEROS: [u8; 4096] = [0; 4096];
         let bytes = frames
             .checked_mul(u64::from(self.block_align))
             .ok_or(io::ErrorKind::InvalidInput)?;
         self.append(bytes, |inner| {
-            let mut left = bytes;
-            while left > 0 {
-                let n = left.min(ZEROS.len() as u64) as usize;
-                #[expect(clippy::indexing_slicing, reason = "n 不超过静音缓冲区长度")]
-                inner.write_all(&ZEROS[..n])?;
-                left -= n as u64;
-            }
-            Ok(())
+            io::copy(&mut io::repeat(0).take(bytes), inner).map(drop)
         })
     }
 
@@ -118,7 +109,7 @@ impl<W: Write + Seek> WavWriter<W> {
         Ok(())
     }
 
-    pub fn frames(&self) -> u64 {
+    fn frames(&self) -> u64 {
         self.data_bytes / u64::from(self.block_align)
     }
 

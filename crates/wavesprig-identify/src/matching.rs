@@ -43,30 +43,17 @@ const ENTER_VOTES: u32 = 2;
 const DROP_MISSES: u32 = 2;
 const LAG_TOLERANCE: usize = 2;
 
+// 零的对数为负无穷，负数和 NaN 得 NaN；max 忽略 NaN，结果都是下限。
 pub(crate) fn to_db(peak: f32) -> f32 {
-    if peak.is_nan() || peak <= 0.0 {
-        FLOOR_DB
-    } else {
-        (20.0 * peak.log10()).max(FLOOR_DB)
-    }
+    (20.0 * peak.log10()).max(FLOOR_DB)
 }
 
-#[derive(Clone, Copy)]
-struct Slot {
-    frame: u64,
-    db: f32,
-}
-
-const EMPTY: Slot = Slot {
-    frame: u64::MAX,
-    db: FLOOR_DB,
-};
-
-pub(crate) struct FrameRing(Box<[Slot; RING]>);
+// 每槽为帧号和该帧的峰值。
+pub(crate) struct FrameRing(Box<[Option<(u64, f32)>; RING]>);
 
 impl Default for FrameRing {
     fn default() -> Self {
-        Self(Box::new([EMPTY; RING]))
+        Self(Box::new([None; RING]))
     }
 }
 
@@ -76,17 +63,16 @@ impl Default for FrameRing {
 )]
 impl FrameRing {
     pub(crate) fn put(&mut self, frame: u64, db: f32) {
-        let slot = &mut self.0[(frame % RING as u64) as usize];
-        if slot.frame == frame {
-            slot.db = slot.db.max(db);
-        } else if slot.frame == u64::MAX || slot.frame < frame {
-            *slot = Slot { frame, db };
+        match &mut self.0[(frame % RING as u64) as usize] {
+            Some((at, held)) if *at == frame => *held = held.max(db),
+            Some((at, _)) if *at > frame => {}
+            slot => *slot = Some((frame, db)),
         }
     }
 
     fn get(&self, frame: u64) -> Option<f32> {
-        let slot = self.0[(frame % RING as u64) as usize];
-        (slot.frame == frame).then_some(slot.db)
+        let (at, db) = self.0[(frame % RING as u64) as usize]?;
+        (at == frame).then_some(db)
     }
 
     fn held(&self, frame: u64) -> Option<f32> {
@@ -240,10 +226,10 @@ impl Target {
 }
 
 struct Ranking {
-    best: usize,
+    app: Option<App>,
     lag: usize,
     r: f64,
-    runner_up: f64,
+    margin: f64,
 }
 
 struct Streak {
@@ -270,7 +256,7 @@ impl Matcher {
         self.next.get_or_insert(frame);
     }
 
-    pub(crate) fn sessions(&self) -> impl Iterator<Item = SessionId> + '_ {
+    pub(crate) fn sessions(&self) -> impl Iterator<Item = SessionId> {
         self.targets.iter().flat_map(|t| t.sessions.iter().copied())
     }
 
@@ -299,13 +285,8 @@ impl Matcher {
                     .map(|s| s.id),
             );
         }
-        if self
-            .streak
-            .as_ref()
-            .is_some_and(|s| !self.targets.iter().any(|t| t.app == s.app))
-        {
-            self.streak = None;
-        }
+        self.streak
+            .take_if(|s| !self.targets.iter().any(|t| t.app == s.app));
     }
 
     pub(crate) fn idle(&mut self, until: u64) {
@@ -375,11 +356,10 @@ impl Matcher {
             self.half = 1;
             self.previous = None;
         } else {
-            let verdict = self.evaluate();
-            self.reset_window();
-            if let Some(ranking) = verdict {
-                self.conclude(&ranking, guess);
+            if let Some(ranking) = self.evaluate() {
+                self.conclude(ranking, guess);
             }
+            self.reset_window();
         }
     }
 
@@ -394,89 +374,67 @@ impl Matcher {
     }
 
     fn evaluate(&self) -> Option<Ranking> {
-        let first = self.stream[0].usable()?;
-        let second = self.stream[1].usable()?;
+        let min_pairs = [self.stream[0].usable()?, self.stream[1].usable()?];
         if self.targets.len() < 2 {
             return None;
         }
         let frames = f64::from(self.stream[0].n + self.stream[1].n);
-        let mut best: Option<(usize, usize, f64)> = None;
+        let mut best: Option<(&Target, usize, f64)> = None;
         let mut runner_up = f64::NEG_INFINITY;
-        for (i, target) in self.targets.iter().enumerate() {
+        for target in &self.targets {
             if f64::from(target.coverage) < MIN_COVERAGE * frames {
                 return None;
             }
-            let (r, lag) = target.best([first, second]).unwrap_or((0.0, 0));
+            let (r, lag) = target.best(min_pairs).unwrap_or((0.0, 0));
             match best {
-                Some((_, _, top)) if r <= top => runner_up = runner_up.max(r),
+                Some((.., top)) if r <= top => runner_up = runner_up.max(r),
                 _ => {
-                    runner_up = runner_up.max(best.map_or(f64::NEG_INFINITY, |b| b.2));
-                    best = Some((i, lag, r));
+                    runner_up = best.map_or(f64::NEG_INFINITY, |(.., top)| top);
+                    best = Some((target, lag, r));
                 }
             }
         }
-        let (best, lag, r) = best?;
+        let (target, lag, r) = best?;
         Some(Ranking {
-            best,
+            app: target.app.clone(),
             lag,
             r,
-            runner_up,
+            margin: r - runner_up,
         })
     }
 
-    fn conclude(&mut self, ranking: &Ranking, guess: &mut Option<App>) {
-        let &Ranking {
-            best,
-            lag,
-            r,
-            runner_up,
-        } = ranking;
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "best 来自 evaluate 对 targets 的枚举，重置窗口不改变候选列表"
-        )]
-        let app = &self.targets[best].app;
-        let enter = r >= ENTER_R && r - runner_up >= ENTER_MARGIN;
-        let keep = r >= KEEP_R && r - runner_up >= KEEP_MARGIN;
-        if let Some(current) = guess {
-            if app.as_ref() == Some(current) && keep {
-                self.misses = 0;
-                return;
+    fn conclude(&mut self, best: Ranking, guess: &mut Option<App>) {
+        let enter = best.r >= ENTER_R && best.margin >= ENTER_MARGIN;
+        let keep = best.r >= KEEP_R && best.margin >= KEEP_MARGIN;
+        if guess.is_some() && *guess == best.app && keep {
+            self.misses = 0;
+        } else if enter {
+            // 入选门限严于保留门限，已有推测时到这里的必是对手，先撤回。
+            // 此时 streak 只会属于原推测，对手从一票计起。
+            *guess = None;
+            self.misses = 0;
+            let votes = self
+                .streak
+                .as_ref()
+                .filter(|s| s.app == best.app && s.lag.abs_diff(best.lag) <= LAG_TOLERANCE)
+                .map_or(1, |s| s.votes + 1);
+            if votes >= ENTER_VOTES {
+                guess.clone_from(&best.app);
             }
-            if app.as_ref() != Some(current) && enter {
-                *guess = None;
-                self.misses = 0;
-                self.streak = Some(Streak {
-                    app: app.clone(),
-                    lag,
-                    votes: 1,
-                });
-                return;
-            }
+            self.streak = Some(Streak {
+                app: best.app,
+                lag: best.lag,
+                votes,
+            });
+        } else if guess.is_none() {
+            self.streak = None;
+        } else {
             self.misses += 1;
             if self.misses >= DROP_MISSES {
                 *guess = None;
                 self.misses = 0;
                 self.streak = None;
             }
-            return;
-        }
-        if !enter {
-            self.streak = None;
-            return;
-        }
-        let votes = match &self.streak {
-            Some(s) if s.app == *app && s.lag.abs_diff(lag) <= LAG_TOLERANCE => s.votes + 1,
-            _ => 1,
-        };
-        self.streak = Some(Streak {
-            app: app.clone(),
-            lag,
-            votes,
-        });
-        if votes >= ENTER_VOTES && app.is_some() {
-            guess.clone_from(app);
-            self.misses = 0;
         }
     }
 }

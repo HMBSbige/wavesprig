@@ -5,7 +5,6 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
 use std::hash::{BuildHasher, RandomState};
-use std::mem::{offset_of, size_of};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
@@ -58,17 +57,6 @@ struct AudioData {
     frames: u32,
     timestamp: u64,
 }
-
-const _: () = {
-    assert!(size_of::<VideoInfo>() == 56);
-    assert!(offset_of!(VideoInfo, output_format) == 32);
-    assert!(offset_of!(VideoInfo, gpu_conversion) == 40);
-    assert!(offset_of!(VideoInfo, colorspace) == 44);
-    assert!(offset_of!(VideoInfo, scale_type) == 52);
-    assert!(size_of::<AudioInfo>() == 8);
-    assert!(size_of::<AudioData>() == 80);
-    assert!(offset_of!(AudioData, timestamp) == 72);
-};
 
 type Opaque = *mut c_void;
 type CaptureFn = unsafe extern "C" fn(*mut c_void, Opaque, *const AudioData, bool);
@@ -234,7 +222,7 @@ impl Host {
         let thread = thread::spawn({
             let stop = Arc::clone(&stop);
             move || {
-                let (_hub, writer) = open_writer(endpoint, std::iter::empty::<&str>()).unwrap();
+                let (_hub, writer) = open_writer(endpoint, None).unwrap();
                 let format = StreamFormat::new(RATE, 2, ChannelMask::STEREO).unwrap();
                 let (frequency, opened) = (qpc_frequency(), qpc_now());
                 let mut streams: Vec<_> = levels
@@ -584,7 +572,7 @@ impl<'a> Props<'a> {
     fn shown_in(&self, group: &str) -> Vec<String> {
         let obs = self.obs;
         let mut names = Vec::new();
-        // SAFETY: 组属性有效；遍历期间属性集不变。
+        // SAFETY: 组属性有效；遍历期间属性集不变，没有下一项时 obs_property_next 置空。
         unsafe {
             let mut property =
                 (obs.obs_properties_first)((obs.obs_property_group_content)(self.get(group)));
@@ -592,9 +580,7 @@ impl<'a> Props<'a> {
                 if (obs.obs_property_visible)(property) {
                     names.push(text((obs.obs_property_name)(property)));
                 }
-                if !(obs.obs_property_next)(&raw mut property) {
-                    break;
-                }
+                (obs.obs_property_next)(&raw mut property);
             }
         }
         names
@@ -660,8 +646,8 @@ fn before_next_frame<T>(obs: &Obs, body: impl FnOnce() -> T) -> T {
     })
 }
 
-fn assert_status(obs: &Obs, source: Opaque, expected: &str) {
-    let status = Props::of(obs, source).description("status");
+fn assert_status(props: &Props<'_>, expected: &str) {
+    let status = props.description("status");
     assert!(status.contains(expected), "应为“{expected}”：{status}");
 }
 
@@ -921,25 +907,21 @@ fn confirm_page(
 
 fn status_follows_changes(obs: &Obs, probe: &Probe<'_>, device: &str) {
     let props = Props::of(obs, probe.source);
-    let check = |expected: &str| {
-        let status = props.description("status");
-        assert!(status.contains(expected), "应为“{expected}”：{status}");
-    };
     let set = |name: &str, value: &str| {
         assert!(props.change(probe, name, |s| set_string(obs, s, name, value)));
     };
-    check("正在接收");
+    assert_status(&props, "正在接收");
     for _ in 0..2 {
         set("scope_mode", "include");
-        check("不在采集范围内");
+        assert_status(&props, "不在采集范围内");
         set("scope_mode", "all");
-        check("正在接收");
+        assert_status(&props, "正在接收");
     }
     let missing = random_endpoint().mmdevice_id();
     set("device_id", &missing);
-    check("未启用");
+    assert_status(&props, "未启用");
     set("device_id", device);
-    check("正在接收");
+    assert_status(&props, "正在接收");
 }
 
 /// # Safety
@@ -1148,7 +1130,7 @@ fn run(dir: &Path, appdata: &Path) {
         {
             let props = Props::of(&obs, source);
             assert!(props.click("refresh", source));
-            assert!(props.description("status").contains("未使用"));
+            assert_status(&props, "未使用");
             let items = props.items("device_id");
             assert_eq!(items[0].1, "default");
             let saved = items.last().unwrap();
@@ -1165,17 +1147,13 @@ fn run(dir: &Path, appdata: &Path) {
         (obs.obs_set_output_source)(0, (obs.obs_scene_get_source)(scene));
         let item = before_next_frame(&obs, || {
             let item = (obs.obs_scene_add)(scene, source);
-            assert_status(&obs, source, "正在接收");
+            assert_status(&Props::of(&obs, source), "正在接收");
             item
         });
         wait_until("接收", || captured.chunks.lock().unwrap().len() > 30);
         thread::sleep(Duration::from_millis(300));
         check_stream(&captured.collect(Duration::from_secs(1)));
-        assert!(
-            Props::of(&obs, source)
-                .description("status")
-                .contains("正在接收")
-        );
+        assert_status(&Props::of(&obs, source), "正在接收");
 
         let second = (obs.obs_source_create)(
             SOURCE_ID.as_ptr(),
@@ -1199,9 +1177,9 @@ fn run(dir: &Path, appdata: &Path) {
         assert!((obs.obs_sceneitem_set_visible)(item, false));
         thread::sleep(Duration::from_millis(300));
         assert!(captured.collect(Duration::from_millis(300)).is_empty());
-        assert_status(&obs, source, "未使用");
+        assert_status(&Props::of(&obs, source), "未使用");
         assert!((obs.obs_sceneitem_set_visible)(item, true));
-        assert_status(&obs, source, "正在接收");
+        assert_status(&Props::of(&obs, source), "正在接收");
         wait_until("重新显示后接收", || {
             captured.chunks.lock().unwrap().len() > 30
         });
@@ -1212,8 +1190,7 @@ fn run(dir: &Path, appdata: &Path) {
         (obs.obs_source_update)(source, other);
         thread::sleep(Duration::from_millis(500));
         check_silent(&captured.collect(Duration::from_millis(600)));
-        let status = Props::of(&obs, source).description("status");
-        assert!(status.contains("未启用"), "{status}");
+        assert_status(&Props::of(&obs, source), "未启用");
         // 源与创建时传入的设置对象共享同一份数据，换回要用新的对象。
         let back = (obs.obs_data_create)();
         (obs.obs_data_set_string)(back, c"device_id".as_ptr(), device.as_ptr());

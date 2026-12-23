@@ -17,13 +17,13 @@ use crate::elevate::{self, Launcher, SystemLauncher};
 use crate::health::{self, BypassTracker, FAILURE_RECENT, Inputs};
 use crate::inventory::{self, SystemReader};
 use crate::model::{
-    Action, CaptureView, Command, ConfirmFailure, Live, Monitor as MonitorInfo, MonitorError,
-    ObsResult, Preview, PreviewState, PreviewSupport, Recording, RecordingError, RecordingProgress,
+    Action, Command, ConfirmFailure, Live, Monitor as MonitorInfo, MonitorError, ObsResult,
+    Preview, PreviewState, PreviewSupport, Recording, RecordingError, RecordingProgress,
     RecordingState, Snapshot, Task, TaskOutcome, TaskState, TaskStep,
 };
 use crate::monitor::{Monitor, Observers, system_observers};
 use crate::preferences::{self, Preferences};
-use crate::preview::{PreviewError, PreviewPort, Previewing, system_preview};
+use crate::preview::{PreviewError, PreviewPort, Previewing, SystemPreview};
 use crate::record::Recorder;
 use crate::settings::SettingsModel;
 use crate::update::{self, Updater};
@@ -66,7 +66,7 @@ impl Config {
             recordings_dir: recordings,
             launcher: Arc::new(SystemLauncher),
             observers: system_observers(),
-            preview: system_preview(),
+            preview: Arc::new(SystemPreview),
         })
     }
 }
@@ -175,7 +175,6 @@ struct Worker {
     settings: SettingsModel,
     updater: Updater,
     dirty: bool,
-    refresh_at: Option<Instant>,
     next_inventory: Instant,
     next_health: Instant,
     next_live: Instant,
@@ -209,9 +208,9 @@ impl Worker {
         let view = Snapshot {
             loading: true,
             language: preferences.language,
-            capture: CaptureView {
+            capture: CaptureScope {
                 rule: preferences.capture,
-                ..CaptureView::default()
+                ..CaptureScope::default()
             },
             settings: Arc::new(settings.view()),
             recordings_dir: config.recordings_dir.clone(),
@@ -234,7 +233,6 @@ impl Worker {
             previewing: None,
             recording: None,
             dirty: true,
-            refresh_at: None,
             next_inventory: now,
             next_health: now,
             next_live: now,
@@ -250,9 +248,6 @@ impl Worker {
                 .next_health
                 .min(self.next_settings)
                 .min(self.next_inventory);
-            if let Some(at) = self.refresh_at {
-                deadline = deadline.min(at);
-            }
             if self.monitor.is_some() {
                 deadline = deadline.min(self.next_live);
             }
@@ -271,7 +266,7 @@ impl Worker {
 
     fn tick(&mut self) {
         let now = Instant::now();
-        if self.refresh_at.is_some_and(|at| now >= at) || now >= self.next_inventory {
+        if now >= self.next_inventory {
             self.refresh_inventory(now);
         }
         if now >= self.next_health {
@@ -297,11 +292,11 @@ impl Worker {
         match message {
             Message::Command(command) => self.command(command),
             Message::DevicesChanged => {
-                self.refresh_at.get_or_insert(Instant::now() + DEBOUNCE);
+                self.next_inventory = self.next_inventory.min(Instant::now() + DEBOUNCE);
             }
             Message::Task(state) => {
                 if !matches!(state, TaskState::Running { .. }) {
-                    self.refresh_at = Some(Instant::now());
+                    self.next_inventory = Instant::now();
                 }
                 if let Some(task) = &mut self.view.task {
                     task.state = state;
@@ -324,7 +319,7 @@ impl Worker {
         self.dirty = true;
         match command {
             Command::Refresh => {
-                self.refresh_at = Some(Instant::now());
+                self.next_inventory = Instant::now();
                 self.refresh_obs(None);
             }
             Command::Run { action, endpoint } => self.run_task(action, endpoint),
@@ -348,7 +343,7 @@ impl Worker {
                 self.sync_settings();
             }
             Command::SaveSettings => {
-                let _ = self.settings.save();
+                self.settings.save();
                 self.sync_settings();
             }
             Command::RevertSettings => {
@@ -356,7 +351,7 @@ impl Worker {
                 self.sync_settings();
             }
             Command::ResetSettings => {
-                let _ = self.settings.reset();
+                self.settings.reset();
                 self.sync_settings();
             }
             Command::RefreshObs => self.refresh_obs(None),
@@ -430,16 +425,9 @@ impl Worker {
             preferences::save(&self.config.preferences, &preferences).err();
     }
 
-    fn scope(&self) -> CaptureScope {
-        CaptureScope {
-            rule: self.view.capture.rule.clone(),
-            streams: self.view.capture.streams.clone(),
-        }
-    }
-
     fn apply_scope(&self) {
         if let Some(monitor) = &self.monitor {
-            monitor.set_scope(self.scope());
+            monitor.set_scope(self.view.capture.clone());
         }
     }
 
@@ -540,15 +528,13 @@ impl Worker {
     }
 
     fn start_monitor(&mut self, endpoint: EndpointId) {
-        if self
-            .monitor
-            .as_ref()
-            .is_some_and(|m| m.endpoint() == endpoint)
+        // 录音期间不切换监测对象，以免录音中断。
+        if self.recording.is_some()
+            || self
+                .monitor
+                .as_ref()
+                .is_some_and(|m| m.endpoint() == endpoint)
         {
-            return;
-        }
-        if self.recording.is_some() {
-            // 录音期间不切换监测对象，以免录音中断。
             return;
         }
         self.stop_monitor();
@@ -561,7 +547,7 @@ impl Worker {
             endpoint,
             self.settings.route(endpoint),
             rate,
-            self.scope(),
+            self.view.capture.clone(),
             observer,
         );
         let (error, preview_support) = match started {
@@ -700,7 +686,6 @@ impl Worker {
     }
 
     fn refresh_inventory(&mut self, now: Instant) {
-        self.refresh_at = None;
         self.next_inventory = now + INVENTORY_INTERVAL;
         self.view.loading = false;
         let result = self

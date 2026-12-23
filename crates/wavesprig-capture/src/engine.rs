@@ -1,34 +1,16 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use wavesprig_core::{OutputLayout, ProcessIdentity, Qpc, QpcFrequency, StreamFormat, StreamKey};
-use wavesprig_dsp::{
-    ChannelMatrix, DEFAULT_CEILING_DB, Limiter, MixGains, SincKernel, SmoothedGain, db_to_gain,
-};
+use wavesprig_dsp::{ChannelMatrix, Limiter, MixGains, SincKernel, SmoothedGain, db_to_gain};
 use wavesprig_transport::STREAM_SLOTS;
 
 use crate::hub::{HubLink, HubState, Selection};
 use crate::source::{Read, Source, Start, StreamInfo, StreamSource, block_samples};
-use crate::stream::{Stream, StreamCounters, StreamSetup, StreamState, Timeline};
+use crate::stream::{Stream, StreamCounters, StreamState, Timeline};
 
 const GAIN_RAMP: Duration = Duration::from_millis(20);
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct EngineConfig {
-    qpc_frequency: QpcFrequency,
-    /// 输出采样率，块长为其 1/100（10 ms）。
-    pub sample_rate: u32,
-}
-
-impl EngineConfig {
-    pub fn new(qpc_frequency: QpcFrequency) -> Self {
-        Self {
-            qpc_frequency,
-            sample_rate: 48_000,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MixConfig {
@@ -50,29 +32,9 @@ impl Default for MixConfig {
             gains: MixGains::default(),
             output_gain: 1.0,
             limiter: true,
-            ceiling: db_to_gain(DEFAULT_CEILING_DB),
+            ceiling: db_to_gain(-1.0),
             latency: Duration::from_millis(40),
         }
-    }
-}
-
-/// 仅传递增益值，不发布其他状态，读写可用 Relaxed。
-#[derive(Debug)]
-pub struct SharedGain(AtomicU32);
-
-impl SharedGain {
-    pub fn set(&self, gain: f32) {
-        self.0.store(gain.to_bits(), Ordering::Relaxed);
-    }
-
-    pub fn get(&self) -> f32 {
-        f32::from_bits(self.0.load(Ordering::Relaxed))
-    }
-}
-
-impl Default for SharedGain {
-    fn default() -> Self {
-        Self(AtomicU32::new(1.0_f32.to_bits()))
     }
 }
 
@@ -102,15 +64,15 @@ impl<'a> AudioBlock<'a> {
         &self.planar[channel * self.frames..][..self.frames]
     }
 
-    pub fn write_interleaved(&self, out: &mut [f32]) {
-        assert!(out.len() >= self.planar.len(), "output buffer too small");
-        let channels = self.channels();
+    pub fn interleaved(&self) -> Vec<f32> {
+        let mut out = vec![0.0; self.planar.len()];
         for (c, samples) in self.planar.chunks_exact(self.frames).enumerate() {
-            let output = out.iter_mut().skip(c).step_by(channels);
+            let output = out.iter_mut().skip(c).step_by(self.channels());
             for (y, &x) in output.zip(samples) {
                 *y = x;
             }
         }
+        out
     }
 }
 
@@ -139,11 +101,11 @@ pub struct EngineStatus {
 /// 调用方用当前 QPC 反复取块直到返回 `None`。流、选择与配置不变时不分配。
 pub struct Engine<S: Source> {
     link: HubLink<S>,
-    config: EngineConfig,
+    frequency: QpcFrequency,
     mix: MixConfig,
     selection: Selection,
     streams: Vec<Stream<S::Stream>>,
-    kernels: Vec<(u32, Arc<SincKernel>)>,
+    kernels: BTreeMap<u32, Arc<SincKernel>>,
     read_buf: Vec<f32>,
     epoch: Option<u64>,
     timeline: Timeline,
@@ -152,27 +114,32 @@ pub struct Engine<S: Source> {
     limiter: Limiter,
     output_gain: SmoothedGain,
     endpoint: SmoothedGain,
-    endpoint_gain: SharedGain,
     retired: StreamCounters,
     now: Qpc,
 }
 
 impl<S: Source> Engine<S> {
-    pub fn new(source: S, config: EngineConfig, mix: MixConfig, selection: Selection) -> Self {
-        let rate = config.sample_rate;
+    /// 输出采样率为 `rate`，块长为其 1/100（10 ms）。
+    pub fn new(
+        source: S,
+        frequency: QpcFrequency,
+        rate: u32,
+        mix: MixConfig,
+        selection: Selection,
+    ) -> Self {
         assert!(rate >= 100, "output sample rate is too low");
-        let ticks = config.qpc_frequency.hz() as f64;
+        let ticks = frequency.hz() as f64;
         let block = rate as usize / 100;
         let ramp = (GAIN_RAMP.as_secs_f64() * f64::from(rate)) as usize;
         let mut limiter = Limiter::new(mix.layout.channels(), rate, mix.ceiling);
         limiter.set_enabled(mix.limiter);
         Self {
-            link: HubLink::new(source, config.qpc_frequency),
-            config,
+            link: HubLink::new(source, frequency),
+            frequency,
             mix,
             selection,
             streams: Vec::with_capacity(STREAM_SLOTS),
-            kernels: Vec::new(),
+            kernels: BTreeMap::new(),
             read_buf: Vec::new(),
             epoch: None,
             timeline: Timeline {
@@ -187,14 +154,13 @@ impl<S: Source> Engine<S> {
             limiter,
             output_gain: SmoothedGain::new(mix.output_gain, ramp),
             endpoint: SmoothedGain::new(1.0, ramp),
-            endpoint_gain: SharedGain::default(),
             retired: StreamCounters::default(),
             now: Qpc::default(),
         }
     }
 
-    pub fn endpoint_gain(&self) -> &SharedGain {
-        &self.endpoint_gain
+    pub fn set_endpoint_gain(&mut self, gain: f32) {
+        self.endpoint.set_target(gain);
     }
 
     pub fn source(&self) -> &S {
@@ -282,11 +248,7 @@ impl<S: Source> Engine<S> {
         }
 
         // 预算内从头读，超出预算的旧数据已赶不上时间线。
-        let budget = Qpc::from_nanos(
-            self.mix.latency.as_nanos() as u64,
-            self.config.qpc_frequency,
-        )
-        .ticks();
+        let budget = Qpc::from_duration(self.mix.latency, self.frequency).ticks();
         let revive = |info: &StreamInfo| {
             if now.saturating_sub(info.key.opened.ticks()) <= budget {
                 Some(Start::Earliest)
@@ -318,33 +280,31 @@ impl<S: Source> Engine<S> {
 
     fn add_stream(&mut self, info: StreamInfo, reader: S::Stream) {
         let input_rate = info.format.sample_rate();
-        let kernel = if let Some((_, k)) = self.kernels.iter().find(|(r, _)| *r == input_rate) {
-            Arc::clone(k)
-        } else {
-            let k = Arc::new(SincKernel::new(input_rate, self.timeline.rate));
-            self.kernels.push((input_rate, Arc::clone(&k)));
-            k
-        };
+        let kernel = self
+            .kernels
+            .entry(input_rate)
+            .or_insert_with(|| Arc::new(SincKernel::new(input_rate, self.timeline.rate)));
         let required = reader.max_block_samples();
         if self.read_buf.len() < required {
             self.read_buf.resize(required, 0.0);
         }
         let matrix = ChannelMatrix::new(info.format, self.mix.layout, &self.mix.gains);
         // 同一 Hub 共用设备时钟，沿用跟踪最久的流的漂移估计。
-        let drift = self
+        let drift_ppm = self
             .streams
             .iter()
             .filter_map(|s| Some((s.locked_at?, s.drift_ppm())))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map_or(0.0, |(_, ppm)| ppm);
-        let setup = StreamSetup {
-            kernel,
+        self.streams.push(Stream::new(
+            info,
+            reader,
+            self.timeline,
+            Arc::clone(kernel),
             matrix,
-            latency: self.mix.latency,
-            drift_ppm: drift,
-        };
-        self.streams
-            .push(Stream::new(info, reader, setup, self.timeline));
+            self.mix.latency,
+            drift_ppm,
+        ));
     }
 
     fn render(&mut self, epoch: u64) -> AudioBlock<'_> {
@@ -358,23 +318,17 @@ impl<S: Source> Engine<S> {
                 }
             }
         }
-        let retired = &mut self.retired;
-        self.streams.retain(|s| {
-            let done = s.finished();
-            if done {
-                add_counters(retired, &s.counters);
-            }
-            !done
-        });
+        for s in self.streams.extract_if(.., |s| s.finished()) {
+            add_counters(&mut self.retired, &s.counters);
+        }
 
-        self.endpoint.set_target(self.endpoint_gain.get());
         self.endpoint.apply(&mut self.bus, block);
         self.output_gain.apply(&mut self.bus, block);
         self.limiter.process(&mut self.bus, block);
 
         self.next_frame += block as i64;
         let first = n0 - self.limiter.latency() as i64;
-        let offset = (i128::from(first) * i128::from(self.config.qpc_frequency.hz()))
+        let offset = (i128::from(first) * i128::from(self.frequency.hz()))
             .div_euclid(i128::from(self.timeline.rate));
         let time = i128::from(epoch) + self.timeline.origin as i128 + offset;
         AudioBlock {
@@ -398,7 +352,7 @@ impl<S: Source> Engine<S> {
                 StreamStatus {
                     key: s.info.key,
                     format: s.info.format,
-                    state: s.state(self.now, self.config.qpc_frequency),
+                    state: s.state(self.now, self.frequency),
                     drift_ppm: s.drift_ppm(),
                     buffered: s.buffered_seconds(),
                     counters: s.counters,
@@ -411,9 +365,7 @@ impl<S: Source> Engine<S> {
                 .state(streams.iter().any(|s| s.state == StreamState::Receiving)),
             host: self.link.host,
             streams,
-            unselected_receiving: self
-                .link
-                .skipped_receiving(self.now, self.config.qpc_frequency),
+            unselected_receiving: self.link.skipped_receiving(self.now, self.frequency),
             totals,
         }
     }

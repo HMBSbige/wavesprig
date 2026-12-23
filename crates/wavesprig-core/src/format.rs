@@ -44,7 +44,6 @@ impl StreamFormat {
     }
 }
 
-/// [`StreamFormat::new`] 拒绝的参数。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormatError {
     ZeroSampleRate,

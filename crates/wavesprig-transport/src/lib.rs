@@ -46,7 +46,7 @@ pub use diag::{Failure, FailureCode, HubDiagnostics};
 #[cfg(feature = "testing")]
 pub use heap::HeapMemory;
 use layout::VERSION;
-pub use layout::{BLOCKS_PER_STREAM, HUB_SIZE, METADATA_SIZE, STREAM_SLOTS, ring_frames};
+pub use layout::{BLOCKS_PER_STREAM, HUB_SIZE, METADATA_SIZE, STREAM_SLOTS};
 pub use memory::{CommitError, LayoutError, SharedMemory, WritableMemory};
 pub use reader::{BlockHeader, HubReader, Read, Start, StreamInfo, StreamReader};
 pub use writer::{BlockInfo, HubWriter, OpenError, PushError, Samples, StreamWriter};

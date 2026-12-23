@@ -31,14 +31,6 @@ impl AppName {
     }
 }
 
-impl FromStr for AppName {
-    type Err = AppNameError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::new(s)
-    }
-}
-
 impl PartialEq for AppName {
     fn eq(&self, other: &Self) -> bool {
         self.folded().eq(other.folded())
@@ -115,7 +107,7 @@ impl FromStr for App {
         if s == SYSTEM_SOUNDS {
             Ok(Self::SystemSounds)
         } else {
-            s.parse().map(Self::Process)
+            AppName::new(s).map(Self::Process)
         }
     }
 }

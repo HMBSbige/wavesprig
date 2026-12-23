@@ -107,39 +107,29 @@ fn slots(rows: &[StreamRow]) -> Vec<usize> {
 fn rows_keep_first_seen_order_and_sink_long_idle_streams() {
     let mut rows = Rows::default();
     let all = rule(CaptureMode::All, &[]);
-    let [a, b, c] = attributions(&[0, 1, 2], &[]).try_into().unwrap();
     let t0 = Instant::now();
-    let first = observation(vec![observed(2, c.clone(), true, 0.1)]);
-    rows.update(t0, &first, None, &Selection::All, &all);
+    let mut update = |seconds, observation: &Observation| {
+        let now = t0 + Duration::from_secs(seconds);
+        rows.update(now, observation, None, &Selection::All, &all)
+    };
+    let [a, b, c] = attributions(&[0, 1, 2], &[]).try_into().unwrap();
+    update(0, &observation(vec![observed(2, c.clone(), true, 0.1)]));
     let both = observation(vec![
         observed(0, a.clone(), true, 0.9),
         observed(2, c.clone(), true, 0.01),
     ]);
-    let shown = rows.update(t0, &both, None, &Selection::All, &all);
-    assert_eq!(slots(&shown), [2, 0]);
+    assert_eq!(slots(&update(0, &both)), [2, 0]);
 
     let paused = observation(vec![
         observed(0, a.clone(), true, 0.5),
         observed(2, c.clone(), false, 0.0),
         observed(1, b.clone(), true, 0.2),
     ]);
-    let shown = rows.update(
-        t0 + Duration::from_secs(3),
-        &paused,
-        None,
-        &Selection::All,
-        &all,
-    );
+    let shown = update(3, &paused);
     assert_eq!(slots(&shown), [2, 0, 1]);
     assert!(!shown[0].receiving && !shown[0].dormant);
 
-    let shown = rows.update(
-        t0 + Duration::from_secs(6),
-        &paused,
-        None,
-        &Selection::All,
-        &all,
-    );
+    let shown = update(6, &paused);
     assert_eq!(slots(&shown), [0, 1, 2]);
     assert!(shown[2].dormant);
     let resumed = observation(vec![
@@ -147,41 +137,32 @@ fn rows_keep_first_seen_order_and_sink_long_idle_streams() {
         observed(2, c, true, 0.3),
         observed(1, b, true, 0.2),
     ]);
-    let shown = rows.update(
-        t0 + Duration::from_secs(7),
-        &resumed,
-        None,
-        &Selection::All,
-        &all,
-    );
-    assert_eq!(slots(&shown), [2, 0, 1]);
+    assert_eq!(slots(&update(7, &resumed)), [2, 0, 1]);
 }
 
 #[test]
 fn ended_streams_disappear_at_once_and_levels_fall_gradually() {
     let mut rows = Rows::default();
     let all = rule(CaptureMode::All, &[]);
-    let [a, b] = attributions(&[0, 1], &[]).try_into().unwrap();
     let now = Instant::now();
-    let loud = observation(vec![
+    let mut update =
+        |observation: &Observation| rows.update(now, observation, None, &Selection::All, &all);
+    let [a, b] = attributions(&[0, 1], &[]).try_into().unwrap();
+    update(&observation(vec![
         observed(0, a.clone(), true, 0.8),
         observed(1, b.clone(), true, 0.5),
-    ]);
-    rows.update(now, &loud, None, &Selection::All, &all);
+    ]));
     // 观察快照会短暂保留已结束的流，界面应立即移除。
     let mut ended = observed(1, b, false, 0.0);
     ended.open = false;
     let quiet = observation(vec![observed(0, a, true, 0.0), ended]);
-    let shown = rows.update(now, &quiet, None, &Selection::All, &all);
+    let shown = update(&quiet);
     assert_eq!(slots(&shown), [0]);
     assert!((shown[0].level - 0.8 * LEVEL_FALL).abs() < 1e-6);
     for _ in 0..40 {
-        rows.update(now, &quiet, None, &Selection::All, &all);
+        update(&quiet);
     }
-    assert_eq!(
-        rows.update(now, &quiet, None, &Selection::All, &all)[0].level,
-        0.0
-    );
+    assert_eq!(update(&quiet)[0].level, 0.0);
 }
 
 #[test]
