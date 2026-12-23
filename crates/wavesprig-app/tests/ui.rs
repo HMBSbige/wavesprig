@@ -228,7 +228,26 @@ fn snapshot() -> Snapshot {
         report: None,
         language: None,
         capture: CaptureView::default(),
+        update: UpdateView {
+            auto_check: true,
+            state: UpdateState::UpToDate,
+        },
+        preferences_error: None,
     }
+}
+
+fn release() -> Release {
+    Release {
+        version: Version([0, 2, 0]),
+        size: 9_000_000,
+        ..Release::default()
+    }
+}
+
+fn updating(state: UpdateState) -> Snapshot {
+    let mut snapshot = snapshot();
+    snapshot.update.state = state;
+    snapshot
 }
 
 fn finished(action: Action, endpoint: Option<EndpointId>, output: Output) -> Task {
@@ -806,6 +825,113 @@ fn obs_and_recovery_pages() {
     assert!(take(&mut h).is_empty());
     click(&mut h, "导出诊断报告");
     assert_eq!(take(&mut h), [Command::ExportDiagnostics]);
+}
+
+#[test]
+fn new_version_is_highlighted_and_installed_on_request() {
+    let mut h = harness(snapshot(), ui_state(SPEAKERS, Page::Update));
+    h.run_steps(3);
+    assert!(h.query_by_label("已是最新版本").is_some());
+    assert!(h.query_by_label("更新并重启").is_none());
+    click(&mut h, "立即检查");
+    click(&mut h, "自动检查更新");
+    assert_eq!(
+        take(&mut h),
+        [Command::CheckForUpdates, Command::SetAutoUpdateCheck(false)]
+    );
+
+    let available = updating(UpdateState::Available(release()));
+    let mut h = harness(
+        available.clone(),
+        ui_state(SPEAKERS, Page::Endpoint(Tab::Overview)),
+    );
+    h.run_steps(3);
+    click(&mut h, "可更新到 0.2.0");
+    assert_eq!(h.state().ui.page, Page::Update);
+    click(&mut h, "查看更新内容");
+    click(&mut h, "更新并重启");
+    assert_eq!(
+        take(&mut h),
+        [Command::OpenReleasePage, Command::InstallUpdate]
+    );
+
+    let mut recording = available;
+    recording.recording = Some(Recording {
+        endpoint: SPEAKERS,
+        state: RecordingState::Recording,
+    });
+    h.state_mut().snapshot = recording;
+    h.run_steps(2);
+    assert!(h.query_by_label("正在录音，停止后才能更新。").is_some());
+    click(&mut h, "更新并重启");
+    assert!(take(&mut h).is_empty());
+}
+
+#[test]
+fn update_in_progress_blocks_recording_and_deployment() {
+    let downloading = updating(UpdateState::Downloading {
+        release: release(),
+        received: 3_000_000,
+    });
+    let mut h = harness(downloading, ui_state(SPEAKERS, Page::Update));
+    h.run_steps(3);
+    click(&mut h, "立即检查");
+    click(&mut h, "取消");
+    assert_eq!(take(&mut h), [Command::CancelUpdate]);
+
+    h.state_mut().ui = ui_state(HEADSET, Page::Endpoint(Tab::Overview));
+    h.run_steps(2);
+    click(&mut h, "启用");
+    click(&mut h, "录制混音");
+    h.get_by_label("开始录音").scroll_to_me();
+    h.run_steps(10);
+    click(&mut h, "开始录音");
+    assert!(take(&mut h).is_empty());
+}
+
+#[test]
+fn update_failures_explain_what_to_do() {
+    let failed = |error| {
+        updating(UpdateState::InstallFailed {
+            release: release(),
+            error,
+        })
+    };
+    let read_only = failed(UpdateError::NotWritable {
+        dir: r"C:\Program Files\WaveSprig".into(),
+    });
+    let mut h = harness(read_only, ui_state(SPEAKERS, Page::Update));
+    h.run_steps(3);
+    assert!(
+        h.query_by_label_contains(r"无法写入 C:\Program Files\WaveSprig")
+            .is_some()
+    );
+    click(&mut h, "打开下载页");
+    click(&mut h, "重试");
+    assert_eq!(
+        take(&mut h),
+        [Command::OpenReleasePage, Command::InstallUpdate]
+    );
+
+    h.state_mut().snapshot = failed(UpdateError::Download(PortError::other("timed out")));
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("timed out").is_none());
+    h.get_by_label_contains("下载失败").hover();
+    h.run_steps(10);
+    assert!(h.query_by_label_contains("timed out").is_some());
+
+    h.state_mut().snapshot = failed(UpdateError::NotRestored {
+        backup: r"D:\wavesprig.exe.replaced".into(),
+        error: PortError::other("rename"),
+    });
+    h.run_steps(2);
+    assert!(
+        h.query_by_label_contains(r"D:\wavesprig.exe.replaced")
+            .is_some()
+    );
+    click(&mut h, "立即检查");
+    click(&mut h, "重试");
+    assert_eq!(take(&mut h), [Command::InstallUpdate]);
 }
 
 #[test]
@@ -1504,6 +1630,21 @@ fn renders_every_page_in_both_themes() {
             "overview-protection-restored",
             protected(),
             ui_state(SPEAKERS, Page::Endpoint(Tab::Overview)),
+            live(),
+        ),
+        (
+            "update-available",
+            updating(UpdateState::Available(release())),
+            ui_state(SPEAKERS, Page::Update),
+            live(),
+        ),
+        (
+            "update-downloading",
+            updating(UpdateState::Downloading {
+                release: release(),
+                received: 3_000_000,
+            }),
+            ui_state(SPEAKERS, Page::Update),
             live(),
         ),
         ("loading", loading, UiState::default(), live()),

@@ -22,7 +22,7 @@ pub(super) fn show(
     l: &Locale,
     out: &mut Vec<Command>,
 ) {
-    status(ui, !snapshot.busy(), endpoint, state, l, out);
+    status(ui, snapshot.can_run_task(), endpoint, state, l, out);
     ui.add_space(12.0);
     section_card(ui, &t!(l, "signal-path"), |ui| {
         ui.add_space(4.0);

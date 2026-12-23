@@ -33,6 +33,7 @@ flowchart LR
 | 采集与混音 | [obs](../crates/wavesprig-obs) 和桌面应用的服务层 [control](../crates/wavesprig-control) 共用 [session](../crates/wavesprig-session)，但各自创建采集会话。 |
 | 接收逻辑 | `session` 连接 Windows 音频会话与接收引擎。[identify](../crates/wavesprig-identify) 判定哪些流可以录入，[capture](../crates/wavesprig-capture) 对齐各流并调用 [dsp](../crates/wavesprig-dsp) 处理音频。 |
 | 部署与恢复 | `control` 以管理员权限启动 `wavesprig.exe --setup`，由 [setup](../crates/wavesprig-setup) 执行部署。[deploy](../crates/wavesprig-deploy) 决定如何修改和恢复效果链，[win](../crates/wavesprig-win) 负责读写系统状态。`win` 和 `apo` 共用 [registration](../crates/wavesprig-registration) 查询原效果的注册。 |
+| 应用更新 | `control` 从 GitHub Releases 检查并安装新版本，网络请求由 `win` 提供；`apo`、`obs` 和 `setup` 不联网。更新只替换程序本身，APO 和 OBS 插件仍由用户在新版中更新。 |
 
 ## 关键设计决策
 

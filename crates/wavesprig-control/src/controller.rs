@@ -26,6 +26,7 @@ use crate::preferences::{self, Preferences};
 use crate::preview::{PreviewError, PreviewPort, Previewing, system_preview};
 use crate::record::Recorder;
 use crate::settings::SettingsModel;
+use crate::update::{self, Updater};
 use crate::{diagnostics, obs};
 
 const HEALTH_INTERVAL: Duration = Duration::from_secs(1);
@@ -46,6 +47,7 @@ pub struct Config {
     launcher: Arc<dyn Launcher>,
     observers: Arc<Observers>,
     preview: Arc<dyn PreviewPort>,
+    update: update::Config,
 }
 
 impl Config {
@@ -59,6 +61,7 @@ impl Config {
             obs: obs::Plugin::system(obs).ok_or("ProgramData is not set")?,
             preferences: data.join(preferences::FILE_NAME),
             diagnostics_dir: data.join("Diagnostics"),
+            update: update::Config::system()?,
             settings,
             recordings_dir: recordings,
             launcher: Arc::new(SystemLauncher),
@@ -78,6 +81,7 @@ enum Message {
     Command(Command),
     DevicesChanged,
     Task(TaskState),
+    Update(update::Event),
     Shutdown,
 }
 
@@ -169,6 +173,7 @@ struct Worker {
     previewing: Option<Box<dyn Previewing>>,
     recording: Option<Recorder>,
     settings: SettingsModel,
+    updater: Updater,
     dirty: bool,
     refresh_at: Option<Instant>,
     next_inventory: Instant,
@@ -193,6 +198,12 @@ impl Worker {
                 })
                 .ok()
         });
+        let updater = Updater::new(config.update.clone(), &preferences.update, {
+            let tx = tx.clone();
+            move |event| {
+                let _ = tx.send(Message::Update(event));
+            }
+        });
         let now = Instant::now();
         let settings = SettingsModel::load(&config.settings);
         let view = Snapshot {
@@ -204,10 +215,12 @@ impl Worker {
             },
             settings: Arc::new(settings.view()),
             recordings_dir: config.recordings_dir.clone(),
+            update: updater.view().clone(),
             ..Snapshot::default()
         };
         Self {
             settings,
+            updater,
             view,
             config,
             shared,
@@ -271,6 +284,9 @@ impl Worker {
                 self.sync_settings();
             }
         }
+        if self.updater.poll() {
+            self.sync_update();
+        }
         if self.monitor.is_some() && now >= self.next_live {
             self.next_live = now + LIVE_INTERVAL;
             self.publish_live();
@@ -290,6 +306,14 @@ impl Worker {
                 if let Some(task) = &mut self.view.task {
                     task.state = state;
                     self.dirty = true;
+                }
+            }
+            Message::Update(event) => {
+                let checked = matches!(event, update::Event::Checked(_));
+                self.updater.handle(event);
+                self.sync_update();
+                if checked {
+                    self.save_preferences();
                 }
             }
             Message::Shutdown => {}
@@ -370,6 +394,29 @@ impl Worker {
             }
             Command::ConfirmSource { stream, app } => self.confirm(stream, app),
             Command::Preview(stream) => self.preview(stream),
+            Command::SetAutoUpdateCheck(enabled) => {
+                if enabled != self.view.update.auto_check {
+                    self.updater.set_auto_check(enabled);
+                    self.sync_update();
+                    self.save_preferences();
+                }
+            }
+            Command::CheckForUpdates => {
+                self.updater.check(true);
+                self.sync_update();
+            }
+            Command::InstallUpdate => {
+                if self.view.can_install_update() {
+                    self.updater.install();
+                    self.sync_update();
+                }
+            }
+            Command::CancelUpdate => self.updater.cancel(),
+            Command::OpenReleasePage => {
+                if let Some(release) = self.view.update.state.release() {
+                    browse(&release.page());
+                }
+            }
         }
     }
 
@@ -377,8 +424,9 @@ impl Worker {
         let preferences = Preferences {
             language: self.view.language.clone(),
             capture: self.view.capture.rule.clone(),
+            update: self.updater.preferences(),
         };
-        self.view.capture.save_error =
+        self.view.preferences_error =
             preferences::save(&self.config.preferences, &preferences).err();
     }
 
@@ -463,7 +511,7 @@ impl Worker {
     }
 
     fn run_task(&mut self, action: Action, endpoint: Option<EndpointId>) {
-        if self.view.busy() {
+        if !self.view.can_run_task() {
             return;
         }
         let launcher = Arc::clone(&self.config.launcher);
@@ -544,7 +592,7 @@ impl Worker {
 
     /// 混音与原始录音都按监测会话的采集范围筛选流，所以总要先启动监测。
     fn start_recording(&mut self, endpoint: EndpointId, mix: bool, raw: bool) {
-        if self.recording.is_some() || !(mix || raw) {
+        if !self.view.can_record() || !(mix || raw) {
             return;
         }
         self.start_monitor(endpoint);
@@ -593,6 +641,11 @@ impl Worker {
             }
         }
         self.view.settings = Arc::new(self.settings.view());
+        self.dirty = true;
+    }
+
+    fn sync_update(&mut self) {
+        self.view.update = self.updater.view().clone();
         self.dirty = true;
     }
 
@@ -768,6 +821,10 @@ fn reveal(path: &std::path::Path) {
         command.raw_arg(format!("/select,\"{}\"", path.display()));
     }
     let _ = command.spawn();
+}
+
+fn browse(url: &str) {
+    let _ = std::process::Command::new("explorer.exe").arg(url).spawn();
 }
 
 #[cfg(test)]

@@ -19,7 +19,7 @@ fn main() -> eframe::Result<ExitCode> {
     if args.nth(1).is_some_and(|arg| arg == SETUP_ARG) {
         return Ok(wavesprig_setup::run(args, APO));
     }
-    let Some(_instance) = Instance::acquire() else {
+    let Some(instance) = Instance::acquire() else {
         return Ok(ExitCode::SUCCESS);
     };
     // 只初始化一套图形后端，避免额外加载驱动或唤醒独显。
@@ -43,7 +43,13 @@ fn main() -> eframe::Result<ExitCode> {
     eframe::run_native(
         WINDOW_TITLE,
         options,
-        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, Config::system(APO, OBS))))),
+        Box::new(|cc| {
+            Ok(Box::new(App::new(
+                &cc.egui_ctx,
+                instance,
+                Config::system(APO, OBS),
+            )))
+        }),
     )?;
     Ok(ExitCode::SUCCESS)
 }

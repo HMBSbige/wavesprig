@@ -1,6 +1,6 @@
 [package]
 name = "wavesprig-control"
-description = "GUI 用例：端点与部署状态、健康诊断、监测与录音、采集范围与试听、提权操作、设置与 OBS 插件安装"
+description = "GUI 用例：端点与部署状态、健康诊断、监测与录音、采集范围与试听、提权操作、设置、OBS 插件安装与应用更新"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 wavesprig-capture.workspace = true
 wavesprig-core.workspace = true
 wavesprig-deploy.workspace = true
@@ -22,7 +24,6 @@ wavesprig-transport.workspace = true
 wavesprig-win.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 uuid.workspace = true
 wavesprig-deploy = { workspace = true, features = ["testing"] }
 wavesprig-transport = { workspace = true, features = ["testing"] }

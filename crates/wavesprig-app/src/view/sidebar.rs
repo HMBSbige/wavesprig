@@ -45,7 +45,7 @@ pub(super) fn show(
         });
     });
 
-    let footer = 132.0;
+    let footer = 172.0;
     ScrollArea::vertical()
         .max_height((ui.available_height() - footer).max(80.0))
         .auto_shrink([false, true])
@@ -134,9 +134,21 @@ pub(super) fn show(
             ui.spacing_mut().item_spacing.y = 2.0;
             let language = language_picker(ui, l);
             ui.add_space(4.0);
-            for (page, label) in [
-                (Page::Recovery, t!(l, "nav-recovery")),
-                (Page::Obs, t!(l, "nav-obs")),
+            let (update, update_text) = match snapshot.update.state.release() {
+                Some(release) => (
+                    t!(
+                        l,
+                        "nav-update-available",
+                        version = release.version.to_string()
+                    ),
+                    p.accent,
+                ),
+                None => (t!(l, "nav-update"), p.strong),
+            };
+            for (page, label, text) in [
+                (Page::Update, update, update_text),
+                (Page::Recovery, t!(l, "nav-recovery"), p.strong),
+                (Page::Obs, t!(l, "nav-obs"), p.strong),
             ] {
                 let selected = state.page == page;
                 let response = nav_row(ui, selected, 38.0, &label, |painter, rect, p| {
@@ -144,19 +156,28 @@ pub(super) fn show(
                     let c = pos2(rect.left() + 6.0, rect.center().y);
                     let stroke = Stroke::new(1.6, color);
                     painter.circle_stroke(c, 5.5, stroke);
-                    if page == Page::Recovery {
-                        for delta in [vec2(3.0, 0.0), vec2(0.0, 3.0)] {
-                            painter.line_segment([c - delta, c + delta], stroke);
+                    match page {
+                        Page::Recovery => {
+                            for delta in [vec2(3.0, 0.0), vec2(0.0, 3.0)] {
+                                painter.line_segment([c - delta, c + delta], stroke);
+                            }
                         }
-                    } else {
-                        painter.circle_filled(c, 2.8, color);
+                        Page::Update => {
+                            let tip = c + vec2(0.0, 3.0);
+                            for delta in [vec2(0.0, -6.0), vec2(-2.5, -2.5), vec2(2.5, -2.5)] {
+                                painter.line_segment([tip, tip + delta], stroke);
+                            }
+                        }
+                        _ => {
+                            painter.circle_filled(c, 2.8, color);
+                        }
                     }
                     painter.text(
                         pos2(rect.left() + 22.0, rect.center().y),
                         Align2::LEFT_CENTER,
                         &label,
                         FontId::proportional(14.0),
-                        p.strong,
+                        text,
                     );
                 });
                 if response.clicked() {

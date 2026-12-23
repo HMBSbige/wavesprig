@@ -1,7 +1,8 @@
-//! GUI 单独保存语言和采集范围。逐流勾选不持久化，损坏时退回逐流模式可避免误录。
+//! GUI 单独保存语言、采集范围和更新检查。逐流勾选不持久化，损坏时退回逐流模式可避免误录。
 
 use std::io::ErrorKind;
 use std::path::Path;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,6 +18,24 @@ pub(crate) struct Preferences {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) language: Option<String>,
     pub(crate) capture: CaptureRule,
+    pub(crate) update: UpdatePreferences,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct UpdatePreferences {
+    pub(crate) auto_check: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) checked_at: Option<SystemTime>,
+}
+
+impl Default for UpdatePreferences {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            checked_at: None,
+        }
+    }
 }
 
 pub(crate) fn load(path: &Path) -> Preferences {
@@ -31,8 +50,8 @@ pub(crate) fn load(path: &Path) -> Preferences {
     };
     let Some(Value::Object(mut map)) = json else {
         return Preferences {
-            language: None,
             capture: closed(),
+            ..Preferences::default()
         };
     };
     Preferences {
@@ -47,6 +66,10 @@ pub(crate) fn load(path: &Path) -> Preferences {
             Some(_) => closed(),
             None => CaptureRule::default(),
         },
+        update: map
+            .remove("update")
+            .and_then(|value| UpdatePreferences::deserialize(value).ok())
+            .unwrap_or_default(),
     }
 }
 
@@ -101,7 +124,7 @@ mod tests {
         let path = temp.path().join(FILE_NAME);
         std::fs::write(
             &path,
-            r#"{ "language": "en", "capture": { "mode": "include", "apps": ["a\\b.exe"] } }"#,
+            r#"{ "language": "en", "capture": { "mode": "include", "apps": ["a\\b.exe"] }, "update": { "autoCheck": false } }"#,
         )
         .unwrap();
         assert_eq!(
@@ -111,18 +134,23 @@ mod tests {
                 capture: CaptureRule {
                     mode: CaptureMode::PerStream,
                     ..Default::default()
-                }
+                },
+                update: UpdatePreferences {
+                    auto_check: false,
+                    checked_at: None,
+                },
             }
         );
         std::fs::write(
             &path,
-            r#"{ "language": "", "capture": { "mode": "exclude", "apps": ["Discord.exe"] } }"#,
+            r#"{ "language": "", "capture": { "mode": "exclude", "apps": ["Discord.exe"] }, "update": { "autoCheck": 0 } }"#,
         )
         .unwrap();
         let loaded = load(&path);
         assert_eq!(loaded.language, None);
         assert_eq!(loaded.capture.mode, CaptureMode::Exclude);
         assert!(loaded.capture.apps.contains(&app("discord.exe")));
+        assert_eq!(loaded.update, UpdatePreferences::default());
     }
 
     #[test]
@@ -136,20 +164,28 @@ mod tests {
                 apps: [app("Discord.exe"), App::SystemSounds].into(),
                 accept_guesses: true,
             },
+            update: UpdatePreferences {
+                auto_check: false,
+                checked_at: Some(SystemTime::now()),
+            },
         };
         save(&path, &preferences).unwrap();
+        assert_eq!(load(&path), preferences);
         let saved = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
+        let json = saved();
+        assert_eq!(json["language"], "zh-CN");
         assert_eq!(
-            saved(),
-            serde_json::json!({
-                "language":"zh-CN",
-                "capture":{"mode":"include","apps":["<system-sounds>","Discord.exe"],"acceptGuesses":true}
-            })
+            json["capture"],
+            serde_json::json!({"mode":"include","apps":["<system-sounds>","Discord.exe"],"acceptGuesses":true})
         );
+        assert_eq!(json["update"]["autoCheck"], false);
         save(&path, &Preferences::default()).unwrap();
         assert_eq!(
             saved(),
-            serde_json::json!({ "capture": { "mode": "all", "apps": [], "acceptGuesses": false } })
+            serde_json::json!({
+                "capture": { "mode": "all", "apps": [], "acceptGuesses": false },
+                "update": { "autoCheck": true }
+            })
         );
     }
 }

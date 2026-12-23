@@ -3,7 +3,7 @@ use wavesprig_control::{
     Action, App, CaptureMode, CaptureView, ComponentStatus, ConfirmFailure, Deployment, Effect,
     EffectRole, Endpoint, EndpointState, Exit, FailureCode, Health, LinkState, MonitorError,
     ObsError, ObsResult, ObsSource, PortError, PortErrorKind, PreviewSupport, RecordingError,
-    StreamFormat, TaskOutcome, TaskStep,
+    StreamFormat, TaskOutcome, TaskStep, UpdateError,
 };
 use wavesprig_i18n::FluentLanguageLoader;
 pub use wavesprig_i18n::Language;
@@ -338,6 +338,26 @@ impl Locale {
                 self,
                 "obs-write-failed",
                 path = path(p),
+                error = self.messages.port_error(error)
+            ),
+        }
+    }
+
+    pub(crate) fn update_error(&self, error: &UpdateError) -> String {
+        match error {
+            UpdateError::NotWritable { dir } => {
+                t!(self, "update-not-writable", dir = dir.display().to_string())
+            }
+            UpdateError::Download(_) => t!(self, "update-download-failed"),
+            UpdateError::Failed(error) => t!(
+                self,
+                "update-failed",
+                error = self.messages.port_error(error)
+            ),
+            UpdateError::NotRestored { backup, error } => t!(
+                self,
+                "update-not-restored",
+                backup = backup.display().to_string(),
                 error = self.messages.port_error(error)
             ),
         }

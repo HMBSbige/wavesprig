@@ -17,6 +17,7 @@ mod record;
 mod settings;
 #[cfg(test)]
 mod testing;
+mod update;
 
 pub use controller::{Config, Controller};
 pub use health::{Health, Tone};

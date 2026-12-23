@@ -11,6 +11,7 @@ mod dll;
 mod effects;
 mod endpoints;
 mod error;
+mod http;
 mod icon;
 mod identity;
 mod modules;
@@ -32,6 +33,7 @@ pub use endpoints::{
     EndpointEvent, EndpointInfo, EndpointWatcher, Endpoints, PeakMeter, VolumeLevel, VolumeWatcher,
 };
 pub use error::{io_error, port_error};
+pub use http::http_get;
 pub use icon::{RgbaImage, shield_icon};
 pub use identity::{
     ElevatedExit, ReaderSidError, current_user_sid, run_elevated, validate_reader_sid,
@@ -39,7 +41,8 @@ pub use identity::{
 pub use modules::LoadedModules;
 pub use playback::{Player, PlayerError, PlayerFeed, raw_supported};
 pub use process::{
-    NamedMutex, activate_window, is_elevated, local_time, music_folder, program_files, ui_languages,
+    NamedMutex, activate_window, is_elevated, local_time, music_folder, program_files,
+    system_folder, ui_languages,
 };
 pub use protection::RegistryAudioProtection;
 pub use registry::{Hive, RegistryLayout, RegistryView, read_registry_string};

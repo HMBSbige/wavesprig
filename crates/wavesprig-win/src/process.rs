@@ -12,7 +12,7 @@ use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, OpenProcessToken, ReleaseMutex, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{
-    FOLDERID_Music, FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    FOLDERID_Music, FOLDERID_ProgramFiles, FOLDERID_System, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
@@ -67,6 +67,7 @@ impl Drop for NamedMutex {
     }
 }
 
+/// 查询真实位置，不读取可被调用方篡改的环境变量。
 fn known_folder(id: &GUID) -> windows::core::Result<PathBuf> {
     // SAFETY: SHGetKnownFolderPath 返回 COM 分配的字符串并转交所有权。
     unsafe {
@@ -74,9 +75,12 @@ fn known_folder(id: &GUID) -> windows::core::Result<PathBuf> {
     }
 }
 
-/// `%ProgramFiles%` 的真实位置（不读取可被调用方篡改的环境变量）。
 pub fn program_files() -> windows::core::Result<PathBuf> {
     known_folder(&FOLDERID_ProgramFiles)
+}
+
+pub fn system_folder() -> windows::core::Result<PathBuf> {
+    known_folder(&FOLDERID_System)
 }
 
 pub fn music_folder() -> windows::core::Result<PathBuf> {
@@ -146,6 +150,7 @@ mod tests {
     #[test]
     fn known_folders_exist() {
         assert!(program_files().unwrap().is_dir());
+        assert!(system_folder().unwrap().join("ntdll.dll").is_file());
         assert!(music_folder().unwrap().is_absolute());
     }
 }

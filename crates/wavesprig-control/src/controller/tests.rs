@@ -12,6 +12,8 @@ use wavesprig_win::ElevatedExit;
 use super::*;
 use crate::monitor::Observe;
 use crate::monitor::tests::{app, attributions, key, observation, observed};
+use crate::testing::FakeHttp;
+use crate::{Release, UpdateState};
 
 mod hub;
 
@@ -140,6 +142,10 @@ fn test_config(temp: &TempDir) -> Config {
         launcher: Arc::new(NoElevation),
         observers: system_observers(),
         preview: system_preview(),
+        update: update::Config {
+            http: Arc::new(FakeHttp::Offline),
+            exe: dir.join("wavesprig.exe"),
+        },
     }
 }
 
@@ -394,4 +400,65 @@ fn unsupported_or_unknown_raw_support_offers_no_preview() {
     worker.command(Command::StopMonitor);
     worker.command(Command::StartMonitor(fake_endpoint(8)));
     assert_eq!(info(&worker).preview_support, PreviewSupport::Supported);
+}
+
+#[test]
+fn update_excludes_recording_and_elevated_tasks() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut worker = new_worker(&temp, &Fakes::new());
+    let updating = |state| Message::Update(update::Event::Install(state));
+    let record = Command::StartRecording {
+        endpoint: fake_endpoint(10),
+        mix: true,
+        raw: false,
+    };
+    worker.handle(updating(UpdateState::Available(Release::default())));
+
+    worker.command(record.clone());
+    worker.command(Command::InstallUpdate);
+    assert!(worker.recording.is_some());
+    assert!(!worker.view.update.state.installing());
+    worker.command(Command::StopRecording);
+
+    worker.view.task = Some(Task {
+        action: Action::RestartAudio,
+        endpoint: None,
+        state: TaskState::Running {
+            step: TaskStep::WaitingForApproval,
+        },
+    });
+    worker.command(Command::InstallUpdate);
+    assert!(!worker.view.update.state.installing());
+    worker.view.task = None;
+
+    worker.command(Command::InstallUpdate);
+    let downloading = worker.view.update.state.clone();
+    assert!(matches!(downloading, UpdateState::Downloading { .. }));
+    for state in [downloading, UpdateState::Installed] {
+        worker.handle(updating(state));
+        worker.command(record.clone());
+        worker.command(Command::Run {
+            action: Action::RestartAudio,
+            endpoint: None,
+        });
+        assert!(worker.recording.is_none());
+        assert_eq!(worker.view.task, None);
+    }
+}
+
+#[test]
+fn update_preferences_are_kept() {
+    let temp = tempfile::tempdir().unwrap();
+    let fakes = Fakes::new();
+    new_worker(&temp, &fakes).command(Command::SetAutoUpdateCheck(false));
+
+    let mut worker = new_worker(&temp, &fakes);
+    assert!(!worker.view.update.auto_check);
+    assert!(!worker.updater.poll());
+    worker.command(Command::SetAutoUpdateCheck(true));
+    assert!(worker.updater.poll());
+    worker.handle(Message::Update(update::Event::Checked(Err(
+        PortError::other("offline"),
+    ))));
+    assert!(!new_worker(&temp, &fakes).updater.poll());
 }

@@ -9,7 +9,7 @@ use wavesprig_control::{
 };
 
 use super::theme::{Palette, card};
-use super::widgets::{button, checkbox, choice, fields, note, section};
+use super::widgets::{button, checkbox, choice, fields, note, section, size_text};
 use super::{LIVE_REPAINT, Page, Tab, UiState};
 use crate::locale::{Locale, t};
 
@@ -222,15 +222,6 @@ fn duration_text(d: Duration) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-fn size_text(bytes: u64) -> String {
-    let mb = bytes as f64 / (1024.0 * 1024.0);
-    if mb >= 1024.0 {
-        format!("{:.2} GB", mb / 1024.0)
-    } else {
-        format!("{mb:.1} MB")
-    }
-}
-
 fn recorder(
     ui: &mut Ui,
     snapshot: &Snapshot,
@@ -321,7 +312,7 @@ fn recorder(
                 );
             }
         } else {
-            let can = state.record_mix || state.record_raw;
+            let can = snapshot.can_record() && (state.record_mix || state.record_raw);
             if button(ui, &t!(l, "start-recording"), true, can).clicked() {
                 out.push(Command::SetRecordingsDir(PathBuf::from(
                     &state.recordings_dir,

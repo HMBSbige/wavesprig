@@ -7,14 +7,14 @@ use eframe::egui::{
 };
 use wavesprig_control::{
     App, AppName, CaptureMode, CaptureRule, Command, Endpoint, Level, LinkState, Live, Monitor,
-    OutputLayout, PreviewState, RecordingState, Snapshot, Source, StreamCapture, StreamRow,
-    StreamState,
+    OutputLayout, PreviewState, Snapshot, Source, StreamCapture, StreamRow, StreamState,
 };
 
 use super::banner;
 use super::theme::{Palette, card};
 use super::widgets::{
-    LEVEL_WIDTH, button, checkbox, choice, fields, meter, note, section, section_card, stream_level,
+    LEVEL_WIDTH, button, checkbox, choice, fields, meter, note, preferences_error, section,
+    section_card, stream_level,
 };
 use super::{LIVE_REPAINT, UiState};
 use crate::locale::{Locale, t};
@@ -89,10 +89,7 @@ fn session(
     out: &mut Vec<Command>,
 ) {
     let p = Palette::of(ui);
-    let recording = snapshot
-        .recording
-        .as_ref()
-        .is_some_and(|r| r.state == RecordingState::Recording);
+    let recording = snapshot.is_recording();
     let monitor = snapshot.monitor.as_ref();
     section(ui, &t!(l, "monitor-session"));
     ui.horizontal_wrapped(|ui| {
@@ -203,10 +200,7 @@ fn scope(
             ui.end_row();
         }
     });
-    if let Some(error) = &capture.save_error {
-        let error = l.messages.port_error(error);
-        ui.label(RichText::new(t!(l, "preferences-save-failed", error = error)).color(p.error));
-    }
+    preferences_error(ui, snapshot, l);
     if rule != capture.rule {
         out.push(Command::SetCaptureRule(rule));
     }

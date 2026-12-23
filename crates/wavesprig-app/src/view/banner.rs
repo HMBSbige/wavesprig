@@ -28,7 +28,7 @@ pub(super) fn show(
     out: &mut Vec<Command>,
 ) {
     let p = Palette::of(ui);
-    let busy = snapshot.busy();
+    let enabled = snapshot.can_run_task();
     if let Some(task) = &snapshot.task {
         let action = l.action(task.action);
         let title = match task.endpoint.and_then(|id| snapshot.endpoint(id)) {
@@ -80,7 +80,7 @@ pub(super) fn show(
                     }
                     if let Some(next) = outcome.next_action() {
                         ui.add_space(2.0);
-                        if admin_button(ui, l, &l.action(next), true, !busy).clicked() {
+                        if admin_button(ui, l, &l.action(next), true, enabled).clicked() {
                             request(next, task.endpoint, state, out);
                         }
                     }
@@ -97,7 +97,7 @@ pub(super) fn show(
                     .color(p.error),
             );
             ui.label(t!(l, "pending-text"));
-            if admin_button(ui, l, &l.action(Action::Recover), true, !busy).clicked() {
+            if admin_button(ui, l, &l.action(Action::Recover), true, enabled).clicked() {
                 request(Action::Recover, None, state, out);
             }
         });

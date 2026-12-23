@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +36,9 @@ pub struct Snapshot {
     pub report: Option<Result<ReportView, PortError>>,
     pub language: Option<String>,
     pub capture: CaptureView,
+    pub update: UpdateView,
+    /// 最近一次保存偏好失败的原因；改动在本次运行中仍然生效。
+    pub preferences_error: Option<PortError>,
 }
 
 impl Snapshot {
@@ -48,8 +52,27 @@ impl Snapshot {
             .is_some_and(|t| matches!(t.state, TaskState::Running { .. }))
     }
 
+    pub fn is_recording(&self) -> bool {
+        self.recording
+            .as_ref()
+            .is_some_and(|r| r.state == RecordingState::Recording)
+    }
+
+    /// 更新会替换并重启程序，与提权任务和录音互斥。
+    pub fn can_run_task(&self) -> bool {
+        !self.busy() && !self.update.state.installing()
+    }
+
+    pub fn can_record(&self) -> bool {
+        !self.is_recording() && !self.update.state.installing()
+    }
+
+    pub fn can_install_update(&self) -> bool {
+        self.can_run_task() && self.can_record() && self.update.state.release().is_some()
+    }
+
     pub fn can_update_component(&self) -> bool {
-        !self.busy()
+        self.can_run_task()
             && self.system.audio_process_protected.is_some()
             && self.system.component.needs_update()
             && self.system.install_refused.is_empty()
@@ -291,8 +314,6 @@ pub struct CaptureView {
     pub rule: CaptureRule,
     /// 逐流选择模式下勾选的流；只对当前这一代流有效，不保存，流结束即移除。
     pub streams: BTreeSet<StreamKey>,
-    /// 最近一次保存偏好失败的原因；改动在本次运行中仍然生效。
-    pub save_error: Option<PortError>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -550,6 +571,108 @@ pub struct ReportView {
     pub text: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpdateView {
+    pub auto_check: bool,
+    pub state: UpdateState,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UpdateState {
+    /// 尚无结果：还没检查过，或自动检查失败（不提示）。
+    #[default]
+    Unknown,
+    /// `known` 是此前已发现的新版本，检查期间仍可安装。
+    Checking {
+        manual: bool,
+        known: Option<Release>,
+    },
+    CheckFailed {
+        error: PortError,
+        known: Option<Release>,
+    },
+    UpToDate,
+    Available(Release),
+    Downloading {
+        release: Release,
+        received: u64,
+    },
+    /// 解压并替换；开始替换后不能取消。
+    Installing(Release),
+    InstallFailed {
+        release: Release,
+        error: UpdateError,
+    },
+    /// 已换成新版，等待本进程退出后启动。
+    Installed,
+}
+
+impl UpdateState {
+    pub fn release(&self) -> Option<&Release> {
+        match self {
+            Self::Checking { known, .. } | Self::CheckFailed { known, .. } => known.as_ref(),
+            Self::Available(release)
+            | Self::Downloading { release, .. }
+            | Self::Installing(release)
+            | Self::InstallFailed { release, .. } => Some(release),
+            Self::Unknown | Self::UpToDate | Self::Installed => None,
+        }
+    }
+
+    /// 从开始下载到退出重启。
+    pub fn installing(&self) -> bool {
+        matches!(
+            self,
+            Self::Downloading { .. } | Self::Installing(_) | Self::Installed
+        )
+    }
+
+    /// 旧程序没能改回原名时也不检查，否则结果会盖掉它的位置。
+    pub fn can_check(&self) -> bool {
+        !self.installing()
+            && !matches!(
+                self,
+                Self::Checking { manual: true, .. }
+                    | Self::InstallFailed {
+                        error: UpdateError::NotRestored { .. },
+                        ..
+                    }
+            )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateError {
+    /// 程序所在目录不可写；不为更新提权，由用户自行下载。
+    NotWritable {
+        dir: PathBuf,
+    },
+    Download(PortError),
+    Failed(PortError),
+    /// 替换失败，旧程序也没能改回原名，仍在 `backup`。
+    NotRestored {
+        backup: PathBuf,
+        error: PortError,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Release {
+    pub version: Version,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version(pub [u32; 3]);
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [major, minor, patch] = self.0;
+        write!(f, "{major}.{minor}.{patch}")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Refresh,
@@ -591,4 +714,9 @@ pub enum Command {
         app: Option<App>,
     },
     Preview(Option<StreamKey>),
+    SetAutoUpdateCheck(bool),
+    CheckForUpdates,
+    InstallUpdate,
+    CancelUpdate,
+    OpenReleasePage,
 }

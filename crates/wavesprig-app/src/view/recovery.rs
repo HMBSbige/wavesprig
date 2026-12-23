@@ -15,7 +15,7 @@ pub(super) fn show(
 ) {
     let p = Palette::of(ui);
     let system = &snapshot.system;
-    let enabled = !snapshot.busy();
+    let enabled = snapshot.can_run_task();
     ui.label(RichText::new(t!(l, "nav-recovery")).heading().strong());
     ui.add_space(8.0);
 

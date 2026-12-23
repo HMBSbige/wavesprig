@@ -4,6 +4,8 @@ use eframe::egui::{
     WidgetInfo, pos2, text::LayoutJob, text::TextWrapping, vec2,
 };
 
+use wavesprig_control::Snapshot;
+
 use super::theme::Palette;
 use crate::locale::{Locale, t};
 
@@ -116,10 +118,11 @@ pub(super) fn field_title(ui: &mut Ui, title: impl Into<String>) {
     ui.vertical(|ui| ui.label(RichText::new(title).color(p.weak)));
 }
 
-pub(super) fn field(ui: &mut Ui, title: String, value: impl Into<egui::WidgetText>) {
+pub(super) fn field(ui: &mut Ui, title: String, value: impl Into<egui::WidgetText>) -> Response {
     field_title(ui, title);
-    ui.label(value);
+    let response = ui.label(value);
     ui.end_row();
+    response
 }
 
 pub(super) fn choice<T: Copy + PartialEq>(
@@ -239,6 +242,23 @@ pub(super) fn tab(ui: &mut Ui, selected: bool, label: &str) -> Response {
         }
     }
     response
+}
+
+pub(super) fn preferences_error(ui: &mut Ui, snapshot: &Snapshot, l: &Locale) {
+    if let Some(error) = &snapshot.preferences_error {
+        let error = l.messages.port_error(error);
+        let text = t!(l, "preferences-save-failed", error = error);
+        ui.label(RichText::new(text).color(Palette::of(ui).error));
+    }
+}
+
+pub(super) fn size_text(bytes: u64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 1024.0 {
+        format!("{:.2} GB", mb / 1024.0)
+    } else {
+        format!("{mb:.1} MB")
+    }
 }
 
 fn decibels(level: f32) -> f32 {

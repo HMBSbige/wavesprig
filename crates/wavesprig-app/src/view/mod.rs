@@ -7,6 +7,7 @@ mod recording;
 mod recovery;
 mod sidebar;
 pub mod theme;
+mod update;
 mod widgets;
 
 use std::time::Duration;
@@ -25,6 +26,7 @@ pub enum Page {
     Endpoint(Tab),
     Obs,
     Recovery,
+    Update,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +114,7 @@ pub fn show(
                 },
                 Page::Obs => scroll(ui, |ui| obs::show(ui, snapshot, l, out)),
                 Page::Recovery => scroll(ui, |ui| recovery::show(ui, snapshot, state, l, out)),
+                Page::Update => scroll(ui, |ui| update::show(ui, snapshot, l, out)),
             }
         });
 
@@ -241,7 +244,7 @@ fn confirm_dialog(
             ui.add_space(12.0);
             let mut decided = None;
             ui.horizontal(|ui| {
-                if admin_button(ui, l, &confirm_label, true, !snapshot.busy()).clicked() {
+                if admin_button(ui, l, &confirm_label, true, snapshot.can_run_task()).clicked() {
                     decided = Some(true);
                 }
                 if ui.button(t!(l, "cancel")).clicked() {

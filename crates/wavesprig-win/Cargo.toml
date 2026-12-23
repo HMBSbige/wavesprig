@@ -1,6 +1,6 @@
 [package]
 name = "wavesprig-win"
-description = "Windows 适配：端点与音频会话枚举、音量与峰值、RAW 试听播放、注册表存储、签名与进程检查、服务控制、提权启动"
+description = "Windows 适配：端点与音频会话枚举、音量与峰值、RAW 试听播放、注册表存储、签名与进程检查、服务控制、提权启动、HTTP 下载"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -22,6 +22,9 @@ windows-registry.workspace = true
 [dependencies.windows]
 workspace = true
 features = [
+    "Storage_Streams",
+    "Web_Http_Filters",
+    "Web_Http_Headers",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
@@ -34,6 +37,7 @@ features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
     "Win32_System_Performance",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
@@ -51,7 +55,7 @@ wavesprig-deploy = { workspace = true, features = ["testing"] }
 
 [dev-dependencies.windows]
 workspace = true
-features = ["Win32_Media_Audio_Apo", "Win32_System_LibraryLoader"]
+features = ["Win32_Media_Audio_Apo"]
 
 [lints]
 workspace = true

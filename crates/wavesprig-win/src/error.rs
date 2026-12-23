@@ -4,23 +4,36 @@ use std::fmt::Display;
 use std::io;
 
 use wavesprig_deploy::ports::{PortError, PortErrorKind};
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, WIN32_ERROR};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HMODULE, WIN32_ERROR};
 use windows::Win32::System::Diagnostics::Debug::{
-    FORMAT_MESSAGE_FROM_SYSTEM, FORMAT_MESSAGE_IGNORE_INSERTS, FormatMessageW,
+    FORMAT_MESSAGE_FROM_HMODULE, FORMAT_MESSAGE_FROM_SYSTEM, FORMAT_MESSAGE_IGNORE_INSERTS,
+    FormatMessageW,
 };
-use windows::core::{HRESULT, PWSTR};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::core::{HRESULT, PWSTR, w};
 
 /// `MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US)`。
 const ENGLISH: u32 = 0x0409;
 
 fn english_message(code: HRESULT) -> Option<String> {
+    let code = code.0.cast_unsigned();
+    format_message(None, code).or_else(|| {
+        // WinINet 的错误说明不在系统消息表中；能产生这类错误时该模块已加载。
+        // SAFETY: 模块名为以 NUL 结尾的常量宽字符串。
+        let module = unsafe { GetModuleHandleW(w!("wininet.dll")) }.ok()?;
+        format_message(Some(module), code & 0xffff)
+    })
+}
+
+fn format_message(module: Option<HMODULE>, id: u32) -> Option<String> {
+    let source = module.map_or(FORMAT_MESSAGE_FROM_SYSTEM, |_| FORMAT_MESSAGE_FROM_HMODULE);
     let mut buffer = [0u16; 512];
-    // SAFETY: 缓冲区可写且长度如实给出；IGNORE_INSERTS 时不读取插入参数。
+    // SAFETY: 模块在调用期间保持加载；缓冲区可写且长度如实给出；IGNORE_INSERTS 时不读取插入参数。
     let len = unsafe {
         FormatMessageW(
-            FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-            None,
-            code.0.cast_unsigned(),
+            source | FORMAT_MESSAGE_IGNORE_INSERTS,
+            module.map(|module| module.0.cast_const()),
+            id,
             ENGLISH,
             PWSTR(buffer.as_mut_ptr()),
             buffer.len() as u32,
