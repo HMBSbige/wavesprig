@@ -416,6 +416,12 @@ fn direct_creation_hosts_with_own_identity() {
         apo.identity.as_raw()
     );
     drop(forwarded);
+    // 子 APO 析构时仍可成对增减控制者的引用，不能因此再次销毁本对象。
+    fixture.fake.on_destroy(|child| {
+        let controller = ptr::with_exposed_provenance_mut(child.controller);
+        // SAFETY: 控制者在子 APO 析构期间有效。
+        drop(unsafe { IUnknown::from_raw_borrowed(&controller) }.cloned());
+    });
     drop(apo);
     assert!(child.destroyed());
 }

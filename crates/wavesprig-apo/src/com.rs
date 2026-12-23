@@ -72,6 +72,8 @@ impl Drop for Object {
         let Some(child) = self.child.take() else {
             return;
         };
+        // 子 APO 析构时仍可增减控制者的引用；未聚合时控制者是本对象，留一个引用以免再次销毁。
+        self.refs.store(1, Ordering::Relaxed);
         // 与创建时的吸收窗口配对；恢复转发后才自动释放 child.inner 和模块。
         self.absorbing.store(true, Ordering::Relaxed);
         drop((child.apo, child.config, child.rt));
