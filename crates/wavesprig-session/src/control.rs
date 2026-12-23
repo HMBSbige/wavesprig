@@ -209,20 +209,21 @@ impl<'a> Control<'a> {
 
     fn default_endpoint(&mut self) -> Option<EndpointId> {
         let (endpoints, _) = self.endpoints.as_ref()?;
-        endpoints.default_endpoint().unwrap_or_else(|e| {
-            self.report.error =
-                Some(port_error("query the default playback device", &e).to_string());
-            None
-        })
+        let result = endpoints.default_endpoint();
+        self.report.error = result
+            .as_ref()
+            .err()
+            .map(|e| port_error("query the default playback device", e).to_string());
+        result.unwrap_or_default()
     }
 
     fn retry(&mut self) {
         if self.endpoints.is_none() {
             self.connect_endpoints();
-            if self.choice == EndpointChoice::Default {
-                let endpoint = self.default_endpoint();
-                self.set_endpoint(endpoint);
-            }
+        }
+        if self.choice == EndpointChoice::Default && self.report.endpoint.is_none() {
+            let endpoint = self.default_endpoint();
+            self.set_endpoint(endpoint);
         }
         if self.volume.is_none() && self.follow() != VolumeFollow::Ignore {
             self.subscribe_volume();
@@ -235,6 +236,7 @@ impl<'a> Control<'a> {
         let current = self.report.endpoint;
         match *event {
             EndpointEvent::DefaultChanged(id) if self.choice == EndpointChoice::Default => {
+                self.report.error = None;
                 self.set_endpoint(id);
             }
             EndpointEvent::Added(id) | EndpointEvent::StateChanged(id, _)

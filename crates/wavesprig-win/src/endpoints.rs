@@ -6,7 +6,7 @@ use wavesprig_core::{ChannelMask, EndpointId, EndpointState, StreamFormat};
 use windows::Win32::Devices::FunctionDiscovery::{
     PKEY_Device_FriendlyName, PKEY_DeviceInterface_FriendlyName,
 };
-use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Foundation::{ERROR_NOT_FOUND, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
     IAudioMeterInformation,
@@ -46,7 +46,7 @@ pub struct EndpointInfo {
     /// 设备接口名，如“USB Gaming Headset”。
     pub device_name: String,
     pub state: EndpointState,
-    /// 是否为控制台角色的默认播放端点。
+    /// 是否为控制台角色的默认播放端点，查询失败时为 `false`。
     pub is_default: bool,
     /// 共享模式混音格式的采样率与声道布局；样本在混音器中总是 float32。
     pub mix_format: Option<StreamFormat>,
@@ -83,7 +83,7 @@ impl Endpoints {
     }
 
     pub fn list(&self) -> windows::core::Result<Vec<EndpointInfo>> {
-        let default = self.default_endpoint()?;
+        let default = self.default_endpoint().unwrap_or_default();
         // SAFETY: 枚举器有效；集合中的设备由集合持有引用。
         unsafe {
             let collection = self
@@ -101,7 +101,10 @@ impl Endpoints {
     }
 
     pub fn info(&self, id: EndpointId) -> windows::core::Result<Option<EndpointInfo>> {
-        describe(&self.device(id)?, self.default_endpoint()?)
+        describe(
+            &self.device(id)?,
+            self.default_endpoint().unwrap_or_default(),
+        )
     }
 
     pub fn meter(&self, id: EndpointId) -> windows::core::Result<PeakMeter> {
@@ -156,10 +159,12 @@ impl Endpoints {
     }
 
     pub fn default_endpoint(&self) -> windows::core::Result<Option<EndpointId>> {
-        // SAFETY: 枚举器有效；没有默认端点时返回 E_NOTFOUND。
+        // SAFETY: 枚举器有效。
         match unsafe { self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
             Ok(device) => Ok(endpoint_id(&device)),
-            Err(_) => Ok(None),
+            // 没有默认端点时返回 E_NOTFOUND，即 HRESULT 形式的 ERROR_NOT_FOUND。
+            Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => Ok(None),
+            Err(e) => Err(e),
         }
     }
 }
