@@ -117,7 +117,8 @@ impl SettingsModel {
         });
         if let Some(backup) = &backup {
             fs::rename(&path, backup).map_err(|e| {
-                let problem = SettingsProblem::SaveFailed(
+                // 原文件还没有备份，仍须拒绝保存。
+                let problem = SettingsProblem::Unreadable(
                     io_error(format!("back up {}", path.display()), &e).to_string(),
                 );
                 self.problem = Some(problem.clone());
@@ -146,6 +147,9 @@ impl SettingsModel {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    use std::os::windows::fs::OpenOptionsExt;
+
     use wavesprig_core::OutputLayout;
 
     use super::*;
@@ -229,6 +233,17 @@ mod tests {
             Some(SettingsProblem::Corrupt(_))
         ));
         model.edit(EP, RouteSettings::default());
+        assert!(model.save().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{ broken");
+
+        // 被其他程序占用时无法备份；占用解除后仍不能直接保存。
+        let held = File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        assert!(model.reset().is_err());
+        drop(held);
         assert!(model.save().is_err());
         assert_eq!(fs::read(&path).unwrap(), b"{ broken");
 
