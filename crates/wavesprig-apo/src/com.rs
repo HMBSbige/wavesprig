@@ -1,4 +1,4 @@
-//! 手写 COM 方法表以支持聚合、捕获 panic，并保留格式协商的 S_FALSE 与建议格式。
+//! 实例手写 COM 方法表以支持聚合、捕获 panic，并保留格式协商的 S_FALSE 与建议格式。
 //! 首接口是非委托 IUnknown，公开接口的身份与引用归控制者；未聚合时由实例自己控制。
 //! 扩展 IID 转给子 APO，因此引擎在 Initialize 前即可选用它支持的初始化结构。
 
@@ -6,7 +6,7 @@ use std::{
     alloc::{self, Layout},
     ffi::c_void,
     mem::offset_of,
-    ptr,
+    ptr::{self, NonNull},
     sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering, fence},
 };
 
@@ -25,9 +25,12 @@ use windows::{
             IAudioProcessingObjectConfiguration_Vtbl, IAudioProcessingObjectRT,
             IAudioProcessingObjectRT_Vtbl, IAudioSystemEffects, IAudioSystemEffects_Vtbl,
         },
-        System::Com::{CoTaskMemAlloc, IClassFactory, IClassFactory_Vtbl},
+        System::Com::{CoTaskMemAlloc, IClassFactory, IClassFactory_Impl},
     },
-    core::{BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface},
+    core::{
+        BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, InterfaceRef, Ref, Result,
+        implement_decl,
+    },
 };
 
 use crate::{
@@ -45,18 +48,15 @@ static MODULE_REFS: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) const CLSID: GUID = GUID::from_u128(apo::APO_CLSID.as_u128());
 
-#[repr(C)]
-struct Port(*const c_void);
-
 #[repr(C, align(4096))]
 struct Object {
-    unknown: Port,
-    apo: Port,
-    config: Port,
-    rt: Port,
-    effects: Port,
+    unknown: &'static IUnknown_Vtbl,
+    apo: &'static IAudioProcessingObject_Vtbl,
+    config: &'static IAudioProcessingObjectConfiguration_Vtbl,
+    rt: &'static IAudioProcessingObjectRT_Vtbl,
+    effects: &'static IAudioSystemEffects_Vtbl,
     /// 子 APO 的控制者：转给 `outer`，`absorbing` 时吸收 `AddRef`/`Release`。
-    relay: Port,
+    relay: &'static IUnknown_Vtbl,
     outer: *mut c_void,
     refs: AtomicU32,
     absorbing: AtomicBool,
@@ -162,12 +162,8 @@ unsafe extern "system" fn inner_release(this: *mut c_void) -> u32 {
             .wrapping_sub(1);
         if remaining == 0 {
             fence(Ordering::Acquire);
-            // SAFETY: 最后一个引用：对象由 `create_instance` 以同一布局分配，此后无人再访问。
-            // 先释放子 APO（`Object::drop`），再释放本对象的内存。
-            unsafe {
-                ptr::drop_in_place(object);
-                alloc::dealloc(object.cast(), Layout::new::<Object>());
-            }
+            // SAFETY: 最后一个引用；对象由工厂以全局分配器按同一布局分配，此后无人再访问。
+            drop(unsafe { Box::from_raw(object) });
             MODULE_REFS.fetch_sub(1, Ordering::Release);
         }
         remaining
@@ -310,21 +306,17 @@ unsafe extern "system" fn get_registration_properties(
         if out.is_null() {
             return E_POINTER;
         }
-        // SAFETY: 调用方以 CoTaskMemFree 释放。
-        let properties =
-            unsafe { CoTaskMemAlloc(size_of::<APO_REG_PROPERTIES>()) }.cast::<APO_REG_PROPERTIES>();
-        if !properties.is_null() {
-            let registration = registration(object.clsid);
-            // SAFETY: 大小与对齐（CoTaskMemAlloc 按 16 字节对齐）满足结构要求。
-            unsafe { properties.write(registration) };
+        // SAFETY: `out` 非空且可写；CoTaskMemAlloc 按 16 字节对齐，满足结构要求。
+        unsafe {
+            let properties =
+                CoTaskMemAlloc(size_of::<APO_REG_PROPERTIES>()).cast::<APO_REG_PROPERTIES>();
+            out.write(properties);
+            if properties.is_null() {
+                return E_OUTOFMEMORY;
+            }
+            properties.write(registration(object.clsid));
         }
-        // SAFETY: `out` 非空且可写。
-        unsafe { out.write(properties) };
-        if properties.is_null() {
-            E_OUTOFMEMORY
-        } else {
-            S_OK
-        }
+        S_OK
     })
 }
 
@@ -435,11 +427,11 @@ unsafe extern "system" fn get_input_channel_count(this: *mut c_void, count: *mut
         }
         let channels = object.effect.input_channels();
         // SAFETY: 非空且可写。
-        unsafe { count.write(channels.unwrap_or(0)) };
-        if channels.is_some() {
-            S_OK
-        } else {
+        unsafe { count.write(channels) };
+        if channels == 0 {
             APOERR_NOT_INITIALIZED
+        } else {
+            S_OK
         }
     })
 }
@@ -467,16 +459,12 @@ unsafe extern "system" fn lock_for_process(
         };
         // SAFETY: `this` 是本对象的配置接口。
         let object = unsafe { object(this, CONFIG) };
-        let instance = ptr::from_ref(object).cast();
         let Some(child) = &object.child else {
             // SAFETY: 对象独占整页且在解锁前存活。
             unsafe {
-                object.effect.lock(
-                    first(input_count, inputs),
-                    first(output_count, outputs),
-                    instance,
-                    size_of::<Object>(),
-                );
+                object
+                    .effect
+                    .lock(first(input_count, inputs), first(output_count, outputs));
             }
             return S_OK;
         };
@@ -492,14 +480,8 @@ unsafe extern "system" fn lock_for_process(
         };
         // 子 APO 拒绝锁定时保留原会话。
         if result.is_ok() {
-            // SAFETY: 实例独占整页且在解锁前存活。
-            unsafe {
-                object.effect.lock_hosted(
-                    first(input_count, inputs),
-                    instance,
-                    size_of::<Object>(),
-                );
-            }
+            // SAFETY: 对象独占整页且在解锁前存活。
+            unsafe { object.effect.lock_hosted(first(input_count, inputs)) };
         }
         result
     })
@@ -583,201 +565,114 @@ static EFFECTS_VTBL: IAudioSystemEffects_Vtbl = IAudioSystemEffects_Vtbl {
     base__: delegating::<EFFECTS>(),
 };
 
-enum Class {
-    Base,
-    Proxy {
-        clsid: GUID,
-        hosted: GUID,
-        machine: Machine,
-    },
-}
-
-#[repr(C)]
 struct Factory {
-    vtbl: &'static IClassFactory_Vtbl,
-    refs: AtomicU32,
-    class: Class,
+    clsid: GUID,
+    /// 代理类托管的效果，以及查找它的注册表根。
+    hosted: Option<(GUID, Machine)>,
 }
 
-static FACTORY_VTBL: IClassFactory_Vtbl = IClassFactory_Vtbl {
-    base__: IUnknown_Vtbl {
-        QueryInterface: factory_query,
-        AddRef: factory_add_ref,
-        Release: factory_release,
-    },
-    CreateInstance: create_instance,
-    LockServer: lock_server,
-};
+implement_decl! { impl Factory as Factory_Impl: [IClassFactory] }
 
-/// # Safety
-/// `this` 是本模块交出的、存活的工厂。
-unsafe fn factory<'a>(this: *mut c_void) -> &'a Factory {
-    // SAFETY: 由调用方保证。
-    unsafe { &*this.cast::<Factory>() }
+impl Drop for Factory {
+    fn drop(&mut self) {
+        MODULE_REFS.fetch_sub(1, Ordering::Release);
+    }
 }
 
-unsafe extern "system" fn factory_query(
-    this: *mut c_void,
-    iid: *const GUID,
-    out: *mut *mut c_void,
-) -> HRESULT {
-    guard::control(E_UNEXPECTED, || {
-        if out.is_null() {
-            return E_POINTER;
-        }
-        // SAFETY: 非空且可写。
-        unsafe { out.write(ptr::null_mut()) };
-        // SAFETY: 非空时可读。
-        match unsafe { iid.as_ref() } {
-            None => E_POINTER,
-            Some(&(IUnknown::IID | IClassFactory::IID)) => {
-                // SAFETY: `this` 是存活的工厂。
-                unsafe {
-                    factory_add_ref(this);
-                    out.write(this);
-                }
-                S_OK
+impl IClassFactory_Impl for Factory_Impl {
+    fn CreateInstance(
+        &self,
+        outer: Ref<IUnknown>,
+        iid: *const GUID,
+        out: *mut *mut c_void,
+    ) -> Result<()> {
+        guard::control(E_UNEXPECTED, || {
+            if out.is_null() {
+                return E_POINTER;
             }
-            Some(_) => E_NOINTERFACE,
-        }
-    })
-}
+            // SAFETY: 非空且可写。
+            unsafe { out.write(ptr::null_mut()) };
+            // SAFETY: 非空时可读。
+            let Some(&iid) = (unsafe { iid.as_ref() }) else {
+                return E_POINTER;
+            };
+            // 聚合时只能请求非委托的 IUnknown。
+            if outer.is_some() && iid != IUnknown::IID {
+                return CLASS_E_NOAGGREGATION;
+            }
+            #[expect(
+                clippy::cast_ptr_alignment,
+                reason = "alloc 按 Object 的布局分配，保证页对齐"
+            )]
+            // SAFETY: 布局大小非零。
+            let object = unsafe { alloc::alloc(Layout::new::<Object>()) }.cast::<Object>();
+            if object.is_null() {
+                return E_OUTOFMEMORY;
+            }
+            let inner = object.cast::<c_void>();
+            // SAFETY: 新分配、大小与对齐正确。
+            unsafe {
+                object.write(Object {
+                    unknown: &INNER_VTBL,
+                    apo: &APO_VTBL,
+                    config: &CONFIG_VTBL,
+                    rt: &RT_VTBL,
+                    effects: &EFFECTS_VTBL,
+                    relay: &RELAY_VTBL,
+                    outer: outer.as_ref().map_or(inner, Interface::as_raw),
+                    refs: AtomicU32::new(1),
+                    absorbing: AtomicBool::new(true),
+                    clsid: self.clsid,
+                    effect: Effect::default(),
+                    child: None,
+                });
+            }
+            MODULE_REFS.fetch_add(1, Ordering::Relaxed);
+            if let Some((hosted, machine)) = &self.hosted {
+                // SAFETY: 对象尚未交出，只有本线程访问；中继的吸收窗口开着。
+                unsafe { host(object, *hosted, machine) };
+            }
+            // SAFETY: 对象尚未发布；创建已完成，中继可以转发。
+            unsafe { &*object }
+                .absorbing
+                .store(false, Ordering::Release);
+            if outer.is_some() {
+                // 初始引用即交给外层的非委托 IUnknown。
+                // SAFETY: `out` 可写。
+                unsafe { out.write(inner) };
+                return S_OK;
+            }
+            // SAFETY: `inner` 是刚创建的对象；查询后释放初始引用，失败时对象随之销毁。
+            unsafe {
+                let result = inner_query(inner, &raw const iid, out);
+                inner_release(inner);
+                result
+            }
+        })
+        .ok()
+    }
 
-unsafe extern "system" fn factory_add_ref(this: *mut c_void) -> u32 {
-    guard::control(0, || {
-        // SAFETY: `this` 是存活的工厂。
-        unsafe { factory(this) }
-            .refs
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1)
-    })
-}
-
-unsafe extern "system" fn factory_release(this: *mut c_void) -> u32 {
-    guard::control(0, || {
-        // SAFETY: this 持有工厂引用。
-        let remaining = unsafe { factory(this) }
-            .refs
-            .fetch_sub(1, Ordering::Release)
-            .wrapping_sub(1);
-        if remaining == 0 {
-            fence(Ordering::Acquire);
-            // SAFETY: 最后一个引用；工厂由 `class_object` 以 Box 分配。
-            drop(unsafe { Box::from_raw(this.cast::<Factory>()) });
-            MODULE_REFS.fetch_sub(1, Ordering::Release);
-        }
-        remaining
-    })
-}
-
-unsafe extern "system" fn lock_server(_this: *mut c_void, lock: BOOL) -> HRESULT {
-    guard::control(E_UNEXPECTED, || {
+    fn LockServer(&self, lock: BOOL) -> Result<()> {
         if lock.as_bool() {
             MODULE_REFS.fetch_add(1, Ordering::Relaxed);
         } else {
             MODULE_REFS.fetch_sub(1, Ordering::Release);
         }
-        S_OK
-    })
-}
-
-unsafe extern "system" fn create_instance(
-    this: *mut c_void,
-    outer: *mut c_void,
-    iid: *const GUID,
-    out: *mut *mut c_void,
-) -> HRESULT {
-    guard::control(E_UNEXPECTED, || {
-        if out.is_null() {
-            return E_POINTER;
-        }
-        // SAFETY: 非空且可写。
-        unsafe { out.write(ptr::null_mut()) };
-        // SAFETY: 非空时可读。
-        let Some(&iid) = (unsafe { iid.as_ref() }) else {
-            return E_POINTER;
-        };
-        // 聚合时只能请求非委托的 IUnknown。
-        if !outer.is_null() && iid != IUnknown::IID {
-            return CLASS_E_NOAGGREGATION;
-        }
-        // SAFETY: `this` 是存活的工厂。
-        let class = &unsafe { factory(this) }.class;
-        let layout = Layout::new::<Object>();
-        #[expect(
-            clippy::cast_ptr_alignment,
-            reason = "alloc 按 Object 的布局分配，保证页对齐"
-        )]
-        // SAFETY: 布局大小非零。
-        let object = unsafe { alloc::alloc(layout) }.cast::<Object>();
-        if object.is_null() {
-            return E_OUTOFMEMORY;
-        }
-        let inner = object.cast::<c_void>();
-        // SAFETY: 新分配、大小与对齐正确。
-        unsafe {
-            object.write(Object {
-                unknown: Port(ptr::from_ref(&INNER_VTBL).cast()),
-                apo: Port(ptr::from_ref(&APO_VTBL).cast()),
-                config: Port(ptr::from_ref(&CONFIG_VTBL).cast()),
-                rt: Port(ptr::from_ref(&RT_VTBL).cast()),
-                effects: Port(ptr::from_ref(&EFFECTS_VTBL).cast()),
-                relay: Port(ptr::from_ref(&RELAY_VTBL).cast()),
-                outer: if outer.is_null() { inner } else { outer },
-                refs: AtomicU32::new(1),
-                absorbing: AtomicBool::new(true),
-                clsid: match class {
-                    Class::Base => CLSID,
-                    Class::Proxy { clsid, .. } => *clsid,
-                },
-                effect: Effect::new(),
-                child: None,
-            });
-        }
-        MODULE_REFS.fetch_add(1, Ordering::Relaxed);
-        if let Class::Proxy {
-            clsid,
-            hosted,
-            machine,
-        } = class
-        {
-            // SAFETY: 对象尚未交出，只有本线程访问；中继的吸收窗口开着。
-            unsafe { host(object, *clsid, *hosted, machine) };
-        }
-        // SAFETY: 对象尚未发布；创建已完成，中继可以转发。
-        unsafe { &*object }
-            .absorbing
-            .store(false, Ordering::Release);
-        if !outer.is_null() {
-            // 初始引用即交给外层的非委托 IUnknown。
-            // SAFETY: `out` 可写。
-            unsafe { out.write(inner) };
-            return S_OK;
-        }
-        // SAFETY: `inner` 是刚创建的对象；查询后释放初始引用，失败时对象随之销毁。
-        unsafe {
-            let result = inner_query(inner, &raw const iid, out);
-            inner_release(inner);
-            result
-        }
-    })
+        Ok(())
+    }
 }
 
 /// # Safety
 /// `object` 刚创建、尚未交出，中继处于吸收窗口。
-unsafe fn host(object: *mut Object, clsid: GUID, hosted: GUID, machine: &Machine) {
+unsafe fn host(object: *mut Object, hosted: GUID, machine: &Machine) {
     // SAFETY: 中继是本对象内的有效 IUnknown；子 APO 存活期间对象不会释放。
     let created = unsafe {
-        let relay = object.byte_add(RELAY).cast::<c_void>();
-        #[expect(
-            clippy::expect_used,
-            reason = "relay 是存活 Object 内的接口地址，必定非空"
-        )]
-        let controller = IUnknown::from_raw_borrowed(&relay).expect("relay is non-null");
-        Child::create(machine, hosted, controller)
+        let relay = NonNull::new_unchecked(object.byte_add(RELAY).cast());
+        Child::create(machine, hosted, &InterfaceRef::<IUnknown>::from_raw(relay))
     };
     // SAFETY: 由调用方保证；创建期间子 APO 只经中继读取对象，此时已返回。
     let object = unsafe { &mut *object };
+    let clsid = object.clsid;
     match created {
         Ok(child) => {
             etw::write(
@@ -838,15 +733,11 @@ pub(crate) unsafe fn class_object(
     let Some(&clsid) = (unsafe { clsid.as_ref() }) else {
         return E_POINTER;
     };
-    let class = if clsid == CLSID {
-        Class::Base
+    let hosted = if clsid == CLSID {
+        None
     } else {
         match machine.hosted(clsid) {
-            Ok(hosted) => Class::Proxy {
-                clsid,
-                hosted,
-                machine: machine.clone(),
-            },
+            Ok(hosted) => Some((hosted, machine.clone())),
             Err(reason) => {
                 etw::write(
                     Level::Warning,
@@ -861,18 +752,8 @@ pub(crate) unsafe fn class_object(
     };
     guard::install_hook();
     MODULE_REFS.fetch_add(1, Ordering::Relaxed);
-    let factory = Box::into_raw(Box::new(Factory {
-        vtbl: &FACTORY_VTBL,
-        refs: AtomicU32::new(1),
-        class,
-    }))
-    .cast::<c_void>();
-    // SAFETY: 刚创建的工厂；查询后释放初始引用，失败时工厂随之销毁。
-    unsafe {
-        let result = factory_query(factory, iid, out);
-        factory_release(factory);
-        result
-    }
+    // SAFETY: `iid` 为空或有效，`out` 可写；查询失败时工厂随之销毁。
+    unsafe { IClassFactory::from(Factory { clsid, hosted }).query(iid, out) }
 }
 
 /// 没有存活的实例、工厂引用或 `LockServer`，且手动加载的子 APO 模块都已卸载时允许卸载，

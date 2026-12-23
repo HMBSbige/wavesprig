@@ -1,6 +1,7 @@
 //! 像 COM 那样加载 APO DLL：`LoadLibrary` + `DllGetClassObject`，不注册、不写注册表。
 
 use std::{
+    env,
     ffi::c_void,
     fs,
     path::{Path, PathBuf},
@@ -53,12 +54,8 @@ impl ApoLibrary {
         })
     }
 
-    pub fn factory(&self) -> Result<IClassFactory> {
-        class_factory(self.get_class_object)
-    }
-
-    pub fn factory_for(&self, clsid: GUID) -> Result<IClassFactory> {
-        class_factory_for(self.get_class_object, clsid)
+    pub fn factory(&self, clsid: GUID) -> Result<IClassFactory> {
+        class_factory(self.get_class_object, clsid)
     }
 
     pub fn can_unload_now(&self) -> bool {
@@ -75,11 +72,7 @@ impl Drop for ApoLibrary {
     }
 }
 
-pub fn class_factory(get_class_object: GetClassObject) -> Result<IClassFactory> {
-    class_factory_for(get_class_object, crate::CLSID)
-}
-
-pub fn class_factory_for(get_class_object: GetClassObject, clsid: GUID) -> Result<IClassFactory> {
+pub fn class_factory(get_class_object: GetClassObject, clsid: GUID) -> Result<IClassFactory> {
     let mut factory = ptr::null_mut();
     // SAFETY: 参数有效；成功时得到一个引用。
     unsafe {
@@ -88,14 +81,15 @@ pub fn class_factory_for(get_class_object: GetClassObject, clsid: GUID) -> Resul
     }
 }
 
-/// 找到构建出的 DLL：先看 `near` 所在目录（`cargo build` 的产物目录），
+/// 找到构建出的 DLL：先看当前程序所在目录（`cargo build` 的产物目录），
 /// 再找其上层 `build\wavesprig-apo\*\out` 中最新的一个（测试时作为依赖构建的位置）。
-pub fn find_built_dll(near: &Path) -> Option<PathBuf> {
-    let beside = near.parent()?.join(APO_DLL_NAME);
+pub fn find_built_dll() -> Option<PathBuf> {
+    let program = env::current_exe().ok()?;
+    let beside = program.with_file_name(APO_DLL_NAME);
     if beside.is_file() {
         return Some(beside);
     }
-    let build = near.ancestors().find(|dir| dir.ends_with("build"))?;
+    let build = program.ancestors().find(|dir| dir.ends_with("build"))?;
     fs::read_dir(build.join("wavesprig-apo"))
         .ok()?
         .flatten()

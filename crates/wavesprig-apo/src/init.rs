@@ -3,21 +3,21 @@ use std::mem::{MaybeUninit, offset_of};
 use wavesprig_core::EndpointId;
 use windows::{
     Win32::{
-        Media::Audio::{
-            Apo::{
-                APOInitBaseStruct, APOInitSystemEffects, APOInitSystemEffects2,
-                APOInitSystemEffects3,
+        Media::{
+            Audio::{
+                Apo::{
+                    APOInitBaseStruct, APOInitSystemEffects, APOInitSystemEffects2,
+                    APOInitSystemEffects3,
+                },
+                PKEY_AudioEndpoint_GUID,
             },
-            PKEY_AudioEndpoint_GUID,
+            KernelStreaming::AUDIO_SIGNALPROCESSINGMODE_RAW,
         },
         System::Variant::VT_LPWSTR,
         UI::Shell::PropertiesSystem::IPropertyStore,
     },
-    core::{BOOL, GUID, Interface},
+    core::{GUID, Interface},
 };
-
-/// `AUDIO_SIGNALPROCESSINGMODE_RAW`。
-const MODE_RAW: GUID = GUID::from_u128(0x9e90ea20_b493_4fd1_a1a8_7e1361a956cf);
 
 #[derive(Debug, Default)]
 pub(crate) struct Init {
@@ -55,28 +55,29 @@ pub(crate) unsafe fn parse(size: u32, data: *const u8, clsid: GUID) -> Init {
             base.clsid
         ));
     }
-    let extended = match size {
-        n if n == size_of::<APOInitSystemEffects2>() => Some((
-            offset_of!(APOInitSystemEffects2, AudioProcessingMode),
-            offset_of!(APOInitSystemEffects2, InitializeForDiscoveryOnly),
-        )),
-        n if n == size_of::<APOInitSystemEffects3>() => Some((
-            offset_of!(APOInitSystemEffects3, AudioProcessingMode),
-            offset_of!(APOInitSystemEffects3, InitializeForDiscoveryOnly),
-        )),
-        _ => None,
-    };
-    if let Some((mode, discovery)) = extended {
-        // SAFETY: 长度等于对应结构，两个字段都在数据内。
-        unsafe {
-            init.untapped = data.add(mode).cast::<GUID>().read_unaligned() == MODE_RAW
-                || data
-                    .add(discovery)
-                    .cast::<BOOL>()
-                    .read_unaligned()
-                    .as_bool();
+    // SAFETY: 长度等于对应结构；其中的接口字段是 ManuallyDrop，按位复制不影响引用。
+    let extended = unsafe {
+        match size {
+            n if n == size_of::<APOInitSystemEffects2>() => {
+                let effects = data.cast::<APOInitSystemEffects2>().read_unaligned();
+                Some((
+                    effects.AudioProcessingMode,
+                    effects.InitializeForDiscoveryOnly,
+                ))
+            }
+            n if n == size_of::<APOInitSystemEffects3>() => {
+                let effects = data.cast::<APOInitSystemEffects3>().read_unaligned();
+                Some((
+                    effects.AudioProcessingMode,
+                    effects.InitializeForDiscoveryOnly,
+                ))
+            }
+            _ => None,
         }
-    }
+    };
+    init.untapped = extended.is_some_and(|(mode, discovery)| {
+        mode == AUDIO_SIGNALPROCESSINGMODE_RAW || discovery.as_bool()
+    });
 
     let store = if size >= ENDPOINT_PROPERTIES + size_of::<usize>() {
         // SAFETY: 已确认字段完整；初始化数据可能未对齐。

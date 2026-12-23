@@ -16,16 +16,20 @@ use windows::{
             CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY,
             E_POINTER, HANDLE, S_OK,
         },
-        Media::Audio::Apo::{
-            APO_CONNECTION_DESCRIPTOR, APO_CONNECTION_PROPERTY, APO_CONNECTION_PROPERTY_V2,
-            APO_FLAG, APO_REG_PROPERTIES, APOERR_ALREADY_INITIALIZED, APOERR_ALREADY_UNLOCKED,
-            APOERR_APO_LOCKED, APOERR_FORMAT_NOT_SUPPORTED, APOERR_NOT_INITIALIZED,
-            APOInitBaseStruct, AUDIO_SYSTEMEFFECT_STATE, BUFFER_INVALID, BUFFER_SILENT,
-            BUFFER_VALID, IAudioMediaType, IAudioProcessingObject, IAudioProcessingObject_Vtbl,
-            IAudioProcessingObjectConfiguration, IAudioProcessingObjectConfiguration_Vtbl,
-            IAudioProcessingObjectRT, IAudioProcessingObjectRT_Vtbl, IAudioSystemEffects,
-            IAudioSystemEffects_Vtbl, IAudioSystemEffects2, IAudioSystemEffects2_Vtbl,
-            IAudioSystemEffects3, IAudioSystemEffects3_Vtbl, UNCOMPRESSEDAUDIOFORMAT,
+        Media::{
+            Audio::Apo::{
+                APO_CONNECTION_DESCRIPTOR, APO_CONNECTION_PROPERTY, APO_CONNECTION_PROPERTY_V2,
+                APO_FLAG_FRAMESPERSECOND_MUST_MATCH, APO_REG_PROPERTIES,
+                APOERR_ALREADY_INITIALIZED, APOERR_ALREADY_UNLOCKED, APOERR_APO_LOCKED,
+                APOERR_FORMAT_NOT_SUPPORTED, APOERR_NOT_INITIALIZED, APOInitBaseStruct,
+                AUDIO_SYSTEMEFFECT_STATE, BUFFER_INVALID, BUFFER_SILENT, BUFFER_VALID,
+                IAudioMediaType, IAudioProcessingObject, IAudioProcessingObject_Vtbl,
+                IAudioProcessingObjectConfiguration, IAudioProcessingObjectConfiguration_Vtbl,
+                IAudioProcessingObjectRT, IAudioProcessingObjectRT_Vtbl, IAudioSystemEffects,
+                IAudioSystemEffects_Vtbl, IAudioSystemEffects2, IAudioSystemEffects2_Vtbl,
+                IAudioSystemEffects3, IAudioSystemEffects3_Vtbl, UNCOMPRESSEDAUDIOFORMAT,
+            },
+            Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
         },
         System::Com::{
             CLSCTX_INPROC_SERVER, CoRegisterClassObject, CoRevokeClassObject, CoTaskMemAlloc,
@@ -35,13 +39,8 @@ use windows::{
     core::{BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, Ref, Result, implement},
 };
 
-use crate::{
-    apo::{InitKind, SIGNATURE_V2},
-    format::SUBTYPE_FLOAT,
-};
+use crate::apo::{InitKind, SIGNATURE_V2};
 
-/// `APO_FLAG_FRAMESPERSECOND_MUST_MATCH`：只要求采样率相同。
-pub const FLAGS: u32 = 0x4;
 /// 私有探测接口：`IUnknown` 加一个返回 [`PROBE_TAG`] 的方法。
 pub const PROBE_IID: GUID = GUID::from_u128(0x3c5f0b5e_8f0e_4a52_9d0b_6b7f3f2a9e11);
 pub const PROBE_TAG: u32 = 0x5f5f_c0de;
@@ -51,27 +50,15 @@ pub const fn transform(bits: u32, channel: u32) -> u32 {
     bits.rotate_left(channel % 31 + 1) ^ 0x5a5a_5a5a
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Behavior {
-    /// 支持到的 `IAudioSystemEffects` 版本：1、2 或 3。
-    pub effects_version: u32,
+    /// 支持到的 `IAudioSystemEffects` 版本。
+    pub effects: InitKind,
     pub refuse_aggregation: bool,
     pub fail: Failures,
     pub latency: i64,
     /// `CalcInputFrames`/`CalcOutputFrames` 在帧数上加的值，用来区分转发与直通。
     pub calc_delta: u32,
-}
-
-impl Default for Behavior {
-    fn default() -> Self {
-        Self {
-            effects_version: 1,
-            refuse_aggregation: false,
-            fail: Failures::default(),
-            latency: 0,
-            calc_delta: 0,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -126,7 +113,6 @@ pub struct Instance {
     /// 非委托 `IUnknown` 的引用计数。
     refs: AtomicU32,
     pub processed: AtomicU64,
-    destroyed: AtomicBool,
     /// 创建时的控制者（地址）；未聚合时为 0。
     pub controller: usize,
 }
@@ -141,7 +127,7 @@ impl Instance {
     }
 
     pub fn destroyed(&self) -> bool {
-        self.destroyed.load(Ordering::Acquire)
+        self.refs() == 0
     }
 
     fn log(&self, call: Call) {
@@ -245,12 +231,12 @@ impl IClassFactory_Impl for Factory_Impl {
             .unwrap_or_else(PoisonError::into_inner)
             .push(instance.clone());
         let object = Box::into_raw(Box::new(Sfx {
-            unknown: Port(ptr::from_ref(&INNER_VTBL).cast()),
-            apo: Port(ptr::from_ref(&APO_VTBL).cast()),
-            config: Port(ptr::from_ref(&CONFIG_VTBL).cast()),
-            rt: Port(ptr::from_ref(&RT_VTBL).cast()),
-            effects: Port(ptr::from_ref(&EFFECTS_VTBL).cast()),
-            probe: Port(ptr::from_ref(&PROBE_VTBL).cast()),
+            unknown: &INNER_VTBL,
+            apo: &APO_VTBL,
+            config: &CONFIG_VTBL,
+            rt: &RT_VTBL,
+            effects: &EFFECTS_VTBL,
+            probe: &PROBE_VTBL,
             outer,
             class: self.0.clone(),
             instance,
@@ -280,16 +266,13 @@ impl IClassFactory_Impl for Factory_Impl {
 }
 
 #[repr(C)]
-struct Port(*const c_void);
-
-#[repr(C)]
 struct Sfx {
-    unknown: Port,
-    apo: Port,
-    config: Port,
-    rt: Port,
-    effects: Port,
-    probe: Port,
+    unknown: &'static IUnknown_Vtbl,
+    apo: &'static IAudioProcessingObject_Vtbl,
+    config: &'static IAudioProcessingObjectConfiguration_Vtbl,
+    rt: &'static IAudioProcessingObjectRT_Vtbl,
+    effects: &'static IAudioSystemEffects3_Vtbl,
+    probe: &'static ProbeVtbl,
     outer: *mut c_void,
     class: Arc<FakeSfx>,
     instance: Arc<Instance>,
@@ -332,7 +315,7 @@ unsafe extern "system" fn inner_query(
     unsafe {
         out.write(ptr::null_mut());
         let object = &*this.cast::<Sfx>();
-        let version = object.class.behavior.effects_version;
+        let effects = object.class.behavior.effects;
         let offset = match *iid {
             IUnknown::IID => {
                 object.instance.refs.fetch_add(1, Ordering::Relaxed);
@@ -343,8 +326,8 @@ unsafe extern "system" fn inner_query(
             IAudioProcessingObjectConfiguration::IID => offset_of!(Sfx, config),
             IAudioProcessingObjectRT::IID => offset_of!(Sfx, rt),
             IAudioSystemEffects::IID => offset_of!(Sfx, effects),
-            IAudioSystemEffects2::IID if version >= 2 => offset_of!(Sfx, effects),
-            IAudioSystemEffects3::IID if version >= 3 => offset_of!(Sfx, effects),
+            IAudioSystemEffects2::IID if effects >= InitKind::Effects2 => offset_of!(Sfx, effects),
+            IAudioSystemEffects3::IID if effects == InitKind::Effects3 => offset_of!(Sfx, effects),
             PROBE_IID => offset_of!(Sfx, probe),
             _ => return E_NOINTERFACE,
         };
@@ -372,7 +355,6 @@ unsafe extern "system" fn inner_release(this: *mut c_void) -> u32 {
         fence(Ordering::Acquire);
         // SAFETY: 最后一个引用；对象由 `CreateInstance` 以 Box 分配。
         let object = unsafe { Box::from_raw(object) };
-        object.instance.destroyed.store(true, Ordering::Release);
         if let Some(hook) = &*object
             .class
             .on_destroy
@@ -474,9 +456,9 @@ unsafe extern "system" fn get_registration_properties(
     if out.is_null() {
         return E_POINTER;
     }
-    let mut properties = APO_REG_PROPERTIES {
+    let properties = APO_REG_PROPERTIES {
         clsid: object.class.clsid,
-        Flags: APO_FLAG(FLAGS.cast_signed()),
+        Flags: APO_FLAG_FRAMESPERSECOND_MUST_MATCH,
         u32MajorVersion: 1,
         u32MinInputConnections: 1,
         u32MaxInputConnections: 1,
@@ -487,13 +469,6 @@ unsafe extern "system" fn get_registration_properties(
         iidAPOInterfaceList: [IAudioProcessingObject::IID],
         ..Default::default()
     };
-    for (slot, unit) in properties
-        .szFriendlyName
-        .iter_mut()
-        .zip("FakeSfx".encode_utf16())
-    {
-        *slot = unit;
-    }
     // SAFETY: 调用方以 CoTaskMemFree 释放；大小与对齐满足结构要求。
     unsafe {
         let p = CoTaskMemAlloc(size_of::<APO_REG_PROPERTIES>()).cast::<APO_REG_PROPERTIES>();
@@ -506,16 +481,6 @@ unsafe extern "system" fn get_registration_properties(
     S_OK
 }
 
-impl Behavior {
-    fn init_kind(&self) -> InitKind {
-        match self.effects_version {
-            3 => InitKind::Effects3,
-            2 => InitKind::Effects2,
-            _ => InitKind::Effects,
-        }
-    }
-}
-
 unsafe extern "system" fn initialize(this: *mut c_void, size: u32, data: *const u8) -> HRESULT {
     // SAFETY: this 是本对象的 APO 接口。
     let object = unsafe { sfx(this, APO) };
@@ -526,7 +491,7 @@ unsafe extern "system" fn initialize(this: *mut c_void, size: u32, data: *const 
         unsafe { slice::from_raw_parts(data, size as usize) }.to_vec()
     };
     object.instance.log(Call::Initialize { size, bytes });
-    let kind = object.class.behavior.init_kind();
+    let kind = object.class.behavior.effects;
     if data.is_null() || size as usize != kind.size() {
         return E_INVALIDARG;
     }
@@ -552,7 +517,7 @@ fn float_format(media: Option<&IAudioMediaType>) -> Option<UNCOMPRESSEDAUDIOFORM
     let mut format = UNCOMPRESSEDAUDIOFORMAT::default();
     // SAFETY: 接口有效，输出缓冲有效。
     unsafe { media.GetUncompressedAudioFormat(&raw mut format) }.ok()?;
-    (format.guidFormatType == SUBTYPE_FLOAT
+    (format.guidFormatType == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
         && format.dwBytesPerSampleContainer == 4
         && (1..=MAX_CHANNELS).contains(&format.dwSamplesPerFrame))
     .then_some(format)
@@ -573,14 +538,13 @@ unsafe fn negotiate(
     // SAFETY: 由调用方保证。
     unsafe {
         supported.write(ptr::null_mut());
-        let opposite = IAudioMediaType::from_raw_borrowed(&opposite);
         let Some(media) = IAudioMediaType::from_raw_borrowed(&requested) else {
             return E_POINTER;
         };
         let Some(format) = float_format(Some(media)) else {
             return APOERR_FORMAT_NOT_SUPPORTED;
         };
-        if let Some(other) = opposite.and_then(|o| float_format(Some(o)))
+        if let Some(other) = float_format(IAudioMediaType::from_raw_borrowed(&opposite))
             && other.fFramesPerSecond.to_bits() != format.fFramesPerSecond.to_bits()
         {
             return APOERR_FORMAT_NOT_SUPPORTED;

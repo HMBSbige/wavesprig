@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Report {
     pub host_pid: u32,
-    pub hosted: bool,
     pub streams: Vec<StreamReport>,
     pub can_unload: bool,
 }

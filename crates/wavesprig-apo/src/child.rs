@@ -3,8 +3,6 @@
 
 use std::{
     ffi::c_void,
-    fmt,
-    path::{Path, PathBuf},
     ptr,
     sync::{Mutex, MutexGuard, PoisonError},
 };
@@ -25,23 +23,6 @@ use windows::{
 
 use crate::lookup::Machine;
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Origin {
-    Registered,
-    DeviceClass(PathBuf),
-}
-
-impl fmt::Display for Origin {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Registered => f.write_str("COM registration"),
-            Self::DeviceClass(path) => {
-                write!(f, "APO device class registration {}", path.display())
-            }
-        }
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct Unavailable {
     pub hresult: HRESULT,
@@ -59,7 +40,8 @@ impl Unavailable {
 
 pub(crate) struct Child {
     pub clsid: GUID,
-    pub origin: Origin,
+    /// 注册来源，仅供诊断。
+    pub origin: String,
     pub apo: IAudioProcessingObject,
     pub config: IAudioProcessingObjectConfiguration,
     pub rt: IAudioProcessingObjectRT,
@@ -80,7 +62,7 @@ impl Child {
         let registered: windows::core::Result<IUnknown> =
             unsafe { CoCreateInstance(&raw const clsid, controller, CLSCTX_INPROC_SERVER) };
         match registered {
-            Ok(inner) => Self::adopt(clsid, inner, Origin::Registered, None),
+            Ok(inner) => Self::adopt(clsid, inner, "COM registration".into(), None),
             // SAFETY: 由调用方保证。
             Err(e) if e.code() == REGDB_E_CLASSNOTREG => unsafe {
                 Self::load(machine, clsid, controller)
@@ -106,21 +88,18 @@ impl Child {
             )
         })?;
         let module = ModuleUse::load(&path)
-            .map_err(|e| Unavailable::new(e.code(), format!("load {}: {e}", path.display())))?;
+            .map_err(|e| Unavailable::new(e.code(), format!("load {path}: {e}")))?;
         // SAFETY: 由调用方保证。
-        let inner = unsafe { module.create(clsid, controller) }.map_err(|e| {
-            Unavailable::new(
-                e.code(),
-                format!("create instance from {}: {e}", path.display()),
-            )
-        })?;
-        Self::adopt(clsid, inner, Origin::DeviceClass(path), Some(module))
+        let inner = unsafe { module.create(clsid, controller) }
+            .map_err(|e| Unavailable::new(e.code(), format!("create instance from {path}: {e}")))?;
+        let origin = format!("APO device class registration {path}");
+        Self::adopt(clsid, inner, origin, Some(module))
     }
 
     fn adopt(
         clsid: GUID,
         unknown: IUnknown,
-        origin: Origin,
+        origin: String,
         module: Option<ModuleUse>,
     ) -> Result<Self, Unavailable> {
         let unavailable =
@@ -168,7 +147,7 @@ struct ModuleUse {
 }
 
 impl ModuleUse {
-    fn load(path: &Path) -> windows::core::Result<Self> {
+    fn load(path: &str) -> windows::core::Result<Self> {
         // SAFETY: 绝对路径；DllMain 由该 DLL 负责。
         let handle =
             unsafe { LoadLibraryExW(&HSTRING::from(path), None, LOAD_WITH_ALTERED_SEARCH_PATH) }?;

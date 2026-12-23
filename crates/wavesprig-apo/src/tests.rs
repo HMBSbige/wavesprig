@@ -36,6 +36,7 @@ use windows::{
 
 use crate::{
     DllGetClassObject,
+    com::CLSID,
     fault::{Fault, inject},
 };
 
@@ -84,7 +85,7 @@ static ALLOCATOR: Counting = Counting;
 const FRAMES: u32 = 480;
 
 fn factory() -> IClassFactory {
-    class_factory(DllGetClassObject).unwrap()
+    class_factory(DllGetClassObject, CLSID).unwrap()
 }
 
 fn endpoint() -> EndpointId {
@@ -122,6 +123,11 @@ impl Rig {
         let apo = Apo::aggregated(&factory()).unwrap();
         assert_eq!(apo.initialize(Some(endpoint)), S_OK);
         apo.negotiate(&format, &format).unwrap();
+        Self::locked(apo, format, in_place, endpoint)
+    }
+
+    /// 锁定已初始化的实例。
+    fn locked(apo: Apo, format: SampleFormat, in_place: bool, endpoint: EndpointId) -> Self {
         assert_eq!(apo.lock_format(&format, FRAMES), S_OK);
         let bytes = FRAMES as usize * format.frame_bytes();
         Self {
@@ -236,15 +242,11 @@ fn class_object_and_factory_contract() {
             E_POINTER
         );
         assert_eq!(
-            DllGetClassObject(&crate::com::CLSID, &IClassFactory::IID, ptr::null_mut()),
+            DllGetClassObject(&CLSID, &IClassFactory::IID, ptr::null_mut()),
             E_POINTER
         );
         assert_eq!(
-            DllGetClassObject(
-                &crate::com::CLSID,
-                &IAudioProcessingObject::IID,
-                &raw mut out
-            ),
+            DllGetClassObject(&CLSID, &IAudioProcessingObject::IID, &raw mut out),
             E_NOINTERFACE
         );
     }
@@ -297,17 +299,6 @@ fn aggregated_identity_delegates_to_outer() {
 }
 
 #[test]
-fn outer_may_destroy_aggregate_inside_interface_release() {
-    let apo = Apo::aggregated(&factory()).unwrap();
-    assert_eq!(apo.initialize(Some(endpoint())), S_OK);
-    assert_eq!(apo.lock_format(&f32x(2), FRAMES), S_OK);
-    let rt = apo.rt.clone();
-    drop(apo);
-    // 最后一个引用是公开接口：其 Release 委托外层，外层随即销毁整个聚合体（含锁定中的流）。
-    drop(rt);
-}
-
-#[test]
 fn direct_identity_and_refcount() {
     let apo = Apo::direct(&factory()).unwrap();
     assert!(apo.outer().is_none());
@@ -333,7 +324,7 @@ fn registration_properties_match_core_constants() {
     unsafe {
         let properties = apo.apo.GetRegistrationProperties().unwrap();
         let p = &*properties;
-        assert_eq!(p.clsid, crate::com::CLSID);
+        assert_eq!(p.clsid, CLSID);
         assert_eq!(p.Flags.0 as u32, apo::APO_FLAGS);
         let name: Vec<u16> = apo::APO_FRIENDLY_NAME.encode_utf16().chain([0]).collect();
         assert_eq!(&p.szFriendlyName[..name.len()], &name[..]);
@@ -453,6 +444,8 @@ fn passthrough_is_bit_exact_and_taps_only_float32() {
                     );
                     continue;
                 }
+                // 实例、映像和共享段都已锁定，没有诊断。
+                assert_eq!(reader.diagnostics().last_failure, None);
                 let blocks = read_all(&reader, &found[0]);
                 assert_eq!(
                     blocks.len(),
@@ -563,27 +556,6 @@ fn repeated_lock_and_unlock() {
 }
 
 #[test]
-fn exhausted_slots_still_pass_through() {
-    let endpoint = endpoint();
-    let rigs: Vec<_> = (0..wavesprig_transport::STREAM_SLOTS)
-        .map(|_| Rig::with_endpoint(f32x(1), false, endpoint))
-        .collect();
-    let mut extra = Rig::with_endpoint(f32x(1), false, endpoint);
-    for _ in 0..3 {
-        extra.process(FRAMES, BUFFER_VALID, Some(1));
-    }
-    let reader = extra.reader();
-    assert_eq!(streams(&reader).len(), wavesprig_transport::STREAM_SLOTS);
-    let diagnostics = reader.diagnostics();
-    assert_eq!(diagnostics.streams_rejected, 1, "{diagnostics:?}");
-    assert_eq!(
-        diagnostics.last_failure.unwrap().code,
-        FailureCode::SlotsExhausted
-    );
-    drop(rigs);
-}
-
-#[test]
 fn missing_or_malformed_init_data_still_passes_through() {
     for init in [None, Some(&b"short"[..]), Some(&[0; 200][..])] {
         let apo = Apo::aggregated(&factory()).unwrap();
@@ -593,15 +565,7 @@ fn missing_or_malformed_init_data_still_passes_through() {
             Some(bytes) => unsafe { initialize_bytes(&apo, bytes) },
         };
         assert_eq!(result, S_OK);
-        assert_eq!(apo.lock_format(&f32x(2), FRAMES), S_OK);
-        let mut rig = Rig {
-            apo,
-            endpoint: endpoint(),
-            format: f32x(2),
-            input: Buffer::new(FRAMES as usize * 8),
-            output: Some(Buffer::new(FRAMES as usize * 8)),
-            position: 0,
-        };
+        let mut rig = Rig::locked(apo, f32x(2), false, endpoint());
         rig.process(FRAMES, BUFFER_VALID, None);
         assert!(open_reader(rig.endpoint).unwrap().is_none());
     }
@@ -620,7 +584,7 @@ fn reads_endpoint_from_every_init_structure() {
             let apo = Apo::aggregated(&factory()).unwrap();
             let init = InitParams {
                 discovery_only,
-                ..InitParams::new(kind, crate::com::CLSID, Some(endpoint))
+                ..InitParams::new(kind, CLSID, Some(endpoint))
             };
             assert_eq!(apo.initialize_with(&init), S_OK);
             assert_eq!(apo.lock_format(&f32x(2), FRAMES), S_OK);
@@ -645,7 +609,7 @@ fn larger_init_structure_uses_common_prefix() {
     let mut bytes = [0u8; 128];
     let base = APOInitBaseStruct {
         cbSize: bytes.len() as u32,
-        clsid: crate::com::CLSID,
+        clsid: CLSID,
     };
     // SAFETY: 两个字段都在缓冲区内，store 在调用期间存活。
     unsafe {

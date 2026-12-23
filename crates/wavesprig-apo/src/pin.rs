@@ -7,15 +7,11 @@ use windows::{
     Win32::{
         Foundation::{E_FAIL, HMODULE},
         System::{
-            LibraryLoader::{
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
-            },
             ProcessStatus::{K32GetModuleInformation, MODULEINFO},
             Threading::GetCurrentProcess,
         },
     },
-    core::{Error, PCWSTR, Result},
+    core::{Error, Result},
 };
 
 use crate::fault::{self, Fault};
@@ -95,15 +91,12 @@ impl Drop for ModuleUser {
 }
 
 fn lock_image() -> Result<PageLock> {
-    let mut module = HMODULE::default();
-    // SAFETY: 以本函数地址查询所在模块，不增加引用计数。
-    unsafe {
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            PCWSTR(lock_image as *const u16),
-            &raw mut module,
-        )
-    }?;
+    unsafe extern "C" {
+        /// 链接器定义的本模块映像基址，即模块句柄。
+        static __ImageBase: u8;
+    }
+
+    let module = HMODULE((&raw const __ImageBase).cast_mut().cast());
     let mut info = MODULEINFO::default();
     // SAFETY: 句柄属于当前进程，输出缓冲有效。
     unsafe {

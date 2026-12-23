@@ -1,16 +1,15 @@
 use std::fmt;
 
 use windows::{
-    Win32::Media::Audio::Apo::{IAudioMediaType, UNCOMPRESSEDAUDIOFORMAT},
+    Win32::Media::{
+        Audio::Apo::{IAudioMediaType, UNCOMPRESSEDAUDIOFORMAT},
+        KernelStreaming::KSDATAFORMAT_SUBTYPE_PCM,
+        Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+    },
     core::GUID,
 };
 
 use crate::com::MediaType;
-
-/// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`。
-pub(crate) const SUBTYPE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
-/// `KSDATAFORMAT_SUBTYPE_PCM`。
-const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encoding {
@@ -40,8 +39,8 @@ impl Encoding {
 
     const fn subtype(self) -> GUID {
         match self {
-            Self::F32 => SUBTYPE_FLOAT,
-            _ => SUBTYPE_PCM,
+            Self::F32 => KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+            _ => KSDATAFORMAT_SUBTYPE_PCM,
         }
     }
 }

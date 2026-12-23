@@ -1,8 +1,9 @@
 //! 按音频引擎的节奏驱动多个流：同一线程、同一周期依次处理所有活动的流。
 
-use std::{f64::consts::TAU, path::Path, thread, time::Duration};
+use std::{f64::consts::TAU, path::Path, ptr, thread, time::Duration};
 
-use wavesprig_core::EndpointId;
+use wavesprig_core::{EndpointId, Qpc};
+use wavesprig_shm::{qpc_frequency, qpc_now};
 use wavesprig_simhost::{
     CLSID,
     apo::{Apo, Buffer, InitParams, connection},
@@ -16,19 +17,14 @@ use wavesprig_simhost::{
 
 use windows::{
     Win32::{
-        Foundation::{E_INVALIDARG, HANDLE, S_OK},
+        Foundation::{E_INVALIDARG, S_OK},
         Media::Audio::Apo::{APO_CONNECTION_PROPERTY_V2, BUFFER_INVALID, BUFFER_VALID},
         System::{
             Com::IClassFactory,
-            Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
-            Threading::{
-                AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
-                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE,
-                SetWaitableTimer, TIMER_ALL_ACCESS, WaitForSingleObject,
-            },
+            Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW},
         },
     },
-    core::{Error, GUID, HRESULT, Owned, PCWSTR, Result, w},
+    core::{Error, GUID, HRESULT, Result, w},
 };
 
 use super::{Cli, SignalKind};
@@ -49,20 +45,20 @@ struct Classes {
 
 impl Classes {
     fn load(cli: &Cli, library: &ApoLibrary) -> Result<Self> {
-        if cli.host.is_none() {
+        let Some(effects) = cli.host else {
             return Ok(Self {
                 wavesprig: Class {
-                    factory: library.factory()?,
+                    factory: library.factory(CLSID)?,
                     clsid: CLSID,
                 },
                 direct: None,
                 _registration: None,
             });
-        }
+        };
         let fake = FakeSfx::new(
             GUID::new()?,
             Behavior {
-                effects_version: cli.fake_version,
+                effects,
                 ..Behavior::default()
             },
         );
@@ -70,7 +66,7 @@ impl Classes {
         let machine = TestMachine::new()?;
         let proxy = machine.register_proxy(fake.clsid)?;
         // 只有 DllGetClassObject 需要读取代理注册。
-        let factory = machine.overriding(|| library.factory_for(proxy))??;
+        let factory = machine.overriding(|| library.factory(proxy))??;
         Ok(Self {
             wavesprig: Class {
                 factory,
@@ -118,7 +114,6 @@ pub(super) fn run(cli: &Cli, dll: &Path, endpoint: EndpointId) -> Result<Report>
     let streams = engine.drive();
     Ok(Report {
         host_pid: std::process::id(),
-        hosted: cli.host.is_some(),
         streams,
         can_unload: library.can_unload_now(),
     })
@@ -151,10 +146,10 @@ impl Engine<'_> {
         let mut task = 0;
         // SAFETY: 名称为常量，输出指针有效；未加入 MMCSS 也可运行。
         let mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &raw mut task) }.ok();
-        let clock = Clock::new();
-        let tick = period * clock.frequency as f64 / (1.0 + cli.ppm * 1e-6);
-        let jitter = cli.jitter.as_secs_f64() * clock.frequency as f64;
-        let start = Clock::now() + clock.frequency / 20;
+        let frequency = qpc_frequency();
+        let tick = period * frequency.hz() as f64 / (1.0 + cli.ppm * 1e-6);
+        let jitter = cli.jitter.as_secs_f64() * frequency.hz() as f64;
+        let start = qpc_now().ticks() + frequency.hz() / 20;
         // xorshift64* 只用于调度抖动。
         let mut random = start | 1;
         for k in 0..=u64::from(cli.streams - 1) * stagger + preroll + active {
@@ -163,7 +158,8 @@ impl Engine<'_> {
             random ^= random << 25;
             random ^= random >> 27;
             let delay = random.wrapping_mul(0x2545_f491_4f6c_dd1d) as f64 / u64::MAX as f64;
-            clock.sleep_until(deadline + (delay * jitter) as u64);
+            let wake = Qpc::from_ticks(deadline + (delay * jitter) as u64);
+            thread::sleep(wake.saturating_sub(qpc_now()).as_duration(frequency));
             for stream in &mut streams {
                 let Some(age) = k.checked_sub(stream.open) else {
                     continue;
@@ -259,7 +255,6 @@ impl Pipe {
 struct Pipes {
     wavesprig: Pipe,
     direct: Option<Pipe>,
-    reference: Vec<u8>,
 }
 
 impl Pipes {
@@ -271,16 +266,7 @@ impl Pipes {
             .as_ref()
             .map(|class| Pipe::open(engine, class))
             .transpose()?;
-        let reference = if direct.is_none() {
-            vec![0; wavesprig.input.bytes().len()]
-        } else {
-            Vec::new()
-        };
-        Ok(Self {
-            wavesprig,
-            direct,
-            reference,
-        })
+        Ok(Self { wavesprig, direct })
     }
 
     fn close(self, report: &mut StreamReport) {
@@ -315,10 +301,9 @@ impl Pipes {
             direct.input.bytes_mut().copy_from_slice(input);
             (direct.run(qpc), direct.output())
         } else {
-            self.reference.copy_from_slice(input);
             (
-                connection(std::ptr::null_mut(), FRAMES, BUFFER_VALID, Some(qpc)),
-                self.reference.as_slice(),
+                connection(ptr::null_mut(), FRAMES, BUFFER_VALID, Some(qpc)),
+                &*input.to_vec(),
             )
         };
         let actual = self.wavesprig.run(qpc);
@@ -342,61 +327,5 @@ impl Pipes {
                 .get_or_insert_with(|| format!("frame {}: {error}", report.frames));
         }
         report.frames += u64::from(FRAMES);
-    }
-}
-
-/// QPC 时钟与高精度可等待定时器。
-struct Clock {
-    frequency: u64,
-    timer: Option<Owned<HANDLE>>,
-}
-
-impl Clock {
-    fn new() -> Self {
-        let mut frequency = 0;
-        // SAFETY: 输出指针有效。
-        let _ = unsafe { QueryPerformanceFrequency(&raw mut frequency) };
-        // SAFETY: 匿名定时器；失败时退回 thread::sleep。
-        let timer = unsafe {
-            CreateWaitableTimerExW(
-                None,
-                PCWSTR::null(),
-                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                TIMER_ALL_ACCESS.0,
-            )
-        }
-        .ok()
-        // SAFETY: 句柄刚创建，归本线程独占。
-        .map(|handle| unsafe { Owned::new(handle) });
-        Self {
-            frequency: frequency as u64,
-            timer,
-        }
-    }
-
-    fn now() -> u64 {
-        let mut ticks = 0;
-        // SAFETY: 输出指针有效。
-        let _ = unsafe { QueryPerformanceCounter(&raw mut ticks) };
-        ticks as u64
-    }
-
-    fn sleep_until(&self, deadline: u64) {
-        let remaining = deadline.saturating_sub(Self::now());
-        if remaining == 0 {
-            return;
-        }
-        let hundred_ns = (u128::from(remaining) * 10_000_000 / u128::from(self.frequency)) as i64;
-        if let Some(timer) = &self.timer {
-            let handle = **timer;
-            // 负值表示相对时间。
-            // SAFETY: 句柄有效；不使用完成例程。
-            if unsafe { SetWaitableTimer(handle, &-hundred_ns, 0, None, None, false) }.is_ok() {
-                // SAFETY: 定时器已成功设置，句柄由 self 保活。
-                unsafe { WaitForSingleObject(handle, INFINITE) };
-                return;
-            }
-        }
-        thread::sleep(Duration::from_nanos(hundred_ns as u64 * 100));
     }
 }

@@ -4,16 +4,16 @@ use wavesprig_core::{ChannelMask, StreamFormat};
 use windows::{
     Win32::{
         Foundation::{E_POINTER, S_FALSE, S_OK},
-        Media::Audio::Apo::{
-            APO_CONNECTION_DESCRIPTOR, APOERR_FORMAT_NOT_SUPPORTED, IAudioMediaType,
-            UNCOMPRESSEDAUDIOFORMAT,
+        Media::{
+            Audio::Apo::{
+                APO_CONNECTION_DESCRIPTOR, APOERR_FORMAT_NOT_SUPPORTED, IAudioMediaType,
+                UNCOMPRESSEDAUDIOFORMAT,
+            },
+            Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
         },
     },
-    core::{GUID, HRESULT},
+    core::HRESULT,
 };
-
-/// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`。
-const SUBTYPE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
 fn uncompressed(media: &IAudioMediaType) -> Option<UNCOMPRESSEDAUDIOFORMAT> {
     // SAFETY: 接口有效；输出缓冲有效。
@@ -35,20 +35,11 @@ pub(crate) fn negotiate(
     let other = opposite.map(|o| (o, uncompressed(o)));
     match (requested, wanted, other) {
         (Some(r), Some(_), None) => (S_OK, Some(r.clone())),
-        (Some(r), Some(w), Some((_, Some(o)))) if same(&w, &o) => (S_OK, Some(r.clone())),
+        (Some(r), Some(w), Some((_, Some(o)))) if w == o => (S_OK, Some(r.clone())),
         (_, _, Some((o, Some(_)))) => (S_FALSE, Some(o.clone())),
         (None, _, None) => (E_POINTER, None),
         _ => (APOERR_FORMAT_NOT_SUPPORTED, None),
     }
-}
-
-fn same(a: &UNCOMPRESSEDAUDIOFORMAT, b: &UNCOMPRESSEDAUDIOFORMAT) -> bool {
-    a.guidFormatType == b.guidFormatType
-        && a.dwSamplesPerFrame == b.dwSamplesPerFrame
-        && a.dwBytesPerSampleContainer == b.dwBytesPerSampleContainer
-        && a.dwValidBitsPerSample == b.dwValidBitsPerSample
-        && a.fFramesPerSecond.to_bits() == b.fFramesPerSecond.to_bits()
-        && a.dwChannelMask == b.dwChannelMask
 }
 
 fn frame_bytes(format: &UNCOMPRESSEDAUDIOFORMAT) -> Option<NonZeroUsize> {
@@ -59,7 +50,7 @@ fn frame_bytes(format: &UNCOMPRESSEDAUDIOFORMAT) -> Option<NonZeroUsize> {
 
 pub(crate) fn tap_format(format: &UNCOMPRESSEDAUDIOFORMAT) -> Option<StreamFormat> {
     let rate = format.fFramesPerSecond;
-    let float32 = format.guidFormatType == SUBTYPE_FLOAT
+    let float32 = format.guidFormatType == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
         && format.dwBytesPerSampleContainer == 4
         && format.dwValidBitsPerSample == 32;
     // u32::MAX 转为 f32 会向上舍入到 2^32。
@@ -130,6 +121,14 @@ impl Layout {
 
 #[cfg(test)]
 mod tests {
+    use windows::{
+        Win32::Media::{
+            KernelStreaming::KSDATAFORMAT_SUBTYPE_PCM as PCM,
+            Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT as FLOAT,
+        },
+        core::GUID,
+    };
+
     use super::*;
 
     fn format(
@@ -149,23 +148,21 @@ mod tests {
         }
     }
 
-    const PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
-
     #[test]
     fn taps_only_float32_up_to_max_channels() {
-        let f = tap_format(&format(SUBTYPE_FLOAT, 8, 4, 32, 48_000.0)).unwrap();
+        let f = tap_format(&format(FLOAT, 8, 4, 32, 48_000.0)).unwrap();
         assert_eq!((f.sample_rate(), f.channels()), (48_000, 8));
         assert_eq!(f.mask(), ChannelMask::SURROUND_7_1);
         for rejected in [
-            format(SUBTYPE_FLOAT, 17, 4, 32, 48_000.0),
-            format(SUBTYPE_FLOAT, 0, 4, 32, 48_000.0),
+            format(FLOAT, 17, 4, 32, 48_000.0),
+            format(FLOAT, 0, 4, 32, 48_000.0),
             format(PCM, 2, 4, 32, 48_000.0),
             format(PCM, 2, 2, 16, 48_000.0),
-            format(SUBTYPE_FLOAT, 2, 8, 64, 48_000.0),
-            format(SUBTYPE_FLOAT, 2, 4, 32, 44_099.5),
-            format(SUBTYPE_FLOAT, 2, 4, 32, f32::NAN),
-            format(SUBTYPE_FLOAT, 2, 4, 32, 4_294_967_296.0),
-            format(SUBTYPE_FLOAT, 2, 4, 32, 0.0),
+            format(FLOAT, 2, 8, 64, 48_000.0),
+            format(FLOAT, 2, 4, 32, 44_099.5),
+            format(FLOAT, 2, 4, 32, f32::NAN),
+            format(FLOAT, 2, 4, 32, 4_294_967_296.0),
+            format(FLOAT, 2, 4, 32, 0.0),
         ] {
             assert_eq!(tap_format(&rejected), None, "{rejected:?}");
         }
@@ -175,7 +172,7 @@ mod tests {
     fn layout_requires_equal_frame_sizes() {
         let connection = |format, max_frames| Connection { max_frames, format };
         let s24 = Some(format(PCM, 6, 3, 24, 48_000.0));
-        let f32x2 = Some(format(SUBTYPE_FLOAT, 2, 4, 32, 48_000.0));
+        let f32x2 = Some(format(FLOAT, 2, 4, 32, 48_000.0));
         let layout = Layout::new(&connection(s24, 480), &connection(s24, 960));
         assert_eq!(
             layout.transfer,

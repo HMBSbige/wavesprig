@@ -36,7 +36,7 @@ impl Hub {
         if fault::hit(Fault::Segment) {
             return Err(ShmError::Os(Error::from_hresult(E_FAIL)));
         }
-        let (shared, writer) = open_writer(endpoint, registered_reader(endpoint))?;
+        let (shared, writer) = open_writer(endpoint, registered_reader(endpoint).as_deref())?;
         let hub = Arc::new(Self {
             endpoint,
             shared,

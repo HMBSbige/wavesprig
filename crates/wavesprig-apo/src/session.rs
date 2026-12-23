@@ -2,9 +2,8 @@
 
 use std::{
     cell::UnsafeCell,
-    ops::{Deref, DerefMut},
-    ptr,
-    sync::atomic::{AtomicU8, Ordering},
+    mem, ptr,
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
     thread,
 };
 
@@ -52,11 +51,13 @@ impl Tap {
     }
 }
 
+/// [`SessionCell::default`] 的初始状态。
 const UNLOCKED: u8 = 0;
 const READY: u8 = 1;
 const BUSY: u8 = 2;
 
 /// 以 Release 交还会话，Acquire 取得 BUSY 后独占访问。只有控制路径能等待。
+#[derive(Default)]
 pub(crate) struct SessionCell {
     state: AtomicU8,
     session: UnsafeCell<Option<Session>>,
@@ -66,13 +67,6 @@ pub(crate) struct SessionCell {
 unsafe impl Sync for SessionCell {}
 
 impl SessionCell {
-    pub(crate) const fn new() -> Self {
-        Self {
-            state: AtomicU8::new(UNLOCKED),
-            session: UnsafeCell::new(None),
-        }
-    }
-
     /// 未锁定或并发回调时立即放弃。
     pub(crate) fn enter(&self) -> Option<Entered<'_>> {
         self.state
@@ -82,26 +76,12 @@ impl SessionCell {
     }
 
     pub(crate) fn replace(&self, next: Option<Session>) -> Option<Session> {
-        let mut current = self.state.load(Ordering::Relaxed);
-        loop {
-            if current == BUSY {
-                thread::yield_now();
-                current = self.state.load(Ordering::Relaxed);
-                continue;
-            }
-            match self.state.compare_exchange_weak(
-                current,
-                BUSY,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
+        while self.state.swap(BUSY, Ordering::Acquire) == BUSY {
+            thread::yield_now();
         }
         let state = if next.is_some() { READY } else { UNLOCKED };
         // SAFETY: 本线程持有 BUSY。
-        let previous = unsafe { std::mem::replace(&mut *self.session.get(), next) };
+        let previous = unsafe { mem::replace(&mut *self.session.get(), next) };
         self.state.store(state, Ordering::Release);
         previous
     }
@@ -109,19 +89,10 @@ impl SessionCell {
 
 pub(crate) struct Entered<'a>(&'a SessionCell);
 
-impl Deref for Entered<'_> {
-    type Target = Option<Session>;
-
-    fn deref(&self) -> &Option<Session> {
+impl Entered<'_> {
+    pub(crate) fn session(&mut self) -> Option<&mut Session> {
         // SAFETY: 持有 BUSY。
-        unsafe { &*self.0.session.get() }
-    }
-}
-
-impl DerefMut for Entered<'_> {
-    fn deref_mut(&mut self) -> &mut Option<Session> {
-        // SAFETY: 持有 BUSY。
-        unsafe { &mut *self.0.session.get() }
+        unsafe { &mut *self.0.session.get() }.as_mut()
     }
 }
 
@@ -132,7 +103,7 @@ impl Drop for Entered<'_> {
 }
 
 impl Session {
-    /// 直通一个周期并分流。`discontinuity` 标记 Reset 后的第一块。
+    /// 直通一个周期并分流。
     ///
     /// # Safety
     /// `input` 与 `output` 指向有效且不重叠的连接属性（签名为 'ACP2' 时为 V2 结构）；
@@ -142,7 +113,7 @@ impl Session {
         qpc: Qpc,
         input: *const APO_CONNECTION_PROPERTY,
         output: *mut APO_CONNECTION_PROPERTY,
-        discontinuity: impl FnOnce() -> bool,
+        reset: &AtomicBool,
     ) {
         let Route::Passthrough(layout) = self.route else {
             return;
@@ -180,10 +151,10 @@ impl Session {
             unsafe { (*output.cast::<APO_CONNECTION_PROPERTY_V2>()).u64QPCTime = time };
         }
         // SAFETY: 由调用方保证。
-        unsafe { self.tap(qpc, input, discontinuity) };
+        unsafe { self.tap(qpc, input, reset) };
     }
 
-    /// 必须在子 APO 原地改写输入前调用。
+    /// 必须在子 APO 原地改写输入前调用。`reset` 在分流时清除，并把该块标记为不连续。
     ///
     /// # Safety
     /// `input` 指向有效的连接属性（签名为 'ACP2' 时为 V2 结构）；有效块的缓冲至少容纳锁定时
@@ -192,7 +163,7 @@ impl Session {
         &mut self,
         qpc: Qpc,
         input: *const APO_CONNECTION_PROPERTY,
-        discontinuity: impl FnOnce() -> bool,
+        reset: &AtomicBool,
     ) {
         let Some(tap) = self.tap.as_mut().filter(|tap| !tap.failed) else {
             return;
@@ -213,7 +184,7 @@ impl Session {
             qpc,
             // SAFETY: 由调用方保证。
             engine_time: unsafe { engine_time(input) },
-            discontinuity: discontinuity(),
+            discontinuity: reset.swap(false, Ordering::Relaxed),
         };
         let stream = &mut tap.stream;
         // push 会自行记录坏块；只有 panic 才停止本次会话的分流，解锁时补记诊断。
@@ -245,11 +216,7 @@ impl Route {
 unsafe fn engine_time(property: *const APO_CONNECTION_PROPERTY) -> Option<u64> {
     // SAFETY: 由调用方保证。
     unsafe {
-        ((*property).u32Signature == SIGNATURE_V2).then(|| {
-            property
-                .cast::<APO_CONNECTION_PROPERTY_V2>()
-                .read()
-                .u64QPCTime
-        })
+        ((*property).u32Signature == SIGNATURE_V2)
+            .then(|| (*property.cast::<APO_CONNECTION_PROPERTY_V2>()).u64QPCTime)
     }
 }

@@ -11,7 +11,7 @@ use wavesprig_apo::{DllCanUnloadNow, DllGetClassObject};
 use wavesprig_simhost::{
     apo::Apo,
     hosting::TestMachine,
-    library::class_factory_for,
+    library::class_factory,
     sfx::{Behavior, FakeSfx, PROBE_IID},
 };
 use windows::{
@@ -37,10 +37,10 @@ fn hosted_instance_releases_child_before_itself() {
     let proxy = machine.register_proxy(fake.clsid).unwrap();
 
     // 没有映射时真实的 HKLM 中没有这个代理。
-    let missing = class_factory_for(DllGetClassObject, proxy).unwrap_err();
+    let missing = class_factory(DllGetClassObject, proxy).unwrap_err();
     assert_eq!(missing.code(), CLASS_E_CLASSNOTAVAILABLE);
     let factory = machine
-        .overriding(|| class_factory_for(DllGetClassObject, proxy))
+        .overriding(|| class_factory(DllGetClassObject, proxy))
         .unwrap()
         .unwrap();
 

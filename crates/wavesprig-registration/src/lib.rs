@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
-use windows::Win32::System::Registry::{KEY_QUERY_VALUE, KEY_WOW64_64KEY};
+use windows::Win32::System::Registry::KEY_QUERY_VALUE;
 use windows::core::HSTRING;
 use windows_registry::{Key, Type};
 
@@ -13,7 +13,7 @@ pub fn device_class_server(
     name: &str,
 ) -> windows_registry::Result<Option<DeviceClassServer>> {
     let path = format!(r"Classes\CLSID\{name}\InprocServer32");
-    let access = (KEY_QUERY_VALUE | KEY_WOW64_64KEY).0;
+    let access = KEY_QUERY_VALUE.0;
     let candidates = class.keys()?.filter_map(|instance| {
         let key = class.options().access(access).open(&instance).ok()?;
         let server = key.options().access(access).open(&path).ok()?;
@@ -31,12 +31,10 @@ pub fn device_class_server(
 
 pub fn server_path(server: &Key) -> Option<String> {
     let value = server.get_value("").ok()?;
-    let expand = value.ty() == Type::ExpandString;
-    let text = String::try_from(value).ok()?;
-    if !expand {
-        return Some(text);
+    if value.ty() != Type::ExpandString {
+        return value.try_into().ok();
     }
-    let source = HSTRING::from(&text);
+    let source = HSTRING::try_from(value).ok()?;
     let mut buffer = vec![0u16; source.len() + 1];
     loop {
         // SAFETY: HSTRING 以 NUL 结尾，输出切片独占；返回长度含 NUL。

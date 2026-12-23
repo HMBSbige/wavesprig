@@ -12,8 +12,7 @@ use object::{
 use wavesprig_simhost::library::find_built_dll;
 
 fn dll() -> (PathBuf, Vec<u8>) {
-    let path =
-        find_built_dll(&env::current_exe().unwrap()).expect("找不到构建出的 wavesprig_apo.dll");
+    let path = find_built_dll().expect("找不到构建出的 wavesprig_apo.dll");
     let data = fs::read(&path).unwrap();
     (path, data)
 }

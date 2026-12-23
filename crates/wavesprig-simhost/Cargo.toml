@@ -13,6 +13,7 @@ serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 wavesprig-core.workspace = true
+wavesprig-shm.workspace = true
 windows-core.workspace = true
 windows-registry.workspace = true
 
@@ -20,10 +21,10 @@ windows-registry.workspace = true
 workspace = true
 features = [
     "Win32_Media_Audio_Apo",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
-    "Win32_Security",
-    "Win32_System_Performance",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_Variant",
@@ -32,7 +33,6 @@ features = [
 
 [dev-dependencies]
 wavesprig-apo.workspace = true
-wavesprig-shm.workspace = true
 wavesprig-transport.workspace = true
 
 [lints]

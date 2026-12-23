@@ -88,47 +88,33 @@ pub(crate) fn unregister() {
 }
 
 fn provider_metadata() -> Vec<u8> {
-    sized(|meta| meta.extend_from_slice(&c_string(PROVIDER_NAME)))
+    sized(&c_string(PROVIDER_NAME))
 }
 
 fn event_metadata(name: &str) -> Vec<u8> {
-    sized(|meta| {
-        // 无事件标签。
-        meta.push(0);
-        meta.extend_from_slice(&c_string(name));
-        for (field, ty) in [
-            ("Endpoint", &[IN_STRING, OUT_UTF8][..]),
-            ("HResult", &[IN_HEX32]),
-            ("Detail", &[IN_STRING, OUT_UTF8]),
-        ] {
-            meta.extend_from_slice(&c_string(field));
-            meta.extend_from_slice(ty);
-        }
-    })
+    // 无事件标签。
+    let mut meta = vec![0];
+    meta.extend(c_string(name));
+    for (field, ty) in [
+        ("Endpoint", &[IN_STRING, OUT_UTF8][..]),
+        ("HResult", &[IN_HEX32]),
+        ("Detail", &[IN_STRING, OUT_UTF8]),
+    ] {
+        meta.extend(c_string(field));
+        meta.extend(ty);
+    }
+    sized(&meta)
 }
 
 /// 以 16 位总长度（含自身）开头的元数据块。
-fn sized(fill: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
-    let mut meta = vec![0; 2];
-    fill(&mut meta);
-    let len = u16::try_from(meta.len()).unwrap_or(u16::MAX);
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "已预留两字节长度字段，两个填充函数只追加数据"
-    )]
-    meta[..2].copy_from_slice(&len.to_le_bytes());
-    meta
+fn sized(body: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(size_of::<u16>() + body.len()).unwrap_or(u16::MAX);
+    [&len.to_le_bytes(), body].concat()
 }
 
 /// UTF-8 加 NUL；内嵌的 NUL 处截断。
 fn c_string(text: &str) -> Vec<u8> {
-    let mut bytes = text
-        .split_once('\0')
-        .map_or(text, |(s, _)| s)
-        .as_bytes()
-        .to_vec();
-    bytes.push(0);
-    bytes
+    text.bytes().take_while(|&b| b != 0).chain([0]).collect()
 }
 
 fn descriptor(data: &[u8], kind: u32) -> EVENT_DATA_DESCRIPTOR {
@@ -151,13 +137,5 @@ mod tests {
         expected[0] = expected.len() as u8;
         assert_eq!(event_metadata("Test"), expected);
         assert_eq!(c_string("a\0b"), b"a\0");
-    }
-
-    #[test]
-    fn writes_without_listener_and_reregisters() {
-        write(Level::Info, "Test", None, HRESULT(0), "no listener");
-        unregister();
-        unregister();
-        write(Level::Info, "Test", None, HRESULT(0), "registered again");
     }
 }

@@ -3,16 +3,20 @@ use std::{
     ptr, slice,
 };
 
+use clap::ValueEnum;
 use wavesprig_core::EndpointId;
 use windows::{
     Win32::{
         Foundation::{E_FAIL, S_OK},
-        Media::Audio::Apo::{
-            APO_BUFFER_FLAGS, APO_CONNECTION_BUFFER_TYPE_EXTERNAL, APO_CONNECTION_DESCRIPTOR,
-            APO_CONNECTION_PROPERTY, APO_CONNECTION_PROPERTY_V2, APOInitBaseStruct,
-            APOInitSystemEffects, APOInitSystemEffects2, APOInitSystemEffects3, IAudioMediaType,
-            IAudioProcessingObject, IAudioProcessingObjectConfiguration, IAudioProcessingObjectRT,
-            IAudioSystemEffects2, IAudioSystemEffects3,
+        Media::{
+            Audio::Apo::{
+                APO_BUFFER_FLAGS, APO_CONNECTION_BUFFER_TYPE_EXTERNAL, APO_CONNECTION_DESCRIPTOR,
+                APO_CONNECTION_PROPERTY, APO_CONNECTION_PROPERTY_V2, APOInitBaseStruct,
+                APOInitSystemEffects, APOInitSystemEffects2, APOInitSystemEffects3,
+                IAudioMediaType, IAudioProcessingObject, IAudioProcessingObjectConfiguration,
+                IAudioProcessingObjectRT, IAudioSystemEffects2, IAudioSystemEffects3,
+            },
+            KernelStreaming::AUDIO_SIGNALPROCESSINGMODE_DEFAULT,
         },
         System::Com::IClassFactory,
     },
@@ -27,16 +31,16 @@ use crate::{
 const SIGNATURE: u32 = u32::from_be_bytes(*b"ACPS");
 pub(crate) const SIGNATURE_V2: u32 = u32::from_be_bytes(*b"ACP2");
 const DESCRIPTOR_SIGNATURE: u32 = u32::from_be_bytes(*b"ACDS");
-/// `AUDIO_SIGNALPROCESSINGMODE_DEFAULT`。
-pub const MODE_DEFAULT: GUID = GUID::from_u128(0xc18e2f7e_933d_4965_b7d1_1eef228d2af3);
-/// `AUDIO_SIGNALPROCESSINGMODE_RAW`。
-pub const MODE_RAW: GUID = GUID::from_u128(0x9e90ea20_b493_4fd1_a1a8_7e1361a956cf);
 
 /// 引擎传给 `Initialize` 的结构，按实例支持到哪个 `IAudioSystemEffects` 版本选择（[`Apo::init_kind`]）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, ValueEnum)]
 pub enum InitKind {
+    #[default]
+    #[value(name = "1")]
     Effects,
+    #[value(name = "2")]
     Effects2,
+    #[value(name = "3")]
     Effects3,
 }
 
@@ -86,7 +90,7 @@ impl InitParams {
             kind,
             clsid,
             endpoint,
-            mode: MODE_DEFAULT,
+            mode: AUDIO_SIGNALPROCESSINGMODE_DEFAULT,
             discovery_only: false,
         }
     }
@@ -152,7 +156,7 @@ impl Apo {
             clsid: params.clsid,
         };
         let endpoint = EndpointProperties::store(params.endpoint);
-        let devices = DeviceCollection::create(params.endpoint);
+        let devices = DeviceCollection::create();
         match params.kind {
             InitKind::Effects => {
                 let effects = EndpointProperties::store(None);
@@ -292,10 +296,11 @@ impl Apo {
         let input = descriptor(input);
         let output = descriptor(output);
         // SAFETY: 描述在调用期间有效。
-        hresult(unsafe {
+        unsafe {
             self.config
                 .LockForProcess(&[&raw const input], &[&raw const output])
-        })
+        }
+        .into()
     }
 
     pub fn lock_format(&self, format: &SampleFormat, max_frames: u32) -> HRESULT {
@@ -305,7 +310,7 @@ impl Apo {
 
     pub fn unlock(&self) -> HRESULT {
         // SAFETY: 无参数。
-        hresult(unsafe { self.config.UnlockForProcess() })
+        unsafe { self.config.UnlockForProcess() }.into()
     }
 
     /// # Safety
@@ -347,10 +352,6 @@ pub fn connection(
         },
         u64QPCTime: qpc.unwrap_or(0),
     }
-}
-
-fn hresult(result: Result<()>) -> HRESULT {
-    result.map_or_else(|e| e.code(), |()| S_OK)
 }
 
 /// 引擎分配的连接缓冲：16 字节对齐，末尾带守护字节以发现越界写。

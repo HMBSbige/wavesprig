@@ -1,10 +1,11 @@
 #![cfg(test)]
 
-use std::{collections::HashMap, env};
+use std::collections::HashMap;
 
 use wavesprig_core::{EndpointId, StreamKey};
 use wavesprig_shm::open_reader;
 use wavesprig_simhost::{
+    CLSID,
     apo::{Apo, Buffer, connection},
     format::SampleFormat,
     library::{ApoLibrary, find_built_dll},
@@ -103,10 +104,9 @@ fn sixty_fifth_stream_passes_through_and_released_slots_are_tapped_again() {
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
         .ok()
         .unwrap();
-    let dll =
-        find_built_dll(&env::current_exe().unwrap()).expect("找不到构建出的 wavesprig_apo.dll");
+    let dll = find_built_dll().expect("找不到构建出的 wavesprig_apo.dll");
     let library = ApoLibrary::load(&dll).unwrap();
-    let factory = library.factory().unwrap();
+    let factory = library.factory(CLSID).unwrap();
     let endpoint = EndpointId::from_u128(GUID::new().unwrap().to_u128());
 
     let mut instances: Vec<_> = (0..=STREAM_SLOTS as u32)

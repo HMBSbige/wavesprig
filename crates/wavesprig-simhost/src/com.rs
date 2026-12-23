@@ -12,25 +12,23 @@ use std::{
 use wavesprig_core::EndpointId;
 use windows::{
     Win32::{
-        Foundation::{
-            E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, E_UNEXPECTED, PROPERTYKEY, S_OK,
-        },
+        Foundation::{E_NOINTERFACE, E_NOTIMPL, E_POINTER, E_UNEXPECTED, PROPERTYKEY, S_OK},
         Media::Audio::{
             Apo::{IAudioMediaType, IAudioMediaType_Impl, UNCOMPRESSEDAUDIOFORMAT},
-            DEVICE_STATE, DEVICE_STATE_ACTIVE, IMMDevice, IMMDevice_Impl, IMMDeviceCollection,
-            IMMDeviceCollection_Impl, PKEY_AudioEndpoint_GUID, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+            IMMDevice, IMMDeviceCollection, IMMDeviceCollection_Impl, PKEY_AudioEndpoint_GUID,
+            WAVEFORMATEX,
         },
         System::{
-            Com::{
-                CLSCTX, CoTaskMemAlloc, IServiceProvider, IServiceProvider_Impl, STGM,
-                StructuredStorage::PROPVARIANT,
-            },
+            Com::{IServiceProvider, IServiceProvider_Impl, StructuredStorage::PROPVARIANT},
             Variant::VT_LPWSTR,
         },
-        UI::Shell::PropertiesSystem::{IPropertyStore, IPropertyStore_Impl},
+        UI::Shell::{
+            PropertiesSystem::{IPropertyStore, IPropertyStore_Impl},
+            SHStrDupW,
+        },
     },
     core::{
-        BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PWSTR, Ref, Result, implement,
+        BOOL, GUID, HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, Interface, Ref, Result, implement,
     },
 };
 
@@ -152,19 +150,11 @@ impl EndpointProperties {
 )]
 impl IPropertyStore_Impl for EndpointProperties_Impl {
     fn GetCount(&self) -> Result<u32> {
-        Ok(u32::from(self.0.is_some()))
+        Err(E_NOTIMPL.into())
     }
 
-    fn GetAt(&self, index: u32, key: *mut PROPERTYKEY) -> Result<()> {
-        if key.is_null() {
-            return Err(E_POINTER.into());
-        }
-        if index != 0 || self.0.is_none() {
-            return Err(E_INVALIDARG.into());
-        }
-        // SAFETY: 非空且可写。
-        unsafe { key.write(PKEY_AudioEndpoint_GUID) };
-        Ok(())
+    fn GetAt(&self, _: u32, _: *mut PROPERTYKEY) -> Result<()> {
+        Err(E_NOTIMPL.into())
     }
 
     fn GetValue(&self, key: *const PROPERTYKEY) -> Result<PROPVARIANT> {
@@ -173,9 +163,10 @@ impl IPropertyStore_Impl for EndpointProperties_Impl {
         let mut value = PROPVARIANT::default();
         // 与系统属性存储一样，缺失的键返回 VT_EMPTY。
         if let Some(endpoint) = self.0.filter(|_| *key == PKEY_AudioEndpoint_GUID) {
-            let text = task_string(&endpoint.to_string())?;
+            let text = HSTRING::from(endpoint.to_string());
             // SAFETY: 按 VT_LPWSTR 填写联合体；调用方以 PropVariantClear 释放字符串。
             unsafe {
+                let text = SHStrDupW(&text)?;
                 let inner = &mut value.Anonymous.Anonymous;
                 inner.vt = VT_LPWSTR;
                 inner.Anonymous.pwszVal = text;
@@ -193,69 +184,23 @@ impl IPropertyStore_Impl for EndpointProperties_Impl {
     }
 }
 
-/// 以 `CoTaskMemAlloc` 分配的宽字符串，调用方以 `CoTaskMemFree`（或 `PropVariantClear`）释放。
-fn task_string(text: &str) -> Result<PWSTR> {
-    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    // SAFETY: 分配足够的字节；失败时返回空指针。
-    let buffer = unsafe { CoTaskMemAlloc(text.len() * 2) }.cast::<u16>();
-    if buffer.is_null() {
-        return Err(windows::Win32::Foundation::E_OUTOFMEMORY.into());
-    }
-    // SAFETY: 缓冲刚分配，长度足够。
-    unsafe { buffer.copy_from_nonoverlapping(text.as_ptr(), text.len()) };
-    Ok(PWSTR(buffer))
-}
-
+/// APO 与替身都只检查它是否存在。
 #[implement(IMMDeviceCollection)]
-pub struct DeviceCollection(Option<EndpointId>);
+pub struct DeviceCollection;
 
 impl DeviceCollection {
-    pub fn create(endpoint: Option<EndpointId>) -> IMMDeviceCollection {
-        Self(endpoint).into()
+    pub fn create() -> IMMDeviceCollection {
+        Self.into()
     }
 }
 
 impl IMMDeviceCollection_Impl for DeviceCollection_Impl {
     fn GetCount(&self) -> Result<u32> {
-        Ok(1)
+        Err(E_NOTIMPL.into())
     }
 
-    fn Item(&self, index: u32) -> Result<IMMDevice> {
-        match index {
-            0 => Ok(Device(self.0).into()),
-            _ => Err(E_INVALIDARG.into()),
-        }
-    }
-}
-
-#[implement(IMMDevice)]
-struct Device(Option<EndpointId>);
-
-impl IMMDevice_Impl for Device_Impl {
-    fn Activate(
-        &self,
-        _iid: *const GUID,
-        _context: CLSCTX,
-        _parameters: *const PROPVARIANT,
-        out: *mut *mut c_void,
-    ) -> Result<()> {
-        if !out.is_null() {
-            // SAFETY: 非空且可写。
-            unsafe { out.write(ptr::null_mut()) };
-        }
-        Err(E_NOINTERFACE.into())
-    }
-
-    fn OpenPropertyStore(&self, _access: STGM) -> Result<IPropertyStore> {
-        Ok(EndpointProperties::store(self.0))
-    }
-
-    fn GetId(&self) -> Result<PWSTR> {
-        task_string(&self.0.unwrap_or(EndpointId::from_u128(0)).mmdevice_id())
-    }
-
-    fn GetState(&self) -> Result<DEVICE_STATE> {
-        Ok(DEVICE_STATE_ACTIVE)
+    fn Item(&self, _: u32) -> Result<IMMDevice> {
+        Err(E_NOTIMPL.into())
     }
 }
 
@@ -287,46 +232,22 @@ impl IServiceProvider_Impl for ServiceProvider_Impl {
 #[implement(IAudioMediaType)]
 pub struct MediaType {
     format: UNCOMPRESSEDAUDIOFORMAT,
-    wave: WAVEFORMATEXTENSIBLE,
     compressed: bool,
 }
 
-/// `AUDIOMEDIATYPE_EQUAL_FORMAT_TYPES | _FORMAT_DATA | _FORMAT_USER_DATA`。
-const EQUAL: u32 = 0x7;
-/// `WAVE_FORMAT_EXTENSIBLE`。
-const EXTENSIBLE: u16 = 0xfffe;
-
 impl MediaType {
     pub(crate) fn uncompressed(format: UNCOMPRESSEDAUDIOFORMAT) -> IAudioMediaType {
-        Self::with(format, false)
+        Self {
+            format,
+            compressed: false,
+        }
+        .into()
     }
 
     pub fn compressed(format: UNCOMPRESSEDAUDIOFORMAT) -> IAudioMediaType {
-        Self::with(format, true)
-    }
-
-    fn with(format: UNCOMPRESSEDAUDIOFORMAT, compressed: bool) -> IAudioMediaType {
-        let block = format.dwSamplesPerFrame * format.dwBytesPerSampleContainer;
-        let rate = format.fFramesPerSecond as u32;
-        let mut wave = WAVEFORMATEXTENSIBLE {
-            Format: WAVEFORMATEX {
-                wFormatTag: EXTENSIBLE,
-                nChannels: format.dwSamplesPerFrame as u16,
-                nSamplesPerSec: rate,
-                nAvgBytesPerSec: rate.wrapping_mul(block),
-                nBlockAlign: block as u16,
-                wBitsPerSample: (format.dwBytesPerSampleContainer * 8) as u16,
-                cbSize: (size_of::<WAVEFORMATEXTENSIBLE>() - size_of::<WAVEFORMATEX>()) as u16,
-            },
-            dwChannelMask: format.dwChannelMask,
-            SubFormat: format.guidFormatType,
-            ..Default::default()
-        };
-        wave.Samples.wValidBitsPerSample = format.dwValidBitsPerSample as u16;
         Self {
             format,
-            wave,
-            compressed,
+            compressed: true,
         }
         .into()
     }
@@ -341,22 +262,13 @@ impl IAudioMediaType_Impl for MediaType_Impl {
         Ok(self.compressed.into())
     }
 
-    fn IsEqual(&self, other: Ref<IAudioMediaType>) -> Result<u32> {
-        let other = other.ok()?;
-        let mut format = UNCOMPRESSEDAUDIOFORMAT::default();
-        // SAFETY: 接口有效，输出缓冲有效。
-        unsafe { other.GetUncompressedAudioFormat(&raw mut format) }?;
-        let same = format.guidFormatType == self.format.guidFormatType
-            && format.dwSamplesPerFrame == self.format.dwSamplesPerFrame
-            && format.dwBytesPerSampleContainer == self.format.dwBytesPerSampleContainer
-            && format.dwValidBitsPerSample == self.format.dwValidBitsPerSample
-            && format.fFramesPerSecond.to_bits() == self.format.fFramesPerSecond.to_bits()
-            && format.dwChannelMask == self.format.dwChannelMask;
-        Ok(if same { EQUAL } else { 0 })
+    fn IsEqual(&self, _: Ref<IAudioMediaType>) -> Result<u32> {
+        Err(E_NOTIMPL.into())
     }
 
     fn GetAudioFormat(&self) -> *mut WAVEFORMATEX {
-        ptr::from_ref(&self.wave).cast_mut().cast()
+        // APO 与替身都只读取 UNCOMPRESSEDAUDIOFORMAT。
+        ptr::null_mut()
     }
 
     fn GetUncompressedAudioFormat(&self, out: *mut UNCOMPRESSEDAUDIOFORMAT) -> Result<()> {

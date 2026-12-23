@@ -4,7 +4,7 @@ use std::{path::PathBuf, process::ExitCode, time::Duration};
 
 use clap::Parser;
 use wavesprig_core::{EndpointId, apo::APO_DLL_NAME};
-use wavesprig_simhost::library::find_built_dll;
+use wavesprig_simhost::{apo::InitKind, library::find_built_dll};
 use windows::{
     Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx},
     core::GUID,
@@ -33,12 +33,10 @@ struct Cli {
     /// Output dwChannelMask; defaults to --mask when the channel counts match, otherwise 0
     #[arg(long, requires = "host", value_parser = parse_mask)]
     output_mask: Option<u32>,
-    /// Host an aggregatable stand-in and compare its output with a direct instance
-    #[arg(long, value_parser = ["fake"])]
-    host: Option<String>,
-    /// Highest IAudioSystemEffects version of the stand-in (1, 2 or 3)
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=3))]
-    fake_version: u32,
+    /// Host an aggregatable stand-in that supports IAudioSystemEffects up to this version (1, 2
+    /// or 3) and compare its output with a direct instance
+    #[arg(long, value_name = "VERSION")]
+    host: Option<InitKind>,
     /// Processing time per stream, such as 60s
     #[arg(long, default_value = "10s", value_parser = parse_duration)]
     duration: Duration,
@@ -109,7 +107,7 @@ fn run(cli: &Cli) -> Result<bool, Box<dyn std::error::Error>> {
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
     let dll = match &cli.dll {
         Some(dll) => dll,
-        None => &find_built_dll(&std::env::current_exe()?).ok_or_else(|| {
+        None => &find_built_dll().ok_or_else(|| {
             format!("cannot find {APO_DLL_NAME}; run cargo build -p wavesprig-apo or pass --dll")
         })?,
     };

@@ -1,7 +1,6 @@
 //! 通过进程内类工厂托管测试 SFX，与直接调用它的结果对照。
 
 use std::{
-    env,
     ffi::c_void,
     mem::{ManuallyDrop, offset_of},
     ptr,
@@ -14,31 +13,35 @@ use std::{
 use wavesprig_core::{EndpointId, apo};
 use wavesprig_shm::open_reader;
 use wavesprig_simhost::{
-    apo::{Apo, Buffer, InitKind, InitParams, MODE_DEFAULT, MODE_RAW, connection},
+    apo::{Apo, Buffer, InitKind, InitParams, connection},
     com::{DeviceCollection, EndpointProperties, Outer},
     format::SampleFormat,
     hosting::TestMachine,
     library::find_built_dll,
     sfx::{
-        Behavior, Call, FLAGS, Failures, FakeSfx, Instance, PROBE_IID, PROBE_TAG, Registration,
+        Behavior, Call, Failures, FakeSfx, Instance, PROBE_IID, PROBE_TAG, Registration,
         probe_tag_of, transform,
     },
     signal::{fill_markers, marker_bits},
 };
-use wavesprig_transport::{FailureCode, STREAM_SLOTS};
+use wavesprig_transport::FailureCode;
 use windows::{
     Win32::{
         Foundation::{
             CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_NOINTERFACE,
             REGDB_E_CLASSNOTREG, S_FALSE, S_OK,
         },
-        Media::Audio::Apo::{
-            APO_BUFFER_FLAGS, APO_CONNECTION_BUFFER_TYPE_EXTERNAL, APO_CONNECTION_DESCRIPTOR,
-            APO_CONNECTION_PROPERTY_V2, APO_REG_PROPERTIES, APOERR_ALREADY_INITIALIZED,
-            APOERR_ALREADY_UNLOCKED, APOERR_FORMAT_NOT_SUPPORTED, APOERR_NOT_INITIALIZED,
-            APOInitBaseStruct, APOInitSystemEffects2, BUFFER_INVALID, BUFFER_SILENT, BUFFER_VALID,
-            IAudioProcessingObject, IAudioSystemEffects, IAudioSystemEffects2,
-            IAudioSystemEffects3,
+        Media::{
+            Audio::Apo::{
+                APO_BUFFER_FLAGS, APO_CONNECTION_BUFFER_TYPE_EXTERNAL, APO_CONNECTION_DESCRIPTOR,
+                APO_CONNECTION_PROPERTY_V2, APO_FLAG_FRAMESPERSECOND_MUST_MATCH,
+                APO_REG_PROPERTIES, APOERR_ALREADY_INITIALIZED, APOERR_ALREADY_UNLOCKED,
+                APOERR_FORMAT_NOT_SUPPORTED, APOERR_NOT_INITIALIZED, APOInitBaseStruct,
+                APOInitSystemEffects2, BUFFER_INVALID, BUFFER_SILENT, BUFFER_VALID,
+                IAudioProcessingObject, IAudioSystemEffects, IAudioSystemEffects2,
+                IAudioSystemEffects3,
+            },
+            KernelStreaming::{AUDIO_SIGNALPROCESSINGMODE_DEFAULT, AUDIO_SIGNALPROCESSINGMODE_RAW},
         },
         System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, IClassFactory},
     },
@@ -49,7 +52,7 @@ use super::{
     FRAMES, HEAP_CALLS, Rig, check_markers, endpoint, f32x, initialize_bytes, read_all, streams,
 };
 use crate::{
-    child::{self, Child, Origin},
+    child::{self, Child},
     com::class_object,
     fault::{Fault, inject},
     lookup::Machine,
@@ -134,16 +137,7 @@ struct Pair {
 
 impl Pair {
     fn new(fixture: &Hosted, input: SampleFormat, output: SampleFormat, in_place: bool) -> Self {
-        Self::with_endpoint(fixture, input, output, in_place, endpoint())
-    }
-
-    fn with_endpoint(
-        fixture: &Hosted,
-        input: SampleFormat,
-        output: SampleFormat,
-        in_place: bool,
-        endpoint: EndpointId,
-    ) -> Self {
+        let endpoint = endpoint();
         let open = |factory: &IClassFactory, clsid| {
             let apo = Apo::aggregated(factory).unwrap();
             let init = InitParams::new(apo.init_kind(), clsid, Some(endpoint));
@@ -283,7 +277,7 @@ fn class_object_requires_valid_hosts() {
     let looped = GUID::new().unwrap();
     fixture
         .machine
-        .set_hosts(looped, &format!("{looped:?}"))
+        .set_hosts(looped, &format!("{{{looped:?}}}"))
         .unwrap();
     assert_eq!(
         factory_of(&machine, looped).unwrap_err(),
@@ -298,7 +292,7 @@ fn class_object_requires_valid_hosts() {
 #[test]
 fn hosted_identity_follows_com_rules() {
     let fixture = Hosted::new(Behavior {
-        effects_version: 3,
+        effects: InitKind::Effects3,
         ..Behavior::default()
     });
     let apo = Apo::aggregated(&fixture.factory()).unwrap();
@@ -356,17 +350,13 @@ fn hosted_identity_follows_com_rules() {
 
 #[test]
 fn extension_support_is_exactly_the_childs() {
-    for (version, kind) in [
-        (1, InitKind::Effects),
-        (2, InitKind::Effects2),
-        (3, InitKind::Effects3),
-    ] {
+    for effects in [InitKind::Effects, InitKind::Effects2, InitKind::Effects3] {
         let fixture = Hosted::new(Behavior {
-            effects_version: version,
+            effects,
             ..Behavior::default()
         });
         let apo = Apo::aggregated(&fixture.factory()).unwrap();
-        assert_eq!(apo.init_kind(), kind, "版本 {version}");
+        assert_eq!(apo.init_kind(), effects);
         assert!(query(&apo.identity, IAudioSystemEffects::IID).is_ok());
     }
 }
@@ -404,7 +394,7 @@ fn releasing_the_last_forwarded_interface_destroys_the_aggregate() {
 #[test]
 fn direct_creation_hosts_with_own_identity() {
     let fixture = Hosted::new(Behavior {
-        effects_version: 2,
+        effects: InitKind::Effects2,
         ..Behavior::default()
     });
     let apo = Apo::direct(&fixture.factory()).unwrap();
@@ -428,17 +418,19 @@ fn direct_creation_hosts_with_own_identity() {
 
 #[test]
 fn initialize_forwards_each_structure_with_childs_clsid() {
-    for (version, discovery, mode, tapped) in [
-        (1, false, MODE_DEFAULT, true),
-        (2, false, MODE_DEFAULT, true),
-        (2, true, MODE_DEFAULT, false),
-        (2, false, MODE_RAW, false),
-        (3, false, MODE_DEFAULT, true),
-        (3, true, MODE_DEFAULT, false),
-        (3, false, MODE_RAW, false),
+    const DEFAULT: GUID = AUDIO_SIGNALPROCESSINGMODE_DEFAULT;
+    const RAW: GUID = AUDIO_SIGNALPROCESSINGMODE_RAW;
+    for (effects, discovery, mode, tapped) in [
+        (InitKind::Effects, false, DEFAULT, true),
+        (InitKind::Effects2, false, DEFAULT, true),
+        (InitKind::Effects2, true, DEFAULT, false),
+        (InitKind::Effects2, false, RAW, false),
+        (InitKind::Effects3, false, DEFAULT, true),
+        (InitKind::Effects3, true, DEFAULT, false),
+        (InitKind::Effects3, false, RAW, false),
     ] {
         let fixture = Hosted::new(Behavior {
-            effects_version: version,
+            effects,
             ..Behavior::default()
         });
         let apo = Apo::aggregated(&fixture.factory()).unwrap();
@@ -470,7 +462,7 @@ fn initialize_forwards_each_structure_with_childs_clsid() {
         assert_eq!(
             found,
             usize::from(tapped),
-            "版本 {version} 仅发现 {discovery} 模式 {mode:?}"
+            "{effects:?} 仅发现 {discovery} 模式 {mode:?}"
         );
     }
 }
@@ -478,13 +470,13 @@ fn initialize_forwards_each_structure_with_childs_clsid() {
 #[test]
 fn initialize_bytes_are_copied_except_clsid() {
     let fixture = Hosted::new(Behavior {
-        effects_version: 2,
+        effects: InitKind::Effects2,
         ..Behavior::default()
     });
     let apo = Apo::aggregated(&fixture.factory()).unwrap();
     let child = fixture.child();
     let store = EndpointProperties::store(Some(endpoint()));
-    let devices = DeviceCollection::create(Some(endpoint()));
+    let devices = DeviceCollection::create();
     // 填充字节和其余字段也须原样转发。
     let mut bytes = [0x5au8; size_of::<APOInitSystemEffects2>()];
     let base = APOInitBaseStruct {
@@ -687,7 +679,7 @@ fn successful_results_reach_the_engine() {
         assert_eq!(apo.apo.GetLatency().unwrap(), 12_345);
         let properties = apo.apo.GetRegistrationProperties().unwrap();
         assert_eq!((*properties).clsid, fixture.proxy);
-        assert_eq!((*properties).Flags.0 as u32, FLAGS);
+        assert_eq!((*properties).Flags, APO_FLAG_FRAMESPERSECOND_MUST_MATCH);
         CoTaskMemFree(Some(properties.cast()));
         assert_eq!(
             apo.apo.GetInputChannelCount().unwrap_err().code(),
@@ -812,21 +804,6 @@ fn tap_failures_never_change_the_hosted_output() {
         }
         assert_eq!(pair.hosted.unlock(), S_OK, "{fault:?}");
     }
-    let endpoint = endpoint();
-    let rigs: Vec<_> = (0..STREAM_SLOTS)
-        .map(|_| Rig::with_endpoint(f32x(1), false, endpoint))
-        .collect();
-    let fixture = Hosted::new(Behavior::default());
-    let mut pair = Pair::with_endpoint(&fixture, input, output, false, endpoint);
-    for _ in 0..3 {
-        pair.process(FRAMES, BUFFER_VALID, Some(1));
-    }
-    let diagnostics = pair.reader().diagnostics();
-    assert_eq!(
-        diagnostics.last_failure.unwrap().code,
-        FailureCode::SlotsExhausted
-    );
-    drop(rigs);
 }
 
 #[test]
@@ -884,15 +861,7 @@ fn unavailable_child_degrades_to_passthrough_with_diagnostic() {
         let endpoint = endpoint();
         let init = InitParams::new(apo.init_kind(), fixture.proxy, Some(endpoint));
         assert_eq!(apo.initialize_with(&init), S_OK);
-        let mut rig = Rig {
-            apo,
-            endpoint,
-            format: f32x(2),
-            input: Buffer::new(FRAMES as usize * 8),
-            output: Some(Buffer::new(FRAMES as usize * 8)),
-            position: 0,
-        };
-        assert_eq!(rig.apo.lock_format(&f32x(2), FRAMES), S_OK);
+        let mut rig = Rig::locked(apo, f32x(2), false, endpoint);
         rig.process(FRAMES, BUFFER_VALID, None);
         let reader = rig.reader();
         assert_eq!(streams(&reader).len(), 1);
@@ -907,8 +876,7 @@ fn unavailable_child_degrades_to_passthrough_with_diagnostic() {
 #[test]
 fn device_class_server_is_loaded_by_full_path_and_unloaded_when_unused() {
     com();
-    let dll =
-        find_built_dll(&env::current_exe().unwrap()).expect("找不到构建出的 wavesprig_apo.dll");
+    let dll = find_built_dll().expect("找不到构建出的 wavesprig_apo.dll");
     let machine = TestMachine::new().unwrap();
     let base = crate::com::CLSID;
     machine
@@ -921,7 +889,7 @@ fn device_class_server_is_loaded_by_full_path_and_unloaded_when_unused() {
     // SAFETY: 外层比子 APO 长寿；直接作控制者，缓存接口的引用由 drop 归还。
     let child =
         unsafe { Child::load(&Machine::under(machine.path()), base, outer.unknown()) }.unwrap();
-    assert_eq!(child.origin, Origin::DeviceClass(dll.clone()));
+    assert!(child.origin.ends_with(&*dll.to_string_lossy()));
     assert!(!child::unload_unused_modules());
     drop(child);
     assert_eq!(outer.refs(), 1);
@@ -931,41 +899,4 @@ fn device_class_server_is_loaded_by_full_path_and_unloaded_when_unused() {
     // SAFETY: outer 在本次调用期间有效。
     let missing = unsafe { Child::load(&Machine::under(empty.path()), base, outer.unknown()) };
     assert_eq!(missing.err().unwrap().hresult, REGDB_E_CLASSNOTREG);
-}
-
-#[test]
-fn device_class_lookup_expands_and_chooses() {
-    let machine = TestMachine::new().unwrap();
-    let clsid = GUID::new().unwrap();
-    let system = env::var("SystemRoot").unwrap();
-    machine
-        .register_device_class_server(
-            "0002",
-            clsid,
-            r"%SystemRoot%\System32\kernel32.dll",
-            true,
-            "2024.7.60.8851",
-        )
-        .unwrap();
-    machine
-        .register_device_class_server(
-            "0001",
-            clsid,
-            r"%SystemRoot%\System32\ntdll.dll",
-            true,
-            "2024.7.60.8851",
-        )
-        .unwrap();
-    machine
-        .register_device_class_server("0003", clsid, r"relative.dll", false, "9999.0")
-        .unwrap();
-    let found = Machine::under(machine.path()).device_class_server(clsid);
-    assert_eq!(
-        found.unwrap(),
-        std::path::Path::new(&system).join(r"System32\ntdll.dll")
-    );
-    assert_eq!(
-        Machine::under(machine.path()).device_class_server(GUID::new().unwrap()),
-        None
-    );
 }

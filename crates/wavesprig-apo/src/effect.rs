@@ -1,6 +1,9 @@
-use std::sync::{
-    Arc, Mutex, MutexGuard, PoisonError,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+use std::{
+    ptr,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
 };
 
 use wavesprig_core::{EndpointId, Qpc};
@@ -27,6 +30,7 @@ use crate::{
     session::{Route, Session, SessionCell, Tap},
 };
 
+#[derive(Default)]
 pub(crate) struct Effect {
     control: Mutex<Control>,
     session: SessionCell,
@@ -36,6 +40,7 @@ pub(crate) struct Effect {
     reset: AtomicBool,
 }
 
+#[derive(Default)]
 struct Control {
     initialized: bool,
     endpoint: Option<EndpointId>,
@@ -48,22 +53,6 @@ struct Control {
 }
 
 impl Effect {
-    pub(crate) const fn new() -> Self {
-        Self {
-            control: Mutex::new(Control {
-                initialized: false,
-                endpoint: None,
-                untapped: false,
-                hub: None,
-                pins: None,
-                unavailable: None,
-            }),
-            session: SessionCell::new(),
-            channels: AtomicU32::new(0),
-            reset: AtomicBool::new(false),
-        }
-    }
-
     fn control(&self) -> MutexGuard<'_, Control> {
         self.control.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -92,21 +81,15 @@ impl Effect {
         self.reset.store(true, Ordering::Relaxed);
     }
 
-    pub(crate) fn input_channels(&self) -> Option<u32> {
-        Some(self.channels.load(Ordering::Relaxed)).filter(|&n| n != 0)
+    pub(crate) fn input_channels(&self) -> u32 {
+        self.channels.load(Ordering::Relaxed)
     }
 
     /// 重复锁定视同先解锁。
     ///
     /// # Safety
-    /// `instance..instance + instance_len` 在解锁前有效且独占它覆盖的页。
-    pub(crate) unsafe fn lock(
-        &self,
-        input: Option<Connection>,
-        output: Option<Connection>,
-        instance: *const u8,
-        instance_len: usize,
-    ) {
+    /// `self` 在解锁前有效，且所在的页由实例独占。
+    pub(crate) unsafe fn lock(&self, input: Option<Connection>, output: Option<Connection>) {
         let (layout, format) = match input.zip(output) {
             Some((i, o)) => (Layout::new(&i, &o), i.format),
             None => (
@@ -126,39 +109,30 @@ impl Effect {
             );
         }
         // SAFETY: 由调用方保证。
-        unsafe { self.begin(Route::Passthrough(layout), format, instance, instance_len) };
+        unsafe { self.begin(Route::Passthrough(layout), format) };
     }
 
     /// 子 APO 已接受锁定，分流只看输入连接。
     ///
     /// # Safety
     /// 同 [`Effect::lock`]。
-    pub(crate) unsafe fn lock_hosted(
-        &self,
-        input: Option<Connection>,
-        instance: *const u8,
-        instance_len: usize,
-    ) {
+    pub(crate) unsafe fn lock_hosted(&self, input: Option<Connection>) {
         let (max_frames, format) = input.map_or((0, None), |i| (i.max_frames, i.format));
         // SAFETY: 由调用方保证。
-        unsafe { self.begin(Route::Hosted { max_frames }, format, instance, instance_len) };
+        unsafe { self.begin(Route::Hosted { max_frames }, format) };
     }
 
     /// # Safety
     /// 同 [`Effect::lock`]。
-    unsafe fn begin(
-        &self,
-        route: Route,
-        format: Option<UNCOMPRESSEDAUDIOFORMAT>,
-        instance: *const u8,
-        instance_len: usize,
-    ) {
+    unsafe fn begin(&self, route: Route, format: Option<UNCOMPRESSEDAUDIOFORMAT>) {
         let now = qpc_now();
         let mut control = self.control();
         self.end(&mut control);
         let tap = guard::control(None, || control.open_tap(format, now));
+        // 实例恰为一页，锁定 `self` 所在的页即锁定整个实例。
         // SAFETY: 由调用方保证。
-        let (pins, errors) = unsafe { Pins::acquire(instance, instance_len) };
+        let (pins, errors) =
+            unsafe { Pins::acquire(ptr::from_ref(self).cast(), size_of::<Self>()) };
         for (what, error) in errors {
             if let Some(hub) = &control.hub {
                 hub.record(FailureCode::MemoryLock, error.code(), now);
@@ -229,13 +203,9 @@ impl Effect {
             }
             return;
         };
-        if let Some(session) = entered.as_mut() {
+        if let Some(session) = entered.session() {
             // SAFETY: 由调用方保证。
-            unsafe {
-                session.process(qpc, input, output, || {
-                    self.reset.swap(false, Ordering::Relaxed)
-                });
-            }
+            unsafe { session.process(qpc, input, output, &self.reset) };
         }
     }
 
@@ -246,10 +216,10 @@ impl Effect {
             return;
         }
         if let Some(mut entered) = self.session.enter()
-            && let Some(session) = entered.as_mut()
+            && let Some(session) = entered.session()
         {
             // SAFETY: 由调用方保证。
-            unsafe { session.tap(qpc, input, || self.reset.swap(false, Ordering::Relaxed)) };
+            unsafe { session.tap(qpc, input, &self.reset) };
         }
     }
 }
