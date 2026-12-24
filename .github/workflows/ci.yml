@@ -19,6 +19,7 @@ concurrency:
 
 jobs:
   package:
+    if: &run_ci ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'renovate/') }}
     runs-on: windows-latest
     outputs:
       artifact: ${{ steps.package.outputs.artifact }}
@@ -43,6 +44,7 @@ jobs:
           if-no-files-found: error
 
   check:
+    if: *run_ci
     runs-on: windows-latest
     env:
       # 界面渲染和信号处理测试在未优化的构建里太慢。
@@ -57,6 +59,7 @@ jobs:
       - run: cargo xtask check
 
   loom:
+    if: *run_ci
     runs-on: windows-latest
     env:
       RUSTFLAGS: --cfg loom
