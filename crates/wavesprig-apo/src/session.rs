@@ -154,7 +154,7 @@ impl Session {
         unsafe { self.tap(qpc, input, reset) };
     }
 
-    /// 必须在子 APO 原地改写输入前调用。`reset` 在分流时清除，并把该块标记为不连续。
+    /// 必须在子 APO 原地改写输入前调用。`reset` 在非零帧分流时清除，并标记不连续。
     ///
     /// # Safety
     /// `input` 指向有效的连接属性（签名为 'ACP2' 时为 V2 结构）；有效块的缓冲至少容纳锁定时
@@ -184,7 +184,8 @@ impl Session {
             qpc,
             // SAFETY: 由调用方保证。
             engine_time: unsafe { engine_time(input) },
-            discontinuity: reset.swap(false, Ordering::Relaxed),
+            // writer 不发布零帧块，reset 必须保留给后续非零帧块。
+            discontinuity: frames != 0 && reset.swap(false, Ordering::Relaxed),
         };
         let stream = &mut tap.stream;
         // push 会自行记录坏块；只有 panic 才停止本次会话的分流，解锁时补记诊断。

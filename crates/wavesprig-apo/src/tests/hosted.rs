@@ -17,7 +17,7 @@ use wavesprig_simhost::{
     com::{DeviceCollection, EndpointProperties, Outer},
     format::SampleFormat,
     hosting::TestMachine,
-    library::find_built_dll,
+    library::test_dll,
     sfx::{
         Behavior, Call, Failures, FakeSfx, Instance, PROBE_IID, PROBE_TAG, Registration,
         probe_tag_of, transform,
@@ -758,13 +758,34 @@ fn hosted_silent_invalid_and_reset_match_passthrough_semantics() {
     pair.process(FRAMES, BUFFER_VALID, None);
     let out = pair.process(FRAMES, BUFFER_SILENT, None);
     assert_eq!(out.property.u32BufferFlags, BUFFER_SILENT);
-    let out = pair.process(FRAMES, BUFFER_INVALID, None);
-    assert_eq!(out.property.u32BufferFlags, BUFFER_INVALID);
-    // SAFETY: 无参数。
+
+    // 在坏块之前验证 Reset，避免 writer 的丢块标记掩盖零帧提前消费 reset。
+    for (empty_flags, next_flags) in [
+        (BUFFER_VALID, BUFFER_VALID),
+        (BUFFER_SILENT, BUFFER_SILENT),
+        (BUFFER_INVALID, BUFFER_VALID),
+    ] {
+        // SAFETY: 无参数。
+        unsafe {
+            pair.hosted.apo.Reset().unwrap();
+            pair.direct.apo.Reset().unwrap();
+        }
+        let out = pair.process(0, empty_flags, None);
+        assert_eq!(
+            (out.property.u32ValidFrameCount, out.property.u32BufferFlags),
+            (0, empty_flags)
+        );
+        pair.process(FRAMES, next_flags, None);
+        pair.process(FRAMES, BUFFER_VALID, None);
+    }
+
+    // SAFETY: 无参数；非零无效块之后的不连续由 writer 保留。
     unsafe {
         pair.hosted.apo.Reset().unwrap();
         pair.direct.apo.Reset().unwrap();
     }
+    let out = pair.process(FRAMES, BUFFER_INVALID, None);
+    assert_eq!(out.property.u32BufferFlags, BUFFER_INVALID);
     pair.process(FRAMES, BUFFER_VALID, None);
     let reader = pair.reader();
     let stream = streams(&reader)[0];
@@ -776,7 +797,17 @@ fn hosted_silent_invalid_and_reset_match_passthrough_semantics() {
         .collect();
     assert_eq!(
         blocks,
-        [(0, false, false), (f, true, false), (3 * f, false, true)]
+        [
+            (0, false, false),
+            (f, true, false),
+            (2 * f, false, true),
+            (3 * f, false, false),
+            (4 * f, true, true),
+            (5 * f, false, false),
+            (6 * f, false, true),
+            (7 * f, false, false),
+            (9 * f, false, true),
+        ]
     );
     let diagnostics = reader.diagnostics();
     assert_eq!(
@@ -814,7 +845,11 @@ fn hosted_realtime_path_does_not_allocate() {
     let before = HEAP_CALLS.get();
     for i in 0..200 {
         let flags = [BUFFER_VALID, BUFFER_SILENT, BUFFER_INVALID][i % 3];
-        let frames = if i % 7 == 0 { FRAMES * 2 } else { FRAMES };
+        let frames = match i % 7 {
+            0 => 0,
+            1 => FRAMES * 2,
+            _ => FRAMES,
+        };
         let [hosted, _] = &mut pair.buffers;
         run(
             &pair.hosted,
@@ -876,7 +911,7 @@ fn unavailable_child_degrades_to_passthrough_with_diagnostic() {
 #[test]
 fn device_class_server_is_loaded_by_full_path_and_unloaded_when_unused() {
     com();
-    let dll = find_built_dll().expect("找不到构建出的 wavesprig_apo.dll");
+    let dll = test_dll().unwrap();
     let machine = TestMachine::new().unwrap();
     let base = crate::com::CLSID;
     machine

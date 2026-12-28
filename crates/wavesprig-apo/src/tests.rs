@@ -482,6 +482,25 @@ fn silent_invalid_and_oversized_buffers_are_bounded() {
         (FRAMES, BUFFER_SILENT)
     );
 
+    // 在坏块之前验证 Reset，避免 writer 的丢块标记掩盖零帧提前消费 reset。
+    for (empty_flags, next_flags) in [
+        (BUFFER_VALID, BUFFER_VALID),
+        (BUFFER_SILENT, BUFFER_SILENT),
+        (BUFFER_INVALID, BUFFER_VALID),
+    ] {
+        // SAFETY: 无参数。
+        unsafe { rig.apo.apo.Reset() }.unwrap();
+        let out = rig.process(0, empty_flags, None);
+        assert_eq!(
+            (out.property.u32ValidFrameCount, out.property.u32BufferFlags),
+            (0, empty_flags)
+        );
+        rig.process(FRAMES, next_flags, None);
+        rig.process(FRAMES, BUFFER_VALID, None);
+    }
+
+    // SAFETY: 无参数；非零无效块之后的不连续由 writer 保留。
+    unsafe { rig.apo.apo.Reset() }.unwrap();
     rig.output.as_mut().unwrap().bytes_mut().fill(0x5a);
     let out = rig.run(FRAMES, BUFFER_INVALID, None);
     assert_eq!(
@@ -497,8 +516,6 @@ fn silent_invalid_and_oversized_buffers_are_bounded() {
     let out = rig.run(FRAMES, APO_BUFFER_FLAGS(7), None);
     assert_eq!(out.property.u32BufferFlags, APO_BUFFER_FLAGS(7));
     rig.position += u64::from(FRAMES);
-    // SAFETY: 无参数。
-    unsafe { rig.apo.apo.Reset() }.unwrap();
     rig.process(FRAMES, BUFFER_VALID, None);
 
     let reader = rig.reader();
@@ -512,10 +529,25 @@ fn silent_invalid_and_oversized_buffers_are_bounded() {
     let f = u64::from(FRAMES);
     assert_eq!(
         positions,
-        [(0, false, false), (f, true, false), (8 * f, false, true)]
+        [
+            (0, false, false),
+            (f, true, false),
+            (2 * f, false, true),
+            (3 * f, false, false),
+            (4 * f, true, true),
+            (5 * f, false, false),
+            (6 * f, false, true),
+            (7 * f, false, false),
+            (14 * f, false, true),
+        ]
     );
-    assert!(blocks[1].1.iter().all(|&s| s == 0.0));
-    check_markers(&blocks[2].0, &blocks[2].1, 2);
+    for (header, samples) in &blocks {
+        if header.silent {
+            assert!(samples.iter().all(|&s| s == 0.0));
+        } else {
+            check_markers(header, samples, 2);
+        }
+    }
     assert_eq!(
         reader.diagnostics().last_failure.unwrap().code,
         FailureCode::InvalidBuffer
@@ -676,7 +708,11 @@ fn realtime_path_does_not_allocate() {
         for i in 0..200 {
             let flags = [BUFFER_VALID, BUFFER_SILENT, BUFFER_INVALID][i % 3];
             rig.run(
-                if i % 7 == 0 { FRAMES * 2 } else { FRAMES },
+                match i % 7 {
+                    0 => 0,
+                    1 => FRAMES * 2,
+                    _ => FRAMES,
+                },
                 flags,
                 (i % 2 == 0).then_some(i as u64),
             );
