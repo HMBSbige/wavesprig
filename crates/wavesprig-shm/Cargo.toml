@@ -3,7 +3,6 @@ name = "wavesprig-shm"
 description = "端点共享内存的创建、映射与访问控制"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

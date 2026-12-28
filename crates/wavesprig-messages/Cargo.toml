@@ -3,7 +3,6 @@ name = "wavesprig-messages"
 description = "多个入口共用的领域状态译成界面文案"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

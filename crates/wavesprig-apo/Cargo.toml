@@ -3,7 +3,6 @@ name = "wavesprig-apo"
 description = "音频引擎加载的 COM DLL：透明分流流效果的输入，可托管端点原有的 SFX"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

@@ -3,7 +3,6 @@ name = "wavesprig-session"
 description = "接收会话：采集线程、共享段、设置热加载、端点音量跟随、来源识别与采集范围"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

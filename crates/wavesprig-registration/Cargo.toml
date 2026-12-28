@@ -3,7 +3,6 @@ name = "wavesprig-registration"
 description = "查询 APO 进程内服务器与设备类注册"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

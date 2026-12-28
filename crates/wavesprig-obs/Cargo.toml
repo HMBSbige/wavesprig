@@ -3,7 +3,6 @@ name = "wavesprig-obs"
 description = "OBS 音源插件：obs.dll FFI、源属性、数据投递"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

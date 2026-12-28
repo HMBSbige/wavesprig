@@ -20,21 +20,10 @@ fn cargo(args: &[&str], release: bool) -> io::Result<Command> {
         .ok_or_else(|| io::Error::other("missing workspace root"))?;
     cmd.current_dir(root).args(args).arg("--locked");
     if release {
-        let home = env::var("CARGO_HOME").map_err(io::Error::other)?;
-        let mut flags = vec![
-            "-Clink-arg=/Brepro".to_owned(),
-            "--remap-path-scope=object".to_owned(),
-            format!("--remap-path-prefix={home}=cargo"),
-        ];
-        if let Ok(rustup) = env::var("RUSTUP_HOME") {
-            flags.push(format!("--remap-path-prefix={rustup}=rustup"));
-        }
-        flags.push(format!("--remap-path-prefix={}=.", root.display()));
-        let flags = serde_json::json!(flags);
         cmd.args([
             "--release",
             "--config",
-            &format!("target.'cfg(windows)'.rustflags={flags}"),
+            r#"target.'cfg(windows)'.rustflags=["-Clink-arg=/Brepro"]"#,
         ]);
     }
     Ok(cmd)

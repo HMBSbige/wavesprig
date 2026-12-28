@@ -3,7 +3,6 @@ name = "wavesprig-core"
 description = "各层共用的值类型与标识"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

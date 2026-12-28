@@ -3,7 +3,6 @@ name = "wavesprig-win"
 description = "Windows 适配：端点与音频会话枚举、音量与峰值、RAW 试听播放、注册表存储、签名与进程检查、服务控制、提权启动、HTTP 下载"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

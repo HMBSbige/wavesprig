@@ -3,7 +3,6 @@ name = "wavesprig-simhost"
 description = "开发工具：在普通进程中以音频引擎的方式驱动真实 APO DLL"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
