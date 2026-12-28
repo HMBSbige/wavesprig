@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 
-use crate::finite_or_zero;
+use wavesprig_core::OutputLayout;
+
+use crate::{ChannelMatrix, MixGains, finite_or_zero};
 
 const LIMITER_LOOKAHEAD_SECONDS: f64 = 0.0015;
 const RELEASE_SECONDS: f64 = 0.08;
@@ -8,7 +10,7 @@ const RELEASE_SECONDS: f64 = 0.08;
 const SNAP: f64 = 1e-9;
 
 /// 多声道共用增益。前瞻窗口的最小增益经指数释放、等长滑动平均后作用于延迟音频。
-/// 峰值到达输出时，平均窗口内每项都已受该峰值约束。
+/// 布局与限幅设置不变时，峰值到达输出的平均窗口内每项都已受其约束。
 #[derive(Debug)]
 pub struct Limiter {
     channels: usize,
@@ -64,6 +66,31 @@ impl Limiter {
         self.enabled = enabled;
     }
 
+    /// 重映射前瞻窗口中的音频，不重置延迟、包络或平滑增益。
+    pub fn set_layout(&mut self, from: OutputLayout, to: OutputLayout, gains: &MixGains) {
+        assert_eq!(self.channels, from.channels());
+        let matrix = ChannelMatrix::for_channels(self.channels, from.mask(), to, gains);
+        let mut delay = vec![0.0; self.lookahead * to.channels()];
+        for (source, target) in self
+            .delay
+            .chunks_exact(self.channels)
+            .zip(delay.chunks_exact_mut(to.channels()))
+        {
+            matrix.apply(source, target, 1);
+            // 折叠有限采样也可能溢出，延迟缓冲仍保持与输入相同的有限值约束。
+            for sample in target {
+                *sample = finite_or_zero(*sample);
+            }
+        }
+        self.delay = delay.into_boxed_slice();
+        self.channels = to.channels();
+    }
+
+    /// 跳帧时丢弃延迟采样，保留固定延迟与增益平滑状态。
+    pub fn clear_delay(&mut self) {
+        self.delay.fill(0.0);
+    }
+
     pub fn process(&mut self, block: &mut [f32], frames: usize) {
         assert_eq!(
             block.len(),
@@ -75,26 +102,33 @@ impl Limiter {
             reason = "已核对块长，延迟槽位 pos 始终小于 lookahead"
         )]
         for j in 0..frames {
-            let mut peak = 0.0_f32;
-            for c in 0..self.channels {
-                let x = finite_or_zero(block[c * frames + j]);
-                block[c * frames + j] = x;
-                peak = peak.max(x.abs());
+            let mut incoming = 0.0_f32;
+            let mut outgoing = 0.0_f32;
+            let slot = &mut self.delay[self.pos * self.channels..][..self.channels];
+            for (c, delayed) in slot.iter_mut().enumerate() {
+                let sample = &mut block[c * frames + j];
+                let x = finite_or_zero(*sample);
+                *sample = std::mem::replace(delayed, x);
+                incoming = incoming.max(x.abs());
+                outgoing = outgoing.max(sample.abs());
             }
-            let required = if self.enabled && peak > self.ceiling {
-                self.ceiling / peak
+            let required = if self.enabled && incoming > self.ceiling {
+                self.ceiling / incoming
             } else {
                 1.0
             };
-            let gain = self.next_gain(required);
-            let slot = &mut self.delay[self.pos * self.channels..][..self.channels];
-            for (c, delayed) in slot.iter_mut().enumerate() {
-                let x = std::mem::replace(delayed, block[c * frames + j]);
-                block[c * frames + j] = if gain < 1.0 {
-                    (x * gain).clamp(-self.ceiling, self.ceiling)
-                } else {
-                    x
-                };
+            let mut gain = self.next_gain(required);
+            // 布局、开关或上限变化后，旧窗口的增益可能不足。保持联动，钳位只消除舍入误差。
+            if self.enabled && outgoing * gain > self.ceiling {
+                gain = self.ceiling / outgoing;
+            }
+            if gain < 1.0 {
+                for x in block[j..].iter_mut().step_by(frames) {
+                    *x *= gain;
+                    if self.enabled {
+                        *x = x.clamp(-self.ceiling, self.ceiling);
+                    }
+                }
             }
             self.pos = (self.pos + 1) % self.lookahead;
         }
@@ -260,19 +294,118 @@ mod tests {
     }
 
     #[test]
+    fn clearing_and_remapping_keep_the_gain_ramp() {
+        let from = OutputLayout::Surround51;
+        let mut reference = Limiter::new(2, 48_000, 0.5);
+        let mut remapped = Limiter::new(from.channels(), 48_000, 0.5);
+        let mut cleared = Limiter::new(2, 48_000, 0.5);
+        let d = reference.latency();
+        let n = d + 1;
+        let mut stereo = vec![0.4; n * 2];
+        stereo[d] = 4.0;
+        let mut surround = vec![0.0; n * from.channels()];
+        surround[..stereo.len()].copy_from_slice(&stereo);
+        cleared.process(&mut stereo.clone(), n);
+        reference.process(&mut stereo, n);
+        remapped.process(&mut surround, n);
+        remapped.set_layout(from, OutputLayout::Stereo, &MixGains::default());
+        cleared.clear_delay();
+
+        let output = |limiter: &mut Limiter| {
+            assert_eq!(limiter.latency(), d);
+            let mut block = vec![0.25; 4 * d];
+            limiter.process(&mut block, 2 * d);
+            block
+        };
+        let mut expected = output(&mut reference);
+        assert!(expected[..d - 1].array_windows().all(|[a, b]| b < a));
+        assert_eq!(expected[d - 1], 0.5);
+        assert_eq!(output(&mut remapped), expected);
+        for channel in expected.chunks_exact_mut(2 * d) {
+            channel[..d].fill(0.0);
+        }
+        assert_eq!(output(&mut cleared), expected);
+    }
+
+    #[test]
     fn disabling_releases_smoothly() {
         let mut limiter = Limiter::new(1, 48_000, 0.5);
         let mut loud = vec![1.0; 4800];
         limiter.process(&mut loud, 4800);
         assert!((loud[4799] - 0.5).abs() < 1e-6);
         limiter.set_enabled(false);
-        let mut more = vec![1.0; 480];
-        limiter.process(&mut more, 480);
+        let mut more = vec![1.0; 96_000];
+        limiter.process(&mut more, 96_000);
         let steps: f32 = more
             .array_windows()
             .map(|[a, b]| (b - a).abs())
             .fold(0.0, f32::max);
         assert!(steps < 1e-3, "{steps}");
-        assert!(more[479] < 1.0);
+        assert!(more[479] > 0.5 && more[479] < 1.0);
+        assert_eq!(more[95_999], 1.0);
+    }
+
+    #[test]
+    fn enabling_or_lowering_ceiling_keeps_delayed_channels_linked() {
+        for (enabled, ceiling) in [(false, 0.5), (true, 1.0)] {
+            let mut limiter = Limiter::new(2, 48_000, ceiling);
+            let d = limiter.latency();
+            limiter.set_enabled(enabled);
+            let mut block = vec![1.0; d * 2];
+            block[d..].fill(-0.25);
+            limiter.process(&mut block, d);
+            assert!(block.iter().all(|&x| x == 0.0));
+
+            limiter.set_enabled(true);
+            limiter.set_ceiling(0.5);
+            block.fill(0.0);
+            limiter.process(&mut block, d);
+            assert_eq!(limiter.latency(), d);
+            assert_eq!(&block[..d], vec![0.5; d]);
+            assert_eq!(&block[d..], vec![-0.125; d]);
+        }
+    }
+
+    #[test]
+    fn folding_surround_limits_the_delayed_stereo_pair_together() {
+        let from = OutputLayout::Surround51;
+        let gains = MixGains::default();
+        let mut limiter = Limiter::new(from.channels(), 48_000, 1.0);
+        let d = limiter.latency();
+        let mut input = vec![0.0; d * from.channels()];
+        input[..d].fill(0.8);
+        input[d..2 * d].fill(0.1);
+        input[2 * d..3 * d].fill(0.8);
+        limiter.process(&mut input, d);
+        limiter.set_layout(from, OutputLayout::Stereo, &gains);
+
+        // 折叠后只有左声道超限，右声道仍须按相同比例衰减。
+        let mut output = vec![0.0; d * 2];
+        limiter.process(&mut output, d);
+        let center = 0.8 * gains.center;
+        let right = (0.1 + center) / (0.8 + center);
+        assert!(
+            output[..d]
+                .iter()
+                .all(|&x| (1.0 - x).abs() < 1e-6 && x <= 1.0)
+        );
+        assert!(output[d..].iter().all(|&x| (x - right).abs() < 1e-6));
+    }
+
+    #[test]
+    fn folding_overflow_silences_only_the_affected_channel() {
+        let from = OutputLayout::Surround51;
+        let mut limiter = Limiter::new(from.channels(), 48_000, 1.0);
+        limiter.set_enabled(false);
+        let d = limiter.latency();
+        let mut input = vec![0.0; d * from.channels()];
+        input[0] = f32::MAX;
+        input[2 * d] = f32::MAX;
+        limiter.process(&mut input, d);
+        limiter.set_layout(from, OutputLayout::Stereo, &MixGains::default());
+        let mut output = [0.0; 2];
+        limiter.process(&mut output, 1);
+        assert_eq!(output[0], 0.0);
+        assert!(output[1].is_finite() && output[1] > 0.0);
     }
 }

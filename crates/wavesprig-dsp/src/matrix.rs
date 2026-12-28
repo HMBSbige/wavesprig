@@ -35,11 +35,18 @@ pub struct ChannelMatrix {
 
 impl ChannelMatrix {
     pub fn new(source: StreamFormat, target: OutputLayout, gains: &MixGains) -> Self {
-        let inputs = source.channels();
+        Self::for_channels(source.channels(), source.mask(), target, gains)
+    }
+
+    pub(crate) fn for_channels(
+        inputs: usize,
+        source_mask: ChannelMask,
+        target: OutputLayout,
+        gains: &MixGains,
+    ) -> Self {
         let target_mask = target.mask();
         let outputs = target_mask.count();
         let mut coefs = vec![0.0; outputs * inputs].into_boxed_slice();
-        let source_mask = source.mask();
         #[expect(
             clippy::indexing_slicing,
             reason = "行号来自目标掩码，源掩码的位置数不超过输入声道数"
@@ -67,6 +74,20 @@ impl ChannelMatrix {
 
     pub fn outputs(&self) -> usize {
         self.outputs
+    }
+
+    /// 原地保存从 `from` 到当前矩阵的插值系数，不分配。
+    pub fn interpolate_from(&mut self, from: &Self, progress: f32) {
+        assert_eq!(
+            (from.inputs, from.outputs),
+            (self.inputs, self.outputs),
+            "matrices in a transition must have the same size"
+        );
+        let t = progress.clamp(0.0, 1.0);
+        for (b, &a) in self.coefs.iter_mut().zip(from.coefs.iter()) {
+            *b = a + (*b - a) * t;
+        }
+        self.identity &= from.identity;
     }
 
     /// 交错输入转为分声道输出，相邻声道起点相距 stride 个采样。
@@ -354,5 +375,21 @@ mod tests {
         to.apply_ramp(&from, &input, &mut output, 3, (0.0, 0.5));
         assert_eq!(&output[..3], &[FRAC_1_SQRT_2, FRAC_1_SQRT_2 / 2.0, 0.0]);
         assert_eq!(&output[..3], &output[3..]);
+
+        let mut current = to;
+        current.interpolate_from(&from, 1.0);
+        let mut output = [0.0; 2];
+        current.apply(&frame, &mut output, 1);
+        assert_eq!(output, [0.0; 2]);
+    }
+
+    #[test]
+    fn interpolating_toward_identity_applies_the_intermediate_coefficients() {
+        let from = matrix(2, ChannelMask::MONO, OutputLayout::Stereo);
+        let mut current = matrix(2, ChannelMask::STEREO, OutputLayout::Stereo);
+        current.interpolate_from(&from, 0.5);
+        let mut output = [0.0; 2];
+        current.apply(&[0.0, 1.0], &mut output, 1);
+        assert_eq!(output, [0.0, 0.5]);
     }
 }
