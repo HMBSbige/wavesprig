@@ -9,10 +9,10 @@ use object::{
     LittleEndian as LE, pe,
     read::pe::{ImageNtHeaders, PeFile64, ResourceNameOrId},
 };
-use wavesprig_simhost::library::find_built_dll;
+use wavesprig_simhost::library::test_dll;
 
 fn dll() -> (PathBuf, Vec<u8>) {
-    let path = find_built_dll().expect("找不到构建出的 wavesprig_apo.dll");
+    let path = test_dll().unwrap();
     let data = fs::read(&path).unwrap();
     (path, data)
 }

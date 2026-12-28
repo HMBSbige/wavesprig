@@ -3,12 +3,11 @@
 use std::{
     env,
     ffi::c_void,
-    fs,
+    io,
     path::{Path, PathBuf},
     ptr,
 };
 
-use wavesprig_core::apo::APO_DLL_NAME;
 use windows::{
     Win32::{
         Foundation::{HMODULE, S_OK},
@@ -34,9 +33,15 @@ pub struct ApoLibrary {
 
 impl ApoLibrary {
     pub fn load(path: &Path) -> Result<Self> {
+        let path = path.canonicalize()?;
         // SAFETY: 路径有效。与 COM 加载进程内服务器相同，依赖从 DLL 所在目录解析。
-        let module =
-            unsafe { LoadLibraryExW(&HSTRING::from(path), None, LOAD_WITH_ALTERED_SEARCH_PATH) }?;
+        let module = unsafe {
+            LoadLibraryExW(
+                &HSTRING::from(path.as_path()),
+                None,
+                LOAD_WITH_ALTERED_SEARCH_PATH,
+            )
+        }?;
         // SAFETY: 接管本次 LoadLibraryExW 的引用。
         let module = unsafe { Owned::new(module) };
         let library = |name| {
@@ -81,20 +86,16 @@ pub fn class_factory(get_class_object: GetClassObject, clsid: GUID) -> Result<IC
     }
 }
 
-/// 找到构建出的 DLL：先看当前程序所在目录（`cargo build` 的产物目录），
-/// 再找其上层 `build\wavesprig-apo\*\out` 中最新的一个（测试时作为依赖构建的位置）。
-pub fn find_built_dll() -> Option<PathBuf> {
-    let program = env::current_exe().ok()?;
-    let beside = program.with_file_name(APO_DLL_NAME);
-    if beside.is_file() {
-        return Some(beside);
-    }
-    let build = program.ancestors().find(|dir| dir.ends_with("build"))?;
-    fs::read_dir(build.join("wavesprig-apo"))
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path().join("out").join(APO_DLL_NAME))
-        .filter_map(|path| Some((fs::metadata(&path).ok()?.modified().ok()?, path)))
-        .max()
-        .map(|(_, path)| path)
+pub const APO_DLL_ENV: &str = "WAVESPRIG_APO_DLL";
+
+pub fn test_dll() -> io::Result<PathBuf> {
+    env::var_os(APO_DLL_ENV)
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "WAVESPRIG_APO_DLL 未指向构建产物，请使用 cargo xtask check",
+            )
+        })
 }

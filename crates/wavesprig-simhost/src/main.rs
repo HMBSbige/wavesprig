@@ -4,7 +4,7 @@ use std::{path::PathBuf, process::ExitCode, time::Duration};
 
 use clap::Parser;
 use wavesprig_core::{EndpointId, apo::APO_DLL_NAME};
-use wavesprig_simhost::{apo::InitKind, library::find_built_dll};
+use wavesprig_simhost::{apo::InitKind, library::APO_DLL_ENV};
 use windows::{
     Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx},
     core::GUID,
@@ -14,8 +14,8 @@ use windows::{
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
-    /// APO DLL; by default looked up next to this program or in the build directory
-    #[arg(long)]
+    /// APO DLL; defaults to wavesprig_apo.dll next to this program
+    #[arg(long, env = APO_DLL_ENV, hide_env_values = true)]
     dll: Option<PathBuf>,
     /// Endpoint GUID; random by default
     #[arg(long)]
@@ -103,14 +103,12 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: &Cli) -> Result<bool, Box<dyn std::error::Error>> {
+    let dll = match &cli.dll {
+        Some(path) => path,
+        None => &std::env::current_exe()?.with_file_name(APO_DLL_NAME),
+    };
     // SAFETY: 本线程初始化为 MTA，与 audiodg 相同；进程结束前不反初始化。
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
-    let dll = match &cli.dll {
-        Some(dll) => dll,
-        None => &find_built_dll().ok_or_else(|| {
-            format!("cannot find {APO_DLL_NAME}; run cargo build -p wavesprig-apo or pass --dll")
-        })?,
-    };
     let endpoint = match cli.endpoint {
         Some(endpoint) => endpoint,
         None => EndpointId::from_u128(GUID::new()?.to_u128()),

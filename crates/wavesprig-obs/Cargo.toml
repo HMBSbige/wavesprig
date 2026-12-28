@@ -7,9 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 # OBS 以文件名作模块名：部署时复制为 wavesprig.dll。
-# rlib 只为让 `cargo test` 同时构建 cdylib，供真实 libobs 测试加载。
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib"]
 
 [dependencies]
 i18n-embed-fl.workspace = true

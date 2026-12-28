@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::env;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -29,36 +30,40 @@ fn cargo(args: &[&str], release: bool) -> io::Result<Command> {
     Ok(cmd)
 }
 
-fn build_plugins(release: bool) -> io::Result<(PathBuf, PathBuf)> {
-    let output = cargo(
+fn build_artifacts(release: bool, check: bool) -> io::Result<BTreeMap<&'static str, PathBuf>> {
+    let mut build = cargo(
         &["build", "-p", "wavesprig-apo", "-p", "wavesprig-obs"],
         release,
-    )?
-    .arg("--message-format=json-render-diagnostics")
-    .stderr(Stdio::inherit())
-    .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other("DLL build failed"));
+    )?;
+    let mut expected = vec![
+        ("wavesprig_apo.dll", "WAVESPRIG_APO_DLL"),
+        ("wavesprig_obs.dll", "WAVESPRIG_OBS_DLL"),
+    ];
+    if check && env::var_os("WAVESPRIG_OBS_DIR").is_some() {
+        build.args(["-p", "wavesprig-simhost"]);
+        expected.push(("wavesprig-simhost.exe", "WAVESPRIG_SIMHOST"));
     }
-
-    let mut apo = None;
-    let mut obs = None;
+    let output = build
+        .arg("--message-format=json-render-diagnostics")
+        .stderr(Stdio::inherit())
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other("artifact build failed"));
+    }
+    let mut artifacts = BTreeMap::new();
     for message in serde_json::Deserializer::from_slice(&output.stdout).into_iter::<Message>() {
         for path in message?.filenames {
-            let slot = match path.file_name().and_then(|s| s.to_str()) {
-                Some("wavesprig_apo.dll") => &mut apo,
-                Some("wavesprig_obs.dll") => &mut obs,
-                _ => continue,
-            };
-            if slot.replace(path).is_some() {
-                return Err(io::Error::other("ambiguous DLL artifacts"));
+            if let Some(&(name, var)) = expected.iter().find(|(name, _)| path.ends_with(name))
+                && artifacts.insert(var, path).is_some()
+            {
+                return Err(io::Error::other(format!("ambiguous artifact: {name}")));
             }
         }
     }
-    match (apo, obs) {
-        (Some(apo), Some(obs)) => Ok((apo, obs)),
-        _ => Err(io::Error::other("missing DLL artifacts")),
+    if artifacts.len() != expected.len() {
+        return Err(io::Error::other("missing build artifacts"));
     }
+    Ok(artifacts)
 }
 
 fn main() -> io::Result<()> {
@@ -71,12 +76,11 @@ fn main() -> io::Result<()> {
         ));
     }
 
-    let (apo, obs) = build_plugins(release)?;
+    let artifacts = build_artifacts(release, check)?;
     let run = |args: &[&str]| {
         let status = cargo(args, release)?
             .args(["--features", "wavesprig-app/bundled"])
-            .env("WAVESPRIG_APO_DLL", &apo)
-            .env("WAVESPRIG_OBS_DLL", &obs)
+            .envs(&artifacts)
             .status()?;
         if status.success() {
             Ok(())

@@ -6,7 +6,6 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     env,
     io::{BufRead, BufReader, Write},
-    path::PathBuf,
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -15,7 +14,7 @@ use std::{
 use wavesprig_core::{EndpointId, StreamKey};
 use wavesprig_shm::{is_process_alive, open_reader};
 use wavesprig_simhost::{
-    library::find_built_dll,
+    library::test_dll,
     report::Report,
     signal::{decode_marker, marker_bits},
 };
@@ -27,10 +26,6 @@ const CHILD_READY: &str = "WAVESPRIG_E2E_READER_READY";
 
 fn endpoint() -> EndpointId {
     EndpointId::from_u128(GUID::new().unwrap().to_u128())
-}
-
-fn dll() -> PathBuf {
-    find_built_dll().expect("找不到构建出的 wavesprig_apo.dll")
 }
 
 struct Process(Child);
@@ -64,7 +59,7 @@ impl Drop for Process {
 fn simhost(endpoint: EndpointId, args: &[&str]) -> Process {
     let child = Command::new(env!("CARGO_BIN_EXE_wavesprig-simhost"))
         .arg("--dll")
-        .arg(dll())
+        .arg(test_dll().unwrap())
         .args(["--endpoint", &endpoint.to_string(), "--json"])
         .args(args)
         .stdout(Stdio::piped())

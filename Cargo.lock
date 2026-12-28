@@ -4034,7 +4034,6 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
- "wavesprig-apo",
  "wavesprig-core",
  "wavesprig-shm",
  "wavesprig-transport",

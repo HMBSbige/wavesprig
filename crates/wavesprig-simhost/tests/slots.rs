@@ -8,7 +8,7 @@ use wavesprig_simhost::{
     CLSID,
     apo::{Apo, Buffer, connection},
     format::SampleFormat,
-    library::{ApoLibrary, find_built_dll},
+    library::{ApoLibrary, test_dll},
     signal::{decode_marker, fill_markers, marker_bits},
 };
 use wavesprig_transport::{FailureCode, HubReader, Read, STREAM_SLOTS, Start};
@@ -104,7 +104,7 @@ fn sixty_fifth_stream_passes_through_and_released_slots_are_tapped_again() {
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
         .ok()
         .unwrap();
-    let dll = find_built_dll().expect("找不到构建出的 wavesprig_apo.dll");
+    let dll = test_dll().unwrap();
     let library = ApoLibrary::load(&dll).unwrap();
     let factory = library.factory(CLSID).unwrap();
     let endpoint = EndpointId::from_u128(GUID::new().unwrap().to_u128());

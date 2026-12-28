@@ -9,7 +9,6 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
-wavesprig-apo = { path = "crates/wavesprig-apo" }
 wavesprig-capture = { path = "crates/wavesprig-capture" }
 wavesprig-control = { path = "crates/wavesprig-control" }
 wavesprig-core = { path = "crates/wavesprig-core" }

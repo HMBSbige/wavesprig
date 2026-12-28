@@ -1,11 +1,11 @@
 #![cfg(test)]
 
-//! 设置 WAVESPRIG_OBS_DIR 指向 OBS 的 bin\64bit 后运行。
+//! 设置 WAVESPRIG_OBS_DIR 指向 OBS 的 bin\64bit 后运行 cargo xtask check。
 //! 子进程使用独立的 APPDATA，隔离插件设置与流来源确认。
 
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
 use std::hash::{BuildHasher, RandomState};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -991,20 +991,6 @@ unsafe fn per_source_mix(obs: &Obs, scene: Opaque, appdata: &Path) {
     drop(host);
 }
 
-/// 测试程序与 cdylib 位于同包下不同的 `<hash>/out` 目录。
-fn plugin_path() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let package = exe.ancestors().nth(3).unwrap();
-    std::fs::read_dir(package)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path().join("out/wavesprig_obs.dll"))
-        .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
-        .max()
-        .map(|(_, p)| p)
-        .expect("找不到本次构建的 wavesprig_obs.dll")
-}
-
 fn slashes(path: &Path) -> CString {
     cstring(&path.to_string_lossy().replace('\\', "/"))
 }
@@ -1044,6 +1030,11 @@ fn plugin_in_real_libobs() {
 fn run(dir: &Path, appdata: &Path) {
     // libobs 按工作目录查找 ../../data/libobs 中的着色器。
     let dir = std::path::absolute(dir).unwrap();
+    let plugin_path = std::path::absolute(
+        std::env::var_os("WAVESPRIG_OBS_DLL")
+            .expect("请使用 cargo xtask check 构建并测试 OBS 插件"),
+    )
+    .unwrap();
     std::env::set_current_dir(&dir).unwrap();
     // SAFETY: 图形模块按名称加载，传入 OBS 目录的 NUL 结尾绝对路径。
     assert!(!unsafe { AddDllDirectory(&HSTRING::from(dir.as_os_str())) }.is_null());
@@ -1095,9 +1086,8 @@ fn run(dir: &Path, appdata: &Path) {
         }));
 
         let mut plugin = ptr::null_mut();
-        let path = plugin_path();
-        eprintln!("插件：{}", path.display());
-        let path = slashes(&path);
+        eprintln!("插件：{}", plugin_path.display());
+        let path = slashes(&plugin_path);
         let data_path = slashes(data_dir.path());
         assert_eq!(
             (obs.obs_open_module)(&raw mut plugin, path.as_ptr(), data_path.as_ptr()),
