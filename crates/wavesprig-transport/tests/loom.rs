@@ -8,7 +8,7 @@ use std::sync::Arc;
 use common::*;
 use loom::{model::Builder, thread};
 use wavesprig_core::{ProcessIdentity, Qpc};
-use wavesprig_transport::{HeapMemory, HubWriter, Read, Start, StreamReader};
+use wavesprig_transport::{HeapMemory, HubWriter, PushError, Read, Start, StreamReader};
 
 fn model(f: impl Fn() + Sync + Send + 'static) {
     let mut builder = Builder::new();
@@ -63,6 +63,27 @@ fn lapped_reader_sees_whole_blocks_or_exact_gaps() {
 }
 
 #[test]
+fn latest_never_skips_past_the_block_it_will_read() {
+    model(|| {
+        let (_, hub, reader) = hub();
+        let mut stream = open(&hub, format(8, 1), Qpc::default());
+        let info = reader.streams().next().unwrap();
+        let writer = thread::spawn(move || {
+            push_silent(&mut stream, 1);
+            assert_eq!(push(&mut stream, 5), Err(PushError::TooLarge));
+        });
+        let mut sub = reader.attach(&info, Start::Latest).unwrap();
+        writer.join().unwrap();
+        // 附着只能落在提交前、提交与拒写之间或拒写后，不能混用后来的拒写和先前的提交游标。
+        match (sub.next_frame(), sub.read(&mut [0.0; 1])) {
+            (0, Read::Block(block)) => assert_eq!(block.frame_position, 0),
+            (1 | 6, Read::Ended) => {}
+            other => panic!("{other:?}"),
+        }
+    });
+}
+
+#[test]
 fn concurrent_claims_take_distinct_slots() {
     model(|| {
         let memory = Arc::new(HeapMemory::new());
@@ -87,7 +108,8 @@ fn concurrent_claims_take_distinct_slots() {
 fn attach_racing_with_reuse_sees_one_generation() {
     model(|| {
         let (_, hub, reader) = hub();
-        let first = open(&hub, format(8, 1), Qpc::from_ticks(1));
+        let mut first = open(&hub, format(8, 1), Qpc::from_ticks(1));
+        assert_eq!(push(&mut first, 5), Err(PushError::TooLarge));
         // 占住另一个槽，复用只能落在槽 0。
         let _other = open(&hub, format(8, 1), Qpc::from_ticks(1));
         let writer = thread::spawn(move || {
@@ -105,6 +127,10 @@ fn attach_racing_with_reuse_sees_one_generation() {
             } else {
                 (2, 3)
             };
+            assert_eq!(
+                sub.next_frame(),
+                if sub.key().generation == 1 { 5 } else { 0 }
+            );
             assert_eq!(sub.key().opened, Qpc::from_ticks(opened));
             assert_eq!(sub.format(), format(8, channels));
         }

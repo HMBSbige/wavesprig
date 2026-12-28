@@ -120,7 +120,7 @@ fn concurrent_readers_get_exact_data_and_gaps() {
     });
 
     let poller = thread::spawn({
-        let (reader, start, written) = (reader.clone(), start.clone(), written.clone());
+        let (start, written) = (start.clone(), written.clone());
         move || {
             start.wait();
             let mut previous = None;

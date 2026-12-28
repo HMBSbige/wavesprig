@@ -210,6 +210,10 @@ impl HubWriter {
         cursor.block_reserve.store(w, 0, Ordering::Relaxed);
         cursor.block_commit.store(w, 0, Ordering::Relaxed);
         cursor.ring_reserve.store(w, 0, Ordering::Relaxed);
+        cursor.rejected_frame.store(w, 0, Ordering::Relaxed);
+        cursor
+            .rejected_state
+            .store(w, claiming.key(), Ordering::Relaxed);
         let active = claiming.with_status(Status::Active);
         control.state.store(w, active.0, Ordering::Release);
 
@@ -415,6 +419,11 @@ impl StreamWriter {
     fn drop_block(&mut self, block: BlockInfo, error: PushError) -> PushError {
         self.frame_position = self.frame_position.wrapping_add(u64::from(block.frames));
         self.discontinuity = true;
+        self.shared().cursor.rejected_frame.store(
+            self.write,
+            self.frame_position,
+            Ordering::Release,
+        );
         self.shared().control.dropped_blocks.increment(self.write);
         let code = match error {
             PushError::TooLarge => FailureCode::BlockTooLarge,

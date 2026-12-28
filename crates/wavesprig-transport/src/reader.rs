@@ -218,6 +218,11 @@ impl StreamReader {
         self.ring_frames as usize * self.format.channels()
     }
 
+    /// 下一块预期的流内帧位置；附着时由读取起点确定，套圈时推进到重同步位置。
+    pub fn next_frame(&self) -> u64 {
+        self.next_frame
+    }
+
     fn shared(&self) -> &Slot {
         self.mapped.hub().slot(self.key.slot)
     }
@@ -241,6 +246,16 @@ impl StreamReader {
     fn seek(&mut self, start: Start) -> bool {
         let slot = self.shared();
         for _ in 0..ATTEMPTS {
+            let rejected_frame =
+                if start == Start::Latest && slot.cursor.rejected_state.load() == self.state {
+                    let frame = slot.cursor.rejected_frame.load();
+                    // 先取得拒写进度再读 commit：其 Release 使此前的成功提交可见，
+                    // 避免帧锚点越过仍将读取的块。后续成功提交的描述末端会覆盖旧进度。
+                    fence(Ordering::Acquire);
+                    frame
+                } else {
+                    0
+                };
             let commit = slot.cursor.block_commit.load();
             let reserve = slot.cursor.block_reserve.load();
             let ring_reserve = slot.cursor.ring_reserve.load();
@@ -269,7 +284,7 @@ impl StreamReader {
             }
             if reserve <= probe.saturating_add(BLOCKS) {
                 self.next_block = target;
-                self.next_frame = frame;
+                self.next_frame = frame.max(rejected_frame);
                 return true;
             }
         }

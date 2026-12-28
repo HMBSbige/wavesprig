@@ -26,6 +26,16 @@ impl HeapMemory {
         let hub = Box::default();
         Self(hub)
     }
+
+    /// 模拟写者登记宿主时退出，留下奇数序号。
+    pub fn interrupt_registration(&self) {
+        let seq = &self.0.metadata.header.host.seq;
+        seq.store(
+            crate::memory::Write::of(self),
+            seq.load() | 1,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
 }
 
 impl Default for HeapMemory {

@@ -174,6 +174,10 @@ pub(crate) struct Cursor {
     pub block_reserve: Word64,
     pub block_commit: Word64,
     pub ring_reserve: Word64,
+    /// 最近拒写后的帧末端，只在拒写时以 Release 发布；成功块仍由描述环定位。
+    pub rejected_frame: Word64,
+    /// 占槽时登记的 State::key；旧写者复用槽时不会更新，读者须忽略不匹配的进度。
+    pub rejected_state: Word64,
 }
 
 #[repr(C)]
@@ -279,6 +283,12 @@ const _: () = {
     assert!(offset_of!(Control, ring_frames) == 36);
     assert!(offset_of!(Control, last_active) == 40);
     assert!(offset_of!(Control, dropped_blocks) == 48);
+    assert!(offset_of!(Cursor, block_reserve) == 0);
+    assert!(offset_of!(Cursor, block_commit) == 8);
+    assert!(offset_of!(Cursor, ring_reserve) == 16);
+    // 拒写进度只占用旧版全零初始化的游标填充，不改变缓存行及后续描述环的布局。
+    assert!(offset_of!(Cursor, rejected_frame) == 24);
+    assert!(offset_of!(Cursor, rejected_state) == 32);
     assert!(offset_of!(Descriptor, frames_flags) == 32);
 
     assert!(offset_of!(Slot, cursor) == 64);
