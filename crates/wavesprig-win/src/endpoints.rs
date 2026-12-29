@@ -1,6 +1,6 @@
 //! 进程保持 MTA，未初始化 COM 的线程也能访问播放端点。
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, PoisonError};
 
 use wavesprig_core::{ChannelMask, EndpointId, EndpointState, StreamFormat};
 use windows::Win32::Devices::FunctionDiscovery::{
@@ -24,8 +24,13 @@ use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::core::{HSTRING, PCWSTR, create_instance, implement};
 
 fn ensure_mta() -> windows::core::Result<()> {
-    static MTA: OnceLock<windows::core::Result<()>> = OnceLock::new();
-    MTA.get_or_init(windows::core::init_mta).clone()
+    static READY: Mutex<bool> = Mutex::new(false);
+    let mut ready = READY.lock().unwrap_or_else(PoisonError::into_inner);
+    if !*ready {
+        windows::core::init_mta()?;
+        *ready = true;
+    }
+    Ok(())
 }
 
 fn endpoint_state(state: DEVICE_STATE) -> Option<EndpointState> {

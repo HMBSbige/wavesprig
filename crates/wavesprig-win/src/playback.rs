@@ -21,10 +21,14 @@ use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FO
 use windows::Win32::Storage::EnhancedStorage::PKEY_Devices_AudioDevice_RawProcessingSupported;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree, STGM_READ};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
-use windows::core::{HSTRING, h};
+use windows::core::{GUID, HSTRING, h};
 
 use crate::endpoints::Endpoints;
 use crate::mmcss::Mmcss;
+
+/// RAW 试听独占的会话及分组标记，供其他进程中的扫描器识别。
+pub(super) const RAW_PREVIEW_SESSION: GUID =
+    GUID::from_u128(0x64f6eb3f_6598_4698_8bfd_f2bf8883170c);
 
 // 100 ns 为单位。
 const BUFFER_HNS: i64 = 200_000;
@@ -298,7 +302,7 @@ impl Device {
                         BUFFER_HNS,
                         0,
                         mix,
-                        None,
+                        Some(&RAW_PREVIEW_SESSION),
                     )
                     .map(|()| format)
                     .map_err(PlayerError::from_raw_request),
@@ -311,9 +315,10 @@ impl Device {
         // SAFETY: 客户端已初始化；事件在客户端释放前一直有效（同属本结构体，字段按声明顺序释放）。
         let (render, buffer) = unsafe {
             client.SetEventHandle(HANDLE(event.as_raw_handle()))?;
-            if let Ok(session) = client.GetService::<IAudioSessionControl>() {
-                _ = session.SetDisplayName(name, std::ptr::null());
-            }
+            let session: IAudioSessionControl = client.GetService()?;
+            // 标记失败时不能启动，否则扫描器会把绕过分流点的试听当作候选来源。
+            session.SetGroupingParam(&RAW_PREVIEW_SESSION, std::ptr::null())?;
+            _ = session.SetDisplayName(name, std::ptr::null());
             let render: IAudioRenderClient = client.GetService()?;
             let buffer = client.GetBufferSize()?;
             // 先以静音填满缓冲区再启动，避免启动瞬间欠载。

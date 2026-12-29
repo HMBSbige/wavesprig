@@ -240,6 +240,7 @@ impl<K: Copy + Eq + Hash> Identifier<K> {
     pub fn gap(&mut self, key: K) {
         if let Some(stream) = self.streams.get_mut(&key) {
             stream.track.gap();
+            stream.run = None;
         }
     }
 

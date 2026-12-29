@@ -69,10 +69,7 @@ fn sounding_stream_keeps_only_apps_active_in_any_of_three_snapshots() {
     play(&mut id, 1, 1600, 1690, 0.5);
     assert_eq!(candidates(&id, 1), Candidates::Any);
     play(&mut id, 1, 1690, 1710, 0.5);
-    assert_eq!(
-        candidates(&id, 1),
-        among(&[a.clone(), b.clone(), d.clone()], false)
-    );
+    assert_eq!(candidates(&id, 1), among(&[a.clone(), b.clone(), d], false));
     id.snapshot(&snapshot(1900, 1901, only_a()));
     play(&mut id, 1, 1710, 2010, 0.5);
     assert_eq!(candidates(&id, 1), among(&[a.clone(), b], false));
@@ -131,6 +128,7 @@ fn active_exclusion_needs_continuous_sound_around_every_snapshot() {
         SilentFlag,
         BelowThreshold,
         Missed,
+        ReportedGap,
     }
 
     let sessions = || {
@@ -146,6 +144,7 @@ fn active_exclusion_needs_continuous_sound_around_every_snapshot() {
         (0, 800, 1800, Some((1050, Interruption::SilentFlag))),
         (0, 800, 1800, Some((950, Interruption::BelowThreshold))),
         (0, 800, 1800, Some((1040, Interruption::Missed))),
+        (0, 800, 1800, Some((1340, Interruption::ReportedGap))),
     ] {
         let mut id = Identifier::new(FREQUENCY);
         id.stream_opened(1, ms(opened));
@@ -157,6 +156,11 @@ fn active_exclusion_needs_continuous_sound_around_every_snapshot() {
                 Some((_, Interruption::SilentFlag)) => None,
                 Some((_, Interruption::BelowThreshold)) => Some(1e-6),
                 Some((_, Interruption::Missed)) => continue,
+                Some((_, Interruption::ReportedGap)) => {
+                    // 回调时间仍可能连续，明确报告的丢块不能当作抖动。
+                    id.gap(1);
+                    Some(0.5)
+                }
                 None => Some(0.5),
             };
             id.block(1, ms(at), ms(10), at * 48, peak);

@@ -28,9 +28,7 @@ use windows::Win32::System::RemoteDesktop::{
 use windows::core::{BOOL, GUID, HRESULT, Interface, Owned, PCWSTR, Ref, implement};
 
 use crate::Endpoints;
-
-/// 仅当应用只播放 RAW 试听时，才能排除它的会话：RAW 不经过分流点。
-const OWN_EXE: &str = "wavesprig.exe";
+use crate::playback::RAW_PREVIEW_SESSION;
 
 const OTHER_USERS_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -49,14 +47,17 @@ enum Origin {
 }
 
 /// 系统提示音也可能返回多进程成功码；仅 S_OK 且非零的 PID 可用。
-fn origin(system_sounds: HRESULT, process: HRESULT, pid: u32) -> Origin {
+fn origin(system_sounds: HRESULT, process: HRESULT, pid: u32) -> windows::core::Result<Origin> {
     if system_sounds == S_OK {
-        Origin::SystemSounds
-    } else if process == S_OK && pid != 0 {
+        return Ok(Origin::SystemSounds);
+    }
+    // 查询失败时回滚本次枚举，不把临时错误缓存为该会话的永久来源。
+    process.ok()?;
+    Ok(if process == S_OK && pid != 0 {
         Origin::Process(pid)
     } else {
         Origin::Unknown
-    }
+    })
 }
 
 /// 未知的状态值按活动处理：活动会话不会被排除，这是最保守的解读。
@@ -70,8 +71,10 @@ fn session_state(state: AudioSessionState) -> SessionState {
     }
 }
 
-fn is_own(app: &App) -> bool {
-    matches!(app, App::Process(name) if name.as_str().eq_ignore_ascii_case(OWN_EXE))
+/// 只排除带专属标记的 RAW 试听；读取失败不能作为排除证据。
+fn is_preview(control: &IAudioSessionControl) -> bool {
+    // SAFETY: 会话控制接口有效，只读查询。
+    unsafe { control.GetGroupingParam() }.is_ok_and(|group| group == RAW_PREVIEW_SESSION)
 }
 
 fn exe_name(raw: &[u16]) -> Option<AppName> {
@@ -151,6 +154,10 @@ impl Meter {
 }
 
 impl Tracked {
+    fn is_preview(&self) -> bool {
+        self.watch.as_ref().is_some_and(|w| is_preview(&w.control))
+    }
+
     fn update_meter(&mut self, control: &IAudioSessionControl2, state: SessionState) {
         if state == SessionState::Expired {
             self.meter = None;
@@ -167,7 +174,7 @@ impl Tracked {
 
 /// 注销会等待回调，持锁期间禁止调用 COM；晚到的回调通过 Arc 保持收件箱有效。
 struct Inbox {
-    created: AtomicBool,
+    rescan: AtomicBool,
     activated: Mutex<Vec<SessionActivated>>,
     wake: Box<dyn Fn() + Send + Sync>,
 }
@@ -179,7 +186,7 @@ struct CreatedSink {
 
 impl IAudioSessionNotification_Impl for CreatedSink_Impl {
     fn OnSessionCreated(&self, _: Ref<IAudioSessionControl>) -> windows::core::Result<()> {
-        self.inbox.created.store(true, Ordering::Release);
+        self.inbox.rescan.store(true, Ordering::Release);
         (self.inbox.wake)();
         Ok(())
     }
@@ -215,6 +222,8 @@ impl IAudioSessionEvents_Impl for StateSink_Impl {
     }
 
     fn OnGroupingParamChanged(&self, _: *const GUID, _: *const GUID) -> windows::core::Result<()> {
+        self.inbox.rescan.store(true, Ordering::Release);
+        (self.inbox.wake)();
         Ok(())
     }
 
@@ -239,13 +248,15 @@ impl IAudioSessionEvents_Impl for StateSink_Impl {
 
 struct Watch {
     control: IAudioSessionControl2,
-    sink: IAudioSessionEvents,
+    sink: Option<IAudioSessionEvents>,
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        // SAFETY: 注销本对象注册的同一回调，不在回调中。失败（服务已停止等）时无从补救。
-        _ = unsafe { self.control.UnregisterAudioSessionNotification(&self.sink) };
+        if let Some(sink) = &self.sink {
+            // SAFETY: 注销本对象注册的同一回调，不在回调中。
+            _ = unsafe { self.control.UnregisterAudioSessionNotification(sink) };
+        }
     }
 }
 
@@ -261,7 +272,7 @@ impl Notifications {
         wake: Box<dyn Fn() + Send + Sync>,
     ) -> Option<Self> {
         let inbox = Arc::new(Inbox {
-            created: AtomicBool::new(false),
+            rescan: AtomicBool::new(false),
             activated: Mutex::default(),
             wake,
         });
@@ -281,7 +292,7 @@ impl Notifications {
         })
     }
 
-    fn watch(&self, control: &IAudioSessionControl2, id: SessionId) -> Option<Watch> {
+    fn watch(&self, control: &IAudioSessionControl2, id: SessionId) -> Option<IAudioSessionEvents> {
         let sink: IAudioSessionEvents = StateSink {
             id,
             inbox: Arc::clone(&self.inbox),
@@ -289,10 +300,7 @@ impl Notifications {
         .into();
         // SAFETY: 会话控制接口有效；回调对象由 Watch 持有，释放时注销。
         unsafe { control.RegisterAudioSessionNotification(&sink) }.ok()?;
-        Some(Watch {
-            control: control.clone(),
-            sink,
-        })
+        Some(sink)
     }
 }
 
@@ -337,15 +345,26 @@ impl SessionScanner {
         let started = qpc_now();
         self.tracker.begin();
         let mut activated = Vec::new();
-        let mut sessions = self
-            .enumerate(&mut activated)
-            .inspect_err(|_| self.tracker.rollback())?;
+        let result = self.enumerate(&mut activated);
+        // 注册回调或查询进程名期间可能补上标记。先注销，再排除已经投递的事件。
+        let excluded: Vec<_> = self
+            .tracker
+            .entries
+            .extract_if(|_, e| e.is_preview())
+            .map(|(_, e)| e.id)
+            .collect();
+        if !excluded.is_empty() {
+            self.collect_activations();
+            self.activated.retain(|event| !excluded.contains(&event.id));
+        }
+        let mut sessions = result.inspect_err(|_| self.tracker.rollback())?;
+        sessions.retain(|session| !excluded.contains(&session.id));
+        activated.retain(|event| !excluded.contains(&event.id));
         self.tracker.commit();
         if self.listed {
             self.activated.append(&mut activated);
         }
         self.listed = true;
-        sessions.retain(|s| !s.app.as_ref().is_some_and(is_own));
         self.refresh_others();
         if let Some(id) = self.others {
             sessions.push(Session {
@@ -361,20 +380,29 @@ impl SessionScanner {
         })
     }
 
-    /// 返回 true 时应尽快扫描，给新会话注册状态通知。
+    /// 返回 true 时应尽快扫描，处理新会话及分组变化。
     pub fn take_notifications(&mut self, activated: &mut Vec<SessionActivated>) -> bool {
-        activated.append(&mut self.activated);
-        let Some(notifications) = &self.notifications else {
-            return false;
-        };
-        let inbox = &notifications.inbox;
-        activated.append(
-            &mut inbox
-                .activated
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
+        self.collect_activations();
+        activated.extend(
+            self.activated
+                .drain(..)
+                .filter(|event| !self.tracker.get(event.id).is_some_and(Tracked::is_preview)),
         );
-        inbox.created.swap(false, Ordering::AcqRel)
+        self.notifications
+            .as_ref()
+            .is_some_and(|n| n.inbox.rescan.swap(false, Ordering::AcqRel))
+    }
+
+    fn collect_activations(&mut self) {
+        if let Some(n) = &self.notifications {
+            self.activated.append(
+                &mut n
+                    .inbox
+                    .activated
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+        }
     }
 
     fn refresh_others(&mut self) {
@@ -409,6 +437,9 @@ impl SessionScanner {
             let control: IAudioSessionControl2 = unsafe { enumerator.GetSession(i)? }.cast()?;
             // SAFETY: GetSessionInstanceIdentifier 转交 COM 分配的实例 ID。
             let key = unsafe { crate::take_com_string(control.GetSessionInstanceIdentifier()?)? };
+            if !self.tracker.entries.contains_key(&key) && is_preview(&control) {
+                continue;
+            }
             let entry = self.tracker.visit(key);
             let mut session = Session {
                 id: entry.id,
@@ -416,7 +447,7 @@ impl SessionScanner {
                 state: SessionState::Inactive,
             };
             if entry.fresh {
-                fresh.push((sessions.len(), process_origin(&control), control));
+                fresh.push((sessions.len(), process_origin(&control)?, control));
             } else {
                 // SAFETY: 会话控制接口有效，只读查询。
                 session.state = session_state(unsafe { control.GetState()? });
@@ -444,15 +475,16 @@ impl SessionScanner {
             };
             let session = sessions.get_mut(index).ok_or(E_UNEXPECTED)?;
             let id = session.id;
-            let own = app.as_ref().is_some_and(is_own);
-            let watch = self
-                .notifications
-                .as_ref()
-                .filter(|_| !own)
-                .and_then(|n| n.watch(&control, id));
+            let watch = Watch {
+                sink: self
+                    .notifications
+                    .as_ref()
+                    .and_then(|n| n.watch(&control, id)),
+                control,
+            };
             // SAFETY: 会话控制接口有效，只读查询。
-            let state = session_state(unsafe { control.GetState()? });
-            if state == SessionState::Active && !own {
+            let state = session_state(unsafe { watch.control.GetState()? });
+            if state == SessionState::Active {
                 activated.push(SessionActivated { id, at: qpc_now() });
             }
             // 取名后再查状态，过期会话的 PID 可能已复用。
@@ -461,8 +493,8 @@ impl SessionScanner {
             }
             if let Some(known) = self.tracker.entries.values_mut().find(|e| e.id == id) {
                 known.app.clone_from(&app);
-                known.watch = watch;
-                known.update_meter(&control, state);
+                known.update_meter(&watch.control, state);
+                known.watch = Some(watch);
             }
             *session = Session { id, app, state };
         }
@@ -471,9 +503,14 @@ impl SessionScanner {
 
     /// 静音或音量为零时峰值不能反映流的起伏，按缺测处理。
     pub fn level(&self, id: SessionId) -> windows::core::Result<Option<f32>> {
-        match self.tracker.get(id).and_then(|k| k.meter.as_ref()) {
+        let Some(entry) = self.tracker.get(id) else {
+            return Ok(None);
+        };
+        match entry.meter.as_ref() {
             // SAFETY: 接口有效，只读查询。
-            Some(meter) if meter.audible => unsafe { meter.peak.GetPeakValue().map(Some) },
+            Some(meter) if meter.audible && !entry.is_preview() => unsafe {
+                meter.peak.GetPeakValue().map(Some)
+            },
             _ => Ok(None),
         }
     }
@@ -528,7 +565,7 @@ fn others_logged_on(
 }
 
 /// 安全封装把 `S_OK` 与多进程码都变成 `Ok`，所以经 vtable 取原始 HRESULT。
-fn process_origin(control: &IAudioSessionControl2) -> Origin {
+fn process_origin(control: &IAudioSessionControl2) -> windows::core::Result<Origin> {
     let mut pid = 0;
     // SAFETY: 接口有效；按 IAudioSessionControl2 的 vtable 布局调用，输出指针有效。
     let (system_sounds, process) = unsafe {
@@ -581,19 +618,20 @@ mod tests {
     const AUDCLNT_S_NO_SINGLE_PROCESS: HRESULT = HRESULT(0x0889_000d);
 
     #[test]
-    fn origin_checks_system_sounds_before_process() {
+    fn origin_distinguishes_shared_sessions_from_failed_queries() {
+        assert_eq!(origin(S_OK, E_FAIL, 0).unwrap(), Origin::SystemSounds);
         assert_eq!(
-            origin(S_OK, AUDCLNT_S_NO_SINGLE_PROCESS, 0),
+            origin(S_OK, AUDCLNT_S_NO_SINGLE_PROCESS, 0).unwrap(),
             Origin::SystemSounds
         );
-        assert_eq!(origin(S_FALSE, S_OK, 1234), Origin::Process(1234));
+        assert_eq!(origin(S_FALSE, S_OK, 1234).unwrap(), Origin::Process(1234));
         assert_eq!(
-            origin(S_FALSE, AUDCLNT_S_NO_SINGLE_PROCESS, 1234),
+            origin(S_FALSE, AUDCLNT_S_NO_SINGLE_PROCESS, 1234).unwrap(),
             Origin::Unknown
         );
-        assert_eq!(origin(S_FALSE, S_OK, 0), Origin::Unknown);
-        assert_eq!(origin(E_FAIL, E_FAIL, 0), Origin::Unknown);
-        assert_eq!(origin(E_FAIL, S_OK, 7), Origin::Process(7));
+        assert_eq!(origin(S_FALSE, S_OK, 0).unwrap(), Origin::Unknown);
+        assert_eq!(origin(S_FALSE, E_FAIL, 0).unwrap_err().code(), E_FAIL);
+        assert_eq!(origin(E_FAIL, S_OK, 7).unwrap(), Origin::Process(7));
     }
 
     #[test]
@@ -624,15 +662,6 @@ mod tests {
         assert!(!others(&[(2, WTSActive, false)]));
         assert!(others(&[(1, WTSActive, true), (2, WTSDisconnected, true)]));
         assert!(others(&[(3, WTSActive, true)]));
-    }
-
-    #[test]
-    fn own_sessions_are_recognized_by_exe_name() {
-        let process = |name: &str| App::Process(AppName::new(name).unwrap());
-        assert!(is_own(&process("WaveSprig.exe")));
-        assert!(!is_own(&process("wavesprig-obs.exe")));
-        assert!(!is_own(&process("obs64.exe")));
-        assert!(!is_own(&App::SystemSounds));
     }
 
     #[test]
