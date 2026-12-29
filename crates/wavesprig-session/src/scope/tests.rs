@@ -1,7 +1,4 @@
 use std::cell::Cell;
-use std::env;
-use std::io::{BufRead, BufReader};
-use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use wavesprig_core::{ProcessIdentity, Qpc, QpcFrequency, StreamFormat};
@@ -221,9 +218,9 @@ fn only_streams_that_have_sounded_are_undecided() {
 
 #[test]
 fn changing_the_scope_never_applies_an_older_observation() {
-    let endpoint = random_endpoint();
-    let world = Arc::new(World::default());
-    let observer = world.registry(None).acquire(endpoint);
+    let world = World::new();
+    let endpoint = world.device.id();
+    let observer = world.registry().acquire(endpoint);
     let host = Host::start(endpoint);
     let key = host.open(0);
     wait_until("观察到流", 3 * SECOND, || {
@@ -264,11 +261,9 @@ fn changing_the_scope_never_applies_an_older_observation() {
 
 #[test]
 fn include_mode_never_outputs_undecided_streams() {
-    let endpoint = random_endpoint();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("streams.json");
-    let world = Arc::new(World::default());
-    let registry = world.registry(Some(path.clone()));
+    let world = World::new();
+    let endpoint = world.device.id();
+    let registry = world.registry();
     world.set(&[(1, Some("a.exe"), Inactive), (2, Some("b.exe"), Active)]);
     let host = Host::start(endpoint);
     let s0 = host.open(0);
@@ -328,33 +323,8 @@ fn include_mode_never_outputs_undecided_streams() {
         recorder.session.selection(),
         Selection::Streams([s0].into())
     );
-    let assert_saved = |stream, app| {
-        let saved = wavesprig_settings::Confirmations::load(&path).unwrap();
-        assert_eq!(
-            saved.streams,
-            [wavesprig_settings::Confirmation {
-                endpoint,
-                stream,
-                app
-            }]
-        );
-    };
-    let corrected = std::thread::scope(|scope| {
-        let held = std::fs::File::create(path.with_added_extension("lock")).unwrap();
-        held.try_lock().unwrap();
-        let confirm = scope.spawn(|| {
-            let corrected = Instant::now();
-            observer.confirm(s0, Some(app("b.exe"))).unwrap();
-            corrected
-        });
-        wait_until("写锁释放前本地移出流 0", SECOND / 2, || {
-            (recorder.session.selection() == Selection::Streams(BTreeSet::new())).then_some(())
-        });
-        assert!(!confirm.is_finished(), "同步确认应等待持久化");
-        drop(held);
-        confirm.join().unwrap()
-    });
-    assert_saved(s0, app("b.exe"));
+    let corrected = Instant::now();
+    observer.confirm(s0, Some(app("b.exe"))).unwrap();
     std::thread::sleep(SECOND / 2);
     let removal = recorder
         .last_of_channel(0, corrected)
@@ -371,7 +341,6 @@ fn include_mode_never_outputs_undecided_streams() {
     observer.confirm(s1, Some(app("a.exe"))).unwrap();
     let at = Instant::now();
     recorder.wait_for_channel_after(1, at, 2 * SECOND);
-    assert_saved(s1, app("a.exe"));
     assert!(matches!(
         observer.confirm(stream_key(9), Some(app("a.exe"))),
         Err(crate::ConfirmError::NoStream(_))
@@ -380,9 +349,9 @@ fn include_mode_never_outputs_undecided_streams() {
 
 #[test]
 fn status_is_pending_until_it_reflects_the_new_scope() {
-    let endpoint = random_endpoint();
-    let world = Arc::new(World::default());
-    let registry = world.registry(None);
+    let world = World::new();
+    let endpoint = world.device.id();
+    let registry = world.registry();
     let host = Host::start(endpoint);
     host.play(0);
     let recorder = Recorder::start(&registry, endpoint, CaptureScope::default());
@@ -441,9 +410,9 @@ fn status_is_pending_until_it_reflects_the_new_scope() {
 
 #[test]
 fn exclude_and_per_stream_modes_do_not_carry_over_to_new_streams() {
-    let endpoint = random_endpoint();
-    let world = Arc::new(World::default());
-    let registry = world.registry(None);
+    let world = World::new();
+    let endpoint = world.device.id();
+    let registry = world.registry();
     world.set(&[(1, Some("a.exe"), Active), (2, Some("b.exe"), Inactive)]);
     let host = Host::start(endpoint);
     let s0 = host.play(0);
@@ -493,9 +462,9 @@ fn exclude_and_per_stream_modes_do_not_carry_over_to_new_streams() {
 
 #[test]
 fn sessions_share_one_observer() {
-    let endpoint = random_endpoint();
-    let world = Arc::new(World::default());
-    let registry = world.registry(None);
+    let world = World::new();
+    let endpoint = world.device.id();
+    let registry = world.registry();
     world.set(&[(1, Some("a.exe"), Active), (2, Some("b.exe"), Active)]);
     let host = Host::start(endpoint);
     host.play(0);
@@ -529,9 +498,9 @@ fn sessions_share_one_observer() {
 
 #[test]
 fn identification_failures_never_widen_the_scope() {
-    let endpoint = random_endpoint();
-    let world = Arc::new(World::default());
-    let registry = world.registry(None);
+    let world = World::new();
+    let endpoint = world.device.id();
+    let registry = world.registry();
     world.set(&[(1, Some("a.exe"), Active), (2, Some("b.exe"), Inactive)]);
     let host = Host::start(endpoint);
     host.play(0);
@@ -588,76 +557,15 @@ fn identification_failures_never_widen_the_scope() {
     );
 }
 
-const CHILD: &str = "WAVESPRIG_SCOPE_HOST";
-
-struct ChildHost {
-    child: Child,
-    _stdout: BufReader<ChildStdout>,
-    key: StreamKey,
-}
-
-impl ChildHost {
-    fn start(endpoint: EndpointId, seconds: u32) -> Self {
-        let mut child = Command::new(env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "scope::tests::child_host",
-                "--ignored",
-                "--nocapture",
-            ])
-            .args(["--test-threads", "1"])
-            .env(CHILD, format!("{endpoint} {seconds}"))
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let key = (&mut stdout)
-            .lines()
-            .map_while(Result::ok)
-            .find_map(|line| line.split_once("HOST ")?.1.parse().ok())
-            .expect("子进程宿主没有启动");
-        Self {
-            child,
-            _stdout: stdout,
-            key,
-        }
-    }
-
-    fn wait(mut self) {
-        assert!(self.child.wait().unwrap().success());
-    }
-}
-
-impl Drop for ChildHost {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-#[test]
-#[ignore = "子进程宿主入口，由其他测试启动"]
-fn child_host() {
-    let Ok(task) = env::var(CHILD) else {
-        return;
-    };
-    let (endpoint, seconds) = task.split_once(' ').unwrap();
-    let host = Host::start(endpoint.parse().unwrap());
-    println!("HOST {}", host.play(0));
-    std::thread::sleep(Duration::from_secs(seconds.parse().unwrap()));
-}
-
 #[test]
 fn hub_rebuild_starts_identification_afresh() {
-    let endpoint = random_endpoint();
-    let dir = tempfile::tempdir().unwrap();
-    let world = Arc::new(World::default());
-    let registry = world.registry(Some(dir.path().join("streams.json")));
+    let world = World::new();
+    let endpoint = world.device.id();
+    let registry = world.registry();
     world.set(&[(1, Some("a.exe"), Active), (2, Some("b.exe"), Active)]);
     let recorder = Recorder::start(&registry, endpoint, rule(CaptureMode::Include, &["a.exe"]));
     let observer = registry.acquire(endpoint);
-    let first = ChildHost::start(endpoint, 3);
-    let key = first.key;
+    let (first, key) = ChildHost::start(endpoint, 3);
     wait_until("观察到流", 3 * SECOND, || {
         observer.snapshot().stream(key).map(drop)
     });
@@ -671,8 +579,7 @@ fn hub_rebuild_starts_identification_afresh() {
             && matches!(engine.hub, HubState::WaitingForHub { .. }))
         .then_some(())
     });
-    let second_host = ChildHost::start(endpoint, 30);
-    let second = second_host.key;
+    let (_host, second) = ChildHost::start(endpoint, 30);
     assert_ne!(second, key);
     let restarted = Instant::now();
     wait_until("观察到新流", 3 * SECOND, || {

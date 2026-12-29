@@ -1,20 +1,17 @@
 #![forbid(unsafe_code)]
 
-//! 每端点分流设置与流来源确认的持久化。
+//! 每端点分流设置的持久化。
 
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use wavesprig_core::{EndpointId, OutputLayout};
 
 mod file;
-mod streams;
 
-use file::Document;
 pub use file::{SettingsError, Watcher, write_atomic};
-pub use streams::{Confirmation, ConfirmationError, Confirmations, Present};
 
 pub const FOLD_GAIN_DB_RANGE: RangeInclusive<f32> = -60.0..=12.0;
 /// LFE 默认不并入（`lfe_gain_db` 为 `None`），开启并入时的初值。
@@ -24,12 +21,12 @@ pub const CEILING_DB_RANGE: RangeInclusive<f32> = -24.0..=0.0;
 pub const LATENCY_MS_RANGE: RangeInclusive<u32> = 10..=500;
 
 pub fn default_path() -> Option<PathBuf> {
-    data_dir().map(|dir| dir.join("settings.json"))
-}
-
-fn data_dir() -> Option<PathBuf> {
     let appdata = std::env::var_os("APPDATA").filter(|v| !v.is_empty())?;
-    Some(PathBuf::from(appdata).join("WaveSprig"))
+    Some(
+        PathBuf::from(appdata)
+            .join("WaveSprig")
+            .join("settings.json"),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -121,24 +118,8 @@ impl RouteSettings {
     }
 }
 
-impl Document for Settings {
-    const VERSION: u32 = 1;
-
-    fn normalize(&mut self) {
-        self.endpoints
-            .values_mut()
-            .for_each(RouteSettings::normalize);
-    }
-}
-
 impl Settings {
-    pub fn load(path: &Path) -> Result<Self, SettingsError> {
-        Self::load_from(path)
-    }
-
-    pub fn save(&self, path: &Path) -> Result<(), SettingsError> {
-        self.save_to(path).map(drop)
-    }
+    const VERSION: u32 = 1;
 
     pub fn route(&self, endpoint: EndpointId) -> RouteSettings {
         self.endpoints.get(&endpoint).copied().unwrap_or_default()
@@ -237,22 +218,34 @@ mod tests {
             ));
             assert_eq!(fs::read_to_string(&path).unwrap(), data);
         }
-        fs::write(&path, br#"{ "version": 99, "endpoints": [] }"#).unwrap();
-        assert!(matches!(
-            Settings::load(&path),
-            Err(SettingsError::UnsupportedVersion {
-                found,
-                supported: 1,
-                ..
-            }) if found == 99
-        ));
+    }
+
+    #[test]
+    fn unknown_versions_are_not_mistaken_for_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for data in [
+            serde_json::json!({}),
+            serde_json::json!({ "version": "1" }),
+            serde_json::json!({ "version": 99, "endpoints": [] }),
+        ] {
+            fs::write(&path, data.to_string()).unwrap();
+            assert!(matches!(
+                Settings::load(&path),
+                Err(SettingsError::UnsupportedVersion {
+                    found,
+                    supported: 1,
+                    ..
+                }) if found == data["version"]
+            ));
+        }
     }
 
     #[test]
     fn watcher_reports_changes_only() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested/settings.json");
-        let mut watcher = Watcher::<Settings>::load(&path).0;
+        let mut watcher = Watcher::load(&path).0;
         assert!(watcher.poll().is_none());
         let mut settings = Settings::default();
         settings.endpoints.insert(ID, RouteSettings::default());

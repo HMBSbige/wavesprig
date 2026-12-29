@@ -12,7 +12,7 @@ use wavesprig_win::io_error;
 use crate::model::{RouteEdit, SettingsProblem, SettingsView};
 
 pub(crate) struct SettingsModel {
-    watcher: Watcher<Settings>,
+    watcher: Watcher,
     // 最近成功读取或写入的磁盘基准，冲突时也必须更新。
     saved: Settings,
     current: Settings,
@@ -41,7 +41,7 @@ impl RouteEdit {
 
 impl SettingsModel {
     pub(crate) fn load(path: impl Into<PathBuf>) -> Self {
-        let (watcher, loaded) = Watcher::<Settings>::load(path);
+        let (watcher, loaded) = Watcher::load(path);
         let mut model = Self {
             saved: Settings::default(),
             current: Settings::default(),

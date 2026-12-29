@@ -26,6 +26,7 @@ wavesprig-win.workspace = true
 tempfile.workspace = true
 wavesprig-i18n = { workspace = true, features = ["testing"] }
 wavesprig-transport.workspace = true
+wavesprig-win = { workspace = true, features = ["testing"] }
 
 [dev-dependencies.windows]
 workspace = true

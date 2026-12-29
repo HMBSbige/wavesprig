@@ -566,7 +566,7 @@ impl Messages {
     pub fn confirm_error(&self, error: &ConfirmError) -> String {
         match error {
             ConfirmError::NoStream(_) => fl!(self.loader, "confirm-unavailable"),
-            ConfirmError::Save(e) => fl!(self.loader, "confirm-not-saved", error = e.as_str()),
+            ConfirmError::Share(e) => fl!(self.loader, "confirm-not-shared", error = e.as_str()),
         }
     }
 

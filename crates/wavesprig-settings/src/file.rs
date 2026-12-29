@@ -1,9 +1,7 @@
 use std::fs;
 use std::io::{self, Write};
-use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
 use tempfile::NamedTempFile;
 
 use crate::Settings;
@@ -25,16 +23,10 @@ pub enum SettingsError {
     },
     #[error("write {}: {}", path.display(), io_detail(source))]
     Write { path: PathBuf, source: io::Error },
-    #[error("lock {}: {}", path.display(), io_detail(source))]
-    Lock { path: PathBuf, source: io::Error },
 }
 
-pub trait Document: Default + Serialize + serde::de::DeserializeOwned {
-    const VERSION: u32;
-
-    fn normalize(&mut self) {}
-
-    fn load_from(path: &Path) -> Result<Self, SettingsError> {
+impl Settings {
+    pub fn load(path: &Path) -> Result<Self, SettingsError> {
         let data = read(path).map_err(|source| read_error(path, source))?;
         Self::decode(path, data.as_deref())
     }
@@ -57,9 +49,15 @@ pub trait Document: Default + Serialize + serde::de::DeserializeOwned {
                 supported: Self::VERSION,
             });
         }
-        let mut parsed: Self = serde_json::from_value(document).map_err(corrupt)?;
-        parsed.normalize();
-        Ok(parsed)
+        let mut settings: Self = serde_json::from_value(document).map_err(corrupt)?;
+        for route in settings.endpoints.values_mut() {
+            route.normalize();
+        }
+        Ok(settings)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), SettingsError> {
+        self.save_to(path).map(drop)
     }
 
     fn save_to(&self, path: &Path) -> Result<Vec<u8>, SettingsError> {
@@ -96,14 +94,9 @@ fn io_detail(error: &io::Error) -> String {
     }
 }
 
-pub(super) fn ensure_parent(path: &Path) -> io::Result<&Path> {
+pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     fs::create_dir_all(dir)?;
-    Ok(dir)
-}
-
-pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
-    let dir = ensure_parent(path)?;
     let mut temp = NamedTempFile::new_in(dir)?;
     temp.write_all(data)?;
     temp.as_file().sync_all()?;
@@ -113,19 +106,17 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 #[derive(Debug)]
-pub struct Watcher<T> {
+pub struct Watcher {
     path: PathBuf,
     content: Result<Option<Vec<u8>>, io::ErrorKind>,
-    document: PhantomData<T>,
 }
 
-impl<T: Document> Watcher<T> {
-    /// 监视基线和返回的文档始终来自同一次读取，包括读取失败的情况。
-    pub fn load(path: impl Into<PathBuf>) -> (Self, Result<T, SettingsError>) {
+impl Watcher {
+    /// 监视基线和返回的设置始终来自同一次读取，包括读取失败的情况。
+    pub fn load(path: impl Into<PathBuf>) -> (Self, Result<Settings, SettingsError>) {
         let mut watcher = Self {
             path: path.into(),
             content: Ok(None),
-            document: PhantomData,
         };
         let loaded = watcher.reload();
         (watcher, loaded)
@@ -135,12 +126,12 @@ impl<T: Document> Watcher<T> {
         &self.path
     }
 
-    pub fn reload(&mut self) -> Result<T, SettingsError> {
+    pub fn reload(&mut self) -> Result<Settings, SettingsError> {
         self.observe(read(&self.path))
     }
 
     /// 外部覆盖可以保留原时间戳和长度。比较小文件的原文，内容改变时才解析。
-    pub fn poll(&mut self) -> Option<Result<T, SettingsError>> {
+    pub fn poll(&mut self) -> Option<Result<Settings, SettingsError>> {
         let data = read(&self.path);
         if data.as_ref().map_err(io::Error::kind) == self.content.as_ref().map_err(|kind| *kind) {
             return None;
@@ -148,18 +139,16 @@ impl<T: Document> Watcher<T> {
         Some(self.observe(data))
     }
 
-    fn observe(&mut self, data: io::Result<Option<Vec<u8>>>) -> Result<T, SettingsError> {
+    fn observe(&mut self, data: io::Result<Option<Vec<u8>>>) -> Result<Settings, SettingsError> {
         let bytes = data.map_err(|error| {
             self.content = Err(error.kind());
             read_error(&self.path, error)
         })?;
-        let value = T::decode(&self.path, bytes.as_deref());
+        let value = Settings::decode(&self.path, bytes.as_deref());
         self.content = Ok(bytes);
         value
     }
-}
 
-impl Watcher<Settings> {
     pub fn save(&mut self, settings: &Settings) -> Result<(), SettingsError> {
         // 只接收本次写出的内容，不能吞掉随后发生的外部替换。
         self.content = Ok(Some(settings.save_to(&self.path)?));
@@ -178,7 +167,7 @@ mod tests {
     fn retries_locked_files_and_reports_recovery_even_when_content_is_unchanged() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        let (mut watcher, settings) = Watcher::<Settings>::load(&path);
+        let (mut watcher, settings) = Watcher::load(&path);
         let settings = settings.unwrap();
         watcher.save(&settings).unwrap();
         assert!(watcher.poll().is_none());

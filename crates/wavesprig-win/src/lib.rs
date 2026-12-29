@@ -7,6 +7,7 @@ compile_error!(
 
 mod apo;
 mod component;
+mod confirmations;
 mod dll;
 mod effects;
 mod endpoints;
@@ -26,6 +27,9 @@ mod trust;
 mod version;
 
 pub use apo::check_apo;
+pub use confirmations::StreamConfirmations;
+#[cfg(any(test, feature = "testing"))]
+pub use confirmations::testing::TestEndpoint;
 pub use dll::{dll_matches, replace_dll};
 pub use endpoints::{
     EndpointEvent, EndpointInfo, EndpointWatcher, Endpoints, PeakMeter, VolumeLevel, VolumeWatcher,

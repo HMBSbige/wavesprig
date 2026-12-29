@@ -57,6 +57,14 @@ impl<S: Source> RawCapture<S> {
         self.link.host()
     }
 
+    /// 读者断开也会收到 Ended。只有原槽已结束或被同一宿主的后续流复用，才能判定原流结束。
+    pub fn stream_ended(&self, key: StreamKey) -> bool {
+        self.link.source.stream(key.slot).is_some_and(|info| {
+            info.key == key && info.ended
+                || info.key.owner == key.owner && info.key.opened > key.opened
+        })
+    }
+
     /// 移出的流在下一次 [`Self::poll`] 时报告结束。
     pub fn set_selection(&mut self, selection: Selection) {
         for s in &mut self.streams {

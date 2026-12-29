@@ -1,8 +1,8 @@
 //! 每条模拟流只写入 7.1 的一个声道，可从输出直接判断哪些流被录入。
 
 use std::collections::HashSet;
-use std::hash::{BuildHasher, RandomState};
-use std::path::PathBuf;
+use std::env;
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -15,8 +15,9 @@ use wavesprig_identify::{
     CaptureMode, CaptureRule, SessionActivated, SessionId, SessionState, Snapshot,
 };
 use wavesprig_settings::{LimiterSettings, RouteSettings};
-use wavesprig_shm::{is_process_alive, open_writer, qpc_frequency, qpc_now};
+use wavesprig_shm::{is_process_alive, open_reader, open_writer, qpc_frequency, qpc_now};
 use wavesprig_transport::{BlockInfo, Samples, StreamWriter};
+use wavesprig_win::TestEndpoint;
 
 use crate::scope::CaptureScope;
 use crate::watch::{Registry, ScanError, SessionSource, Waker};
@@ -36,11 +37,6 @@ const POSITIONS: [ChannelMask; 8] = [
     ChannelMask::SIDE_LEFT,
     ChannelMask::SIDE_RIGHT,
 ];
-
-pub(crate) fn random_endpoint() -> EndpointId {
-    let state = RandomState::new();
-    EndpointId::from_u128(u128::from(state.hash_one(1)) << 64 | u128::from(state.hash_one(2)))
-}
 
 pub(crate) fn app(name: &str) -> App {
     App::Process(AppName::new(name).unwrap())
@@ -73,8 +69,8 @@ pub(crate) fn wait_until<T>(
 }
 
 // 和扫描器一样，首次枚举之后才出现且已活动的会话须补报活动通知。
-#[derive(Default)]
 pub(crate) struct World {
+    pub(crate) device: TestEndpoint,
     state: Mutex<WorldState>,
 }
 
@@ -94,27 +90,31 @@ struct WorldState {
 }
 
 impl World {
-    pub(crate) fn without_notifications() -> Self {
-        let world = Self::default();
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            device: TestEndpoint::random().unwrap(),
+            state: Mutex::default(),
+        })
+    }
+
+    pub(crate) fn without_notifications() -> Arc<Self> {
+        let world = Self::new();
         lock(&world.state).silent = true;
         world
     }
 
-    pub(crate) fn registry(self: &Arc<Self>, confirmations: Option<PathBuf>) -> Arc<Registry> {
+    pub(crate) fn registry(self: &Arc<Self>) -> Arc<Registry> {
         let world = Arc::clone(self);
-        Arc::new(Registry::new(
-            Arc::new(move |_, waker| {
-                let mut state = lock(&world.state);
-                state.connects += 1;
-                state.wakers.push(waker);
-                Ok(Box::new(Fake {
-                    world: Arc::clone(&world),
-                    listed: None,
-                    activated: Vec::new(),
-                }))
-            }),
-            confirmations,
-        ))
+        Arc::new(Registry::new(Arc::new(move |_, waker| {
+            let mut state = lock(&world.state);
+            state.connects += 1;
+            state.wakers.push(waker);
+            Ok(Box::new(Fake {
+                world: Arc::clone(&world),
+                listed: None,
+                activated: Vec::new(),
+            }))
+        })))
     }
 
     pub(crate) fn create(&self, id: u64, name: &str) {
@@ -247,6 +247,54 @@ enum HostCommand {
     Close(usize, mpsc::Sender<()>),
     Level(usize, f32),
     Stop,
+}
+
+const CHILD: &str = "WAVESPRIG_SCOPE_HOST";
+
+pub(crate) struct ChildHost(Child);
+
+impl ChildHost {
+    pub(crate) fn start(endpoint: EndpointId, seconds: u32) -> (Self, StreamKey) {
+        let child = Self(
+            Command::new(env::current_exe().unwrap())
+                .args(["--exact", "testing::child_host", "--ignored"])
+                .env(CHILD, format!("{endpoint} {seconds}"))
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let key = wait_until("子进程打开流", 5 * SECOND, || {
+            open_reader(endpoint)
+                .unwrap()?
+                .streams()
+                .find(|s| s.key.owner.pid == child.0.id() && !s.ended)
+                .map(|s| s.key)
+        });
+        (child, key)
+    }
+
+    pub(crate) fn wait(mut self) {
+        assert!(self.0.wait().unwrap().success());
+    }
+}
+
+impl Drop for ChildHost {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+#[ignore = "子进程宿主入口，由其他测试启动"]
+fn child_host() {
+    let Ok(task) = env::var(CHILD) else {
+        return;
+    };
+    let (endpoint, seconds) = task.split_once(' ').unwrap();
+    let host = Host::start(endpoint.parse().unwrap());
+    host.play(0);
+    thread::sleep(Duration::from_secs(seconds.parse().unwrap()));
 }
 
 pub(crate) struct Host {

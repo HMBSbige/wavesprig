@@ -84,7 +84,7 @@ pub(crate) fn run(
 enum SettingsState {
     Fixed(RouteSettings),
     File {
-        watcher: Watcher<Settings>,
+        watcher: Watcher,
         settings: Settings,
         next_poll: Instant,
     },
@@ -95,7 +95,7 @@ impl SettingsState {
         match source {
             SettingsSource::Fixed(route) => (Self::Fixed(route), None),
             SettingsSource::File(path) => {
-                let (watcher, loaded) = Watcher::<Settings>::load(path);
+                let (watcher, loaded) = Watcher::load(path);
                 let error = loaded.as_ref().err().map(ToString::to_string);
                 (
                     Self::File {

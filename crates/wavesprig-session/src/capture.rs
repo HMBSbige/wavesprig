@@ -64,7 +64,7 @@ fn run_loop(
     let mut posted = Posted::NOTHING;
     let mut next_publish = 0;
     loop {
-        if let Err(e) = timer.wait(PERIOD, &shared.stop) {
+        if let Err(e) = timer.wait(PERIOD, &shared.stop, None) {
             return StopReason::Timer(port_error("wait for the timer", &e).to_string());
         }
         if let Some(reason) = shared.stop_reason.get() {
@@ -148,7 +148,9 @@ pub fn endpoint_hub(endpoint: Option<EndpointId>) -> EndpointHub {
         Ok(None) => Err(SourceError::Missing),
         Err(e) => Err(SourceError::Failed(e.to_string())),
     };
-    HubSource::new(Box::new(open), |host| {
-        is_process_alive(host.pid, Some(host.created))
-    })
+    HubSource::new(Box::new(open), host_alive)
+}
+
+pub(crate) fn host_alive(host: ProcessIdentity) -> bool {
+    is_process_alive(host.pid, Some(host.created))
 }

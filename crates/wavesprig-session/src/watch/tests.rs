@@ -1,8 +1,9 @@
+use std::thread;
 use std::time::{Duration, Instant};
-use std::{fs, thread};
 
 use wavesprig_identify::Candidates;
 use wavesprig_identify::SessionState::{Active, Expired, Inactive};
+use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
 
 use super::*;
 use crate::testing::*;
@@ -13,8 +14,8 @@ fn observed(observer: &Observer, key: StreamKey) -> Option<ObservedStream> {
 
 #[test]
 fn observation_lists_streams_levels_and_apps() {
-    let endpoint = random_endpoint();
-    let world = Arc::new(World::default());
+    let world = World::new();
+    let endpoint = world.device.id();
     world.set(&[
         (1, Some("a.exe"), Active),
         (2, Some("b.exe"), Inactive),
@@ -22,7 +23,7 @@ fn observation_lists_streams_levels_and_apps() {
         (4, None, Active),
         (5, Some("b.exe"), Active),
     ]);
-    let observer = world.registry(None).acquire(endpoint);
+    let observer = world.registry().acquire(endpoint);
     let host = Host::start(endpoint);
     let (s0, s1) = (host.open(0), host.open(1));
     host.level(0, 0.5);
@@ -67,8 +68,8 @@ fn observation_lists_streams_levels_and_apps() {
 
 #[test]
 fn first_step_publishes_even_when_nothing_is_observed() {
-    let world = Arc::new(World::default());
-    let observer = world.registry(None).acquire(random_endpoint());
+    let world = World::new();
+    let observer = world.registry().acquire(world.device.id());
     let observation = wait_until("首份快照", SECOND, || {
         let observation = observer.snapshot();
         (observation.at != Qpc::default()).then_some(observation)
@@ -77,119 +78,201 @@ fn first_step_publishes_even_when_nothing_is_observed() {
     assert!(observation.apps.is_empty() && observation.errors.is_empty());
 }
 
-// 两个独立的注册表通过确认文件同步，模拟两个进程。
-#[test]
-fn confirmations_are_shared_through_the_file() {
-    use std::os::windows::fs::OpenOptionsExt;
+fn confirmed(observer: &Observer, key: StreamKey, wanted: Option<&str>) {
+    let wanted = wanted.map(app);
+    wait_until("手动确认", 2 * SECOND, || {
+        let stream = observed(observer, key)?;
+        (stream.attribution.user_confirmed() == wanted.as_ref()).then_some(())
+    });
+}
 
-    let endpoint = random_endpoint();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("streams.json");
-    let world = Arc::new(World::default());
-    world.set(&[(1, Some("a.exe"), Active), (2, Some("b.exe"), Active)]);
+#[test]
+fn confirmations_outlive_receivers_but_not_the_stream() {
+    let world = World::new();
+    let endpoint = world.device.id();
     let host = Host::start(endpoint);
     let key = host.play(0);
-    let gui = world.registry(Some(path.clone())).acquire(endpoint);
+    let gui = world.registry().acquire(endpoint);
     wait_until("观察到流", 3 * SECOND, || observed(&gui, key));
     gui.confirm(key, Some(app("a.exe"))).unwrap();
-    wait_until("本进程生效", Duration::from_millis(100), || {
-        let stream = observed(&gui, key)?;
-        (stream.attribution.user_confirmed() == Some(&app("a.exe"))).then_some(())
-    });
-    let obs = world.registry(Some(path.clone())).acquire(endpoint);
-    let confirmed_in = |observer: &Observer, wanted: Option<&str>| {
-        wait_until("确认同步", 2 * SECOND, || {
-            let stream = observed(observer, key)?;
-            (stream.attribution.user_confirmed() == wanted.map(app).as_ref()).then_some(())
-        });
-    };
-    confirmed_in(&obs, Some("a.exe"));
+    drop(gui);
 
-    // A 已写入但回执尚未处理；其他进程写入 B 后，本地选择（或清除）因文件被占用而失败。
+    let obs = world.registry().acquire(endpoint);
+    let first = wait_until("重新连接", 3 * SECOND, || observed(&obs, key));
+    assert_eq!(first.attribution.user_confirmed(), Some(&app("a.exe")));
+    let gui = world.registry().acquire(endpoint);
+    confirmed(&gui, key, Some("a.exe"));
+    obs.confirm(key, None).unwrap();
+    confirmed(&gui, key, None);
+    gui.confirm(key, Some(app("b.exe"))).unwrap();
+    confirmed(&obs, key, Some("b.exe"));
+
+    host.close(0);
+    wait_until("关闭清除确认", 2 * SECOND, || {
+        (observed(&gui, key).is_some_and(|s| !s.open)
+            && StreamConfirmations::current(endpoint, key)
+                .unwrap()
+                .is_none())
+        .then_some(())
+    });
+    let reopened = host.play(0);
+    assert_ne!(reopened, key);
+    confirmed(&obs, reopened, None);
+}
+
+#[test]
+fn switching_between_live_hosts_preserves_the_original_stream() {
+    let world = World::new();
+    let endpoint = world.device.id();
+    let host = Host::start(endpoint);
+    let key = host.play(0);
+    let gui = world.registry().acquire(endpoint);
+    let obs = world.registry().acquire(endpoint);
+    confirmed(&gui, key, None);
+    gui.confirm(key, Some(app("a.exe"))).unwrap();
+    confirmed(&obs, key, Some("a.exe"));
+    let result = obs.confirm_with(key, None, |_, _, _| Err(ERROR_ACCESS_DENIED.into()));
+    assert!(matches!(result, Err(ConfirmError::Share(_))));
+    confirmed(&obs, key, None);
+
+    let pending = host.play(1);
+    confirmed(&obs, pending, None);
+    let result = obs.confirm_with(pending, Some(app("b.exe")), |_, _, _| {
+        confirmed(&obs, pending, Some("b.exe"));
+        let (_host, other) = ChildHost::start(endpoint, 30);
+        for observer in [&gui, &obs] {
+            confirmed(observer, other, None);
+        }
+
+        // 只重新登记原宿主，不关闭也不重新打开原流。
+        let _registration = wavesprig_shm::open_writer(endpoint, None).unwrap();
+        for (observer, stream, expected) in [
+            (&gui, key, Some("a.exe")),
+            (&obs, key, None),
+            (&obs, pending, Some("b.exe")),
+        ] {
+            let restored = wait_until("重新附着原流", 2 * SECOND, || {
+                observed(observer, stream).filter(|s| s.open)
+            });
+            assert_eq!(
+                restored.attribution.user_confirmed(),
+                expected.map(app).as_ref()
+            );
+        }
+        Err(ERROR_ACCESS_DENIED.into())
+    });
+    assert!(matches!(result, Err(ConfirmError::Share(_))));
+}
+
+#[test]
+fn cleanup_spares_newer_hosts_and_streams_not_yet_seen() {
+    let world = World::new();
+    let endpoint = world.device.id();
+    let host = Host::start(endpoint);
+    let key = host.play(0);
+    let other_host = |created| StreamKey {
+        owner: ProcessIdentity {
+            created,
+            ..key.owner
+        },
+        ..key
+    };
+    let old_host = other_host(key.owner.created - 1);
+    let new_host = other_host(key.owner.created + 1);
+    let gone = StreamKey {
+        opened: Qpc::default(),
+        ..key
+    };
+    let incoming = StreamKey {
+        opened: Qpc::from_ticks(u64::MAX),
+        ..key
+    };
+    for stream in [old_host, new_host, gone, incoming, key] {
+        StreamConfirmations::set(endpoint, stream, Some(&App::SystemSounds)).unwrap();
+    }
+    let observer = world.registry().acquire(endpoint);
+    wait_until("已应用确认", 2 * SECOND, || {
+        observed(&observer, key)
+            .filter(|s| s.attribution.user_confirmed() == Some(&App::SystemSounds))
+    });
+    for stream in [old_host, gone] {
+        assert_eq!(
+            StreamConfirmations::current(endpoint, stream).unwrap(),
+            None
+        );
+    }
+    for stream in [new_host, incoming, key] {
+        assert_eq!(
+            StreamConfirmations::current(endpoint, stream).unwrap(),
+            Some(App::SystemSounds)
+        );
+    }
+}
+
+#[test]
+fn sharing_failure_keeps_local_changes_until_the_same_stream_is_updated() {
+    let world = World::new();
+    let endpoint = world.device.id();
+    let host = Host::start(endpoint);
+    let key = host.play(0);
+    let other = host.play(1);
+    let gui = world.registry().acquire(endpoint);
+    let obs = world.registry().acquire(endpoint);
+    wait_until("观察到流", 3 * SECOND, || observed(&obs, key));
     for wanted in [Some("c.exe"), None] {
         obs.confirm(key, Some(app("b.exe"))).unwrap();
-        let held = fs::File::options()
-            .read(true)
-            .share_mode(1)
-            .open(&path)
-            .unwrap();
-        let present = Present {
-            host: key.owner,
-            streams: &[key],
-            observed: key.opened,
-        };
-        let Err(ConfirmationError::NotSaved { previous, .. }) =
-            Confirmations::update(&path, endpoint, &present, key, wanted.map(app))
-        else {
-            panic!("替换被占用的文件应失败")
-        };
-        drop(held);
-        lock(&gui.0.state.inbox).extend([
-            Confirm::Apply {
-                key,
-                app: Some(app("a.exe")),
-            },
-            Confirm::Finished {
-                key,
-                local: LocalConfirmation::UntilReadable,
-            },
-            Confirm::Apply {
-                key,
-                app: wanted.map(app),
-            },
-            Confirm::Finished {
-                key,
-                local: LocalConfirmation::Unsaved(previous),
-            },
-        ]);
-        gui.0.state.wake();
-        confirmed_in(&gui, wanted);
-        confirmed_in(&obs, Some("b.exe"));
-        obs.confirm(key, Some(app("a.exe"))).unwrap();
-        confirmed_in(&gui, Some("a.exe"));
-    }
-
-    let unreadable = |contents: &[u8]| {
-        fs::write(&path, contents).unwrap();
-        for observer in [&gui, &obs] {
-            confirmed_in(observer, None);
-            assert!(matches!(
-                observer.snapshot().errors[..],
-                [IdentifyError::Confirmations(_)]
-            ));
-        }
-    };
-    unreadable(b"{ broken");
-    let held = fs::File::options()
-        .read(true)
-        .share_mode(1)
-        .open(&path)
-        .unwrap();
-    assert!(matches!(
-        gui.confirm(key, Some(app("b.exe"))),
-        Err(ConfirmError::Save(_))
-    ));
-    confirmed_in(&gui, Some("b.exe"));
-    drop(held);
-    fs::remove_file(&path).unwrap();
-    confirmed_in(&gui, None);
-
-    gui.confirm(key, Some(app("a.exe"))).unwrap();
-    for observer in [&gui, &obs] {
-        confirmed_in(observer, Some("a.exe"));
-        wait_until("错误消除", SECOND, || {
-            observer.snapshot().errors.is_empty().then_some(())
+        confirmed(&gui, key, Some("b.exe"));
+        let result = gui.confirm_with(key, wanted.map(app), |_, _, _| {
+            confirmed(&gui, key, wanted);
+            Err(ERROR_ACCESS_DENIED.into())
         });
+        assert!(matches!(result, Err(ConfirmError::Share(_))));
+        obs.confirm(other, wanted.map(app)).unwrap();
+        confirmed(&gui, other, wanted);
+        confirmed(&gui, key, wanted);
+        confirmed(&obs, key, Some("b.exe"));
+        obs.confirm(key, Some(app("a.exe"))).unwrap();
+        confirmed(&gui, key, Some("a.exe"));
     }
+}
 
-    let saved = fs::read(&path).unwrap();
-    unreadable(br#"{ "version": 99 }"#);
-    let result = gui.confirm(key, Some(app("b.exe")));
-    assert!(matches!(result, Err(ConfirmError::Save(_))), "{result:?}");
-    confirmed_in(&gui, Some("b.exe"));
-    confirmed_in(&obs, None);
-    fs::write(&path, saved).unwrap();
-    confirmed_in(&gui, Some("a.exe"));
+#[test]
+fn unreadable_confirmation_does_not_roll_back_consecutive_local_changes() {
+    let world = World::new();
+    let endpoint = world.device.id();
+    let host = Host::start(endpoint);
+    let key = host.play(0);
+    let other = host.play(1);
+    let gui = world.registry().acquire(endpoint);
+    let share = |key, name| {
+        StreamConfirmations::set(endpoint, key, Some(&app(name))).unwrap();
+    };
+    share(key, "a.exe");
+    confirmed(&gui, key, Some("a.exe"));
+    world.device.corrupt_confirmation(key).unwrap();
+    for name in ["b.exe", "c.exe"] {
+        let result = gui.confirm_with(key, Some(app(name)), |_, _, _| {
+            Err(ERROR_ACCESS_DENIED.into())
+        });
+        assert!(matches!(result, Err(ConfirmError::Share(_))));
+        confirmed(&gui, key, Some(name));
+    }
+    share(other, "other.exe");
+    confirmed(&gui, other, Some("other.exe"));
+    wait_until("只报告确认读取失败", 2 * SECOND, || {
+        matches!(gui.snapshot().errors[..], [IdentifyError::Confirmations(_)]).then_some(())
+    });
+    share(key, "a.exe");
+    let recovered = wait_until("恢复读取", 2 * SECOND, || {
+        let snapshot = gui.snapshot();
+        snapshot.errors.is_empty().then_some(snapshot)
+    });
+    assert_eq!(
+        recovered.stream(key).unwrap().attribution.user_confirmed(),
+        Some(&app("c.exe"))
+    );
+    share(key, "d.exe");
+    confirmed(&gui, key, Some("d.exe"));
 }
 
 fn started_by(stream: &ObservedStream) -> Option<&App> {
@@ -204,12 +287,12 @@ fn started_by(stream: &ObservedStream) -> Option<&App> {
 
 #[test]
 fn a_new_app_is_confirmed_by_its_start_while_another_keeps_playing() {
-    let endpoint = random_endpoint();
-    let world = Arc::new(World::default());
+    let world = World::new();
+    let endpoint = world.device.id();
     world.set(&[(1, Some("game.exe"), Active)]);
     let host = Host::start(endpoint);
     let game = host.play(0);
-    let observer = world.registry(None).acquire(endpoint);
+    let observer = world.registry().acquire(endpoint);
     wait_until("排除确认 game", 5 * SECOND, || {
         observed(&observer, game)
             .filter(|s| s.attribution.candidates().sole() == Some(&app("game.exe")))
@@ -227,8 +310,8 @@ fn a_new_app_is_confirmed_by_its_start_while_another_keeps_playing() {
 
 #[test]
 fn starts_are_confirmed_promptly_despite_paused_and_swapped_streams() {
-    let endpoint = random_endpoint();
-    let world = Arc::new(World::default());
+    let world = World::new();
+    let endpoint = world.device.id();
     world.set(&[
         (1, Some("game.exe"), Active),
         (2, Some("voice.exe"), Inactive),
@@ -237,7 +320,7 @@ fn starts_are_confirmed_promptly_despite_paused_and_swapped_streams() {
     let host = Host::start(endpoint);
     let game = host.play(0);
     let paused = host.open(2);
-    let observer = world.registry(None).acquire(endpoint);
+    let observer = world.registry().acquire(endpoint);
     wait_until("排除确认 game", 5 * SECOND, || {
         observed(&observer, game)
             .filter(|s| s.attribution.candidates().sole() == Some(&app("game.exe")))
@@ -275,8 +358,8 @@ fn starts_are_confirmed_promptly_despite_paused_and_swapped_streams() {
 
 #[test]
 fn failing_edges_do_not_cause_frequent_scans() {
-    let endpoint = random_endpoint();
-    let world = Arc::new(World::default());
+    let world = World::new();
+    let endpoint = world.device.id();
     world.set(&[
         (1, Some("game.exe"), Active),
         (2, Some("voice.exe"), Active),
@@ -284,7 +367,7 @@ fn failing_edges_do_not_cause_frequent_scans() {
     let host = Host::start(endpoint);
     host.play(0);
     host.play(1);
-    let observer = world.registry(None).acquire(endpoint);
+    let observer = world.registry().acquire(endpoint);
     wait_until("首次枚举", SECOND, || (world.scans() > 0).then_some(()));
     thread::sleep(SECOND / 2);
     let (before, started) = (world.scans(), Instant::now());
@@ -317,8 +400,8 @@ fn failing_edges_do_not_cause_frequent_scans() {
 
 #[test]
 fn new_sessions_wake_the_observer_to_scan() {
-    let world = Arc::new(World::default());
-    let observer = world.registry(None).acquire(random_endpoint());
+    let world = World::new();
+    let observer = world.registry().acquire(world.device.id());
     wait_until("首次枚举", SECOND, || (world.scans() > 0).then_some(()));
     let before = world.scans();
     let created = Instant::now();
@@ -336,15 +419,15 @@ fn new_sessions_wake_the_observer_to_scan() {
 
 #[test]
 fn identification_falls_back_without_notifications() {
-    let endpoint = random_endpoint();
-    let world = Arc::new(World::without_notifications());
+    let world = World::without_notifications();
+    let endpoint = world.device.id();
     world.set(&[
         (1, Some("game.exe"), Active),
         (2, Some("discord.exe"), Inactive),
     ]);
     let host = Host::start(endpoint);
     host.play(0);
-    let observer = world.registry(None).acquire(endpoint);
+    let observer = world.registry().acquire(endpoint);
     thread::sleep(3 * SECOND / 2);
     world.set(&[
         (1, Some("game.exe"), Inactive),
@@ -367,8 +450,8 @@ fn identification_falls_back_without_notifications() {
 
 #[test]
 fn notifications_after_the_observer_stopped_are_harmless() {
-    let world = Arc::new(World::default());
-    let observer = world.registry(None).acquire(random_endpoint());
+    let world = World::new();
+    let observer = world.registry().acquire(world.device.id());
     wait_until("首次枚举", SECOND, || (world.scans() > 0).then_some(()));
     drop(observer);
     assert_eq!(world.released(), 1);

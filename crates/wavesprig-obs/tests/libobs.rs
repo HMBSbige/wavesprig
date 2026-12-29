@@ -1,10 +1,9 @@
 #![cfg(test)]
 
 //! 设置 WAVESPRIG_OBS_DIR 指向 OBS 的 bin\64bit 后运行 cargo xtask check。
-//! 子进程使用独立的 APPDATA，隔离插件设置与流来源确认。
+//! 子进程使用独立的 APPDATA 隔离插件设置，使用随机端点隔离流来源确认。
 
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
-use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
 use std::process::Command;
 use std::ptr;
@@ -13,9 +12,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use wavesprig_core::{ChannelMask, EndpointId, Qpc, StreamFormat, StreamKey};
+use wavesprig_core::{App, ChannelMask, EndpointId, Qpc, StreamFormat, StreamKey};
+use wavesprig_session::Observer;
 use wavesprig_shm::{is_process_alive, open_writer, qpc_frequency, qpc_now};
 use wavesprig_transport::{BlockInfo, Samples};
+use wavesprig_win::TestEndpoint;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{
     AddDllDirectory, GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
@@ -203,11 +204,6 @@ fn stops() -> usize {
     logged("stopped receiving")
 }
 
-fn random_endpoint() -> EndpointId {
-    let state = RandomState::new();
-    EndpointId::from_u128(u128::from(state.hash_one(1)) << 64 | u128::from(state.hash_one(2)))
-}
-
 // 按 10 ms 间隔提前写入并标记理想时间，避免线程调度延迟被误判为音频中断。
 struct Host {
     stop: Arc<AtomicBool>,
@@ -348,6 +344,17 @@ impl Captured {
         self.take();
         thread::sleep(duration);
         self.take()
+    }
+
+    fn wait_for_audio(&self, what: &str, matches: impl Fn(&Chunk) -> bool) {
+        self.take();
+        wait_until(what, || {
+            self.chunks
+                .lock()
+                .unwrap()
+                .last_chunk::<50>()
+                .is_some_and(|new| new.iter().all(&matches))
+        });
     }
 
     fn settle(&self, what: &str, level: [f32; 2]) {
@@ -685,7 +692,8 @@ fn json(obs: &Obs, settings: Opaque) -> String {
 ///
 /// libobs 已初始化，`scene` 有效。
 unsafe fn simhost_chain(obs: &Obs, scene: Opaque, simhost: &Path) {
-    let endpoint = random_endpoint();
+    let test = TestEndpoint::random().unwrap();
+    let endpoint = test.id();
     let device = endpoint.mmdevice_id();
     // SAFETY: 调用方持有已初始化的 libobs 和场景，寿命覆盖这些源。
     let (all, listed) = unsafe {
@@ -733,8 +741,9 @@ unsafe fn simhost_chain(obs: &Obs, scene: Opaque, simhost: &Path) {
 /// # Safety
 ///
 /// libobs 已初始化，`scene` 是输出场景。
-unsafe fn per_source_scopes(obs: &Obs, scene: Opaque, appdata: &Path) {
-    let endpoint = random_endpoint();
+unsafe fn per_source_scopes(obs: &Obs, scene: Opaque) {
+    let test = TestEndpoint::random().unwrap();
+    let endpoint = test.id();
     // 第四条流始终静音：属性页只为出过声的流列出确认入口。
     let levels = [[0.1, -0.1], [0.2, -0.2], [0.3, -0.3], [0.0, 0.0]];
     let host = Host::start(endpoint, &levels);
@@ -791,7 +800,7 @@ unsafe fn per_source_scopes(obs: &Obs, scene: Opaque, appdata: &Path) {
     });
 
     per_stream_page(obs, &a, &keys);
-    confirm_page(obs, &listed, &keys, levels[0], appdata);
+    confirm_page(obs, &listed, &keys, levels[0], endpoint);
     status_follows_changes(obs, &defaults, &device);
     drop((defaults, a, b, listed));
     drop(host);
@@ -833,17 +842,17 @@ fn confirm_page(
     listed: &Probe<'_>,
     keys: &[StreamKey],
     level: [f32; 2],
-    appdata: &Path,
+    endpoint: EndpointId,
 ) {
     let confirm = |key: StreamKey| format!("confirm_{key}");
-    let (audible, silent) = keys.split_at(keys.len() - 1);
+    let (&quiet, audible) = keys.split_last().unwrap();
     let props = Props::of(obs, listed.source);
     assert_eq!(props.description("streams"), "确认或更正来源");
     assert_eq!(
         props.shown_in("streams"),
         audible.iter().map(|&k| confirm(k)).collect::<Vec<_>>()
     );
-    assert!(!props.visible(&confirm(silent[0])));
+    assert!(!props.visible(&confirm(quiet)));
     assert_eq!(
         props.items(&confirm(keys[0])),
         [
@@ -859,7 +868,19 @@ fn confirm_page(
         let name = confirm(key);
         assert!(props.change(listed, &name, |s| set_string(obs, s, &name, value)));
     };
+    // 测试程序与 OBS 插件 DLL 分别链接会话库，不共享进程内的观察者。
+    let gui = Observer::acquire(endpoint);
+    let game = "Game.exe".parse().unwrap();
+    let gui_sees = |app: Option<&App>| {
+        gui.snapshot()
+            .stream(keys[0])
+            .is_some_and(|s| s.attribution.user_confirmed() == app)
+    };
+    wait_until("独立观察者看到未确认的流", || gui_sees(None));
     choose(&props, keys[0], "Game.exe");
+    wait_until("独立观察者收到 OBS 的确认", || {
+        gui_sees(Some(&game))
+    });
     listed.with_settings(|s| {
         assert!(!has_user_value(obs, s, &confirm(keys[0])));
         assert!(!json(obs, s).contains("confirm_"), "{}", json(obs, s));
@@ -868,8 +889,20 @@ fn confirm_page(
     assert!(props.visible(&confirm(keys[0])), "已确认的流仍可更正");
     listed.captured.settle("确认后录入", level);
     check_level(&listed.captured.collect(Duration::from_secs(1)), level);
-    let saved = std::fs::read_to_string(appdata.join(r"WaveSprig\streams.json")).unwrap();
-    assert!(saved.contains(&keys[0].to_string()), "{saved}");
+
+    gui.confirm(keys[0], None).unwrap();
+    listed
+        .captured
+        .wait_for_audio("外部恢复自动识别后停录", silent);
+    assert!(props.click("refresh", listed.source));
+    assert!(!props.description(&confirm(keys[0])).contains("Game.exe"));
+
+    gui.confirm(keys[0], Some(game)).unwrap();
+    listed
+        .captured
+        .wait_for_audio("外部确认后录入", |c| near(c, level));
+    assert!(props.click("refresh", listed.source));
+    assert!(props.description(&confirm(keys[0])).contains("Game.exe"));
     app_lists_fail_closed(obs, listed, level);
     drop(props);
 
@@ -893,6 +926,7 @@ fn confirm_page(
     for &key in audible.iter().rev() {
         choose(&props, key, "");
     }
+    wait_until("独立观察者收到 OBS 撤销确认", || gui_sees(None));
     listed.captured.settle("撤销确认", [0.0, 0.0]);
     check_silent(&listed.captured.collect(Duration::from_secs(1)));
 
@@ -923,19 +957,6 @@ fn confirm_page(
 
 // 调用时只有第一条流确认为 Game.exe，其他流来源未定；空排除名单应仍录入第一条流。
 fn app_lists_fail_closed(obs: &Obs, probe: &Probe<'_>, level: [f32; 2]) {
-    let wait_for_audio = |what, audible| {
-        probe.captured.take();
-        wait_until(what, || {
-            let chunks = probe.captured.chunks.lock().unwrap();
-            chunks.last_chunk::<50>().is_some_and(|new| {
-                if audible {
-                    new.iter().all(|c| near(c, level))
-                } else {
-                    new.iter().all(silent)
-                }
-            })
-        });
-    };
     for (invalid, valid) in [
         (
             r#"{"scope_mode":"exclude","scope_apps":[{"value":"other.exe"},{"value":42}]}"#,
@@ -952,9 +973,11 @@ fn app_lists_fail_closed(obs: &Obs, probe: &Probe<'_>, level: [f32; 2]) {
             status.contains("无法读取应用名单，不录任何声音"),
             "{invalid}: {status}"
         );
-        wait_for_audio("损坏名单禁止录入", false);
+        probe.captured.wait_for_audio("损坏名单禁止录入", silent);
         probe.update(valid);
-        wait_for_audio("修正名单后恢复录入", true);
+        probe
+            .captured
+            .wait_for_audio("修正名单后恢复录入", |c| near(c, level));
     }
 }
 
@@ -970,7 +993,8 @@ fn status_follows_changes(obs: &Obs, probe: &Probe<'_>, device: &str) {
         set("scope_mode", "all");
         assert_status(&props, "正在接收");
     }
-    let missing = random_endpoint().mmdevice_id();
+    let other_device = TestEndpoint::random().unwrap();
+    let missing = other_device.id().mmdevice_id();
     set("device_id", &missing);
     assert_status(&props, "未启用");
     set("device_id", device);
@@ -989,7 +1013,8 @@ unsafe fn startup_failure_recovers(obs: &Obs) {
         }));
         let scene = (obs.obs_scene_create)(c"启动恢复".as_ptr());
         (obs.obs_set_output_source)(0, (obs.obs_scene_get_source)(scene));
-        let endpoint = random_endpoint();
+        let test = TestEndpoint::random().unwrap();
+        let endpoint = test.id();
         let host = Host::start(endpoint, &[[LEFT, RIGHT]]);
         let probe = Probe::new(
             obs,
@@ -1054,7 +1079,8 @@ unsafe fn startup_failure_recovers(obs: &Obs) {
 ///
 /// libobs 已初始化，`scene` 是输出场景。
 unsafe fn per_source_mix(obs: &Obs, scene: Opaque, appdata: &Path) {
-    let endpoint = random_endpoint();
+    let test = TestEndpoint::random().unwrap();
+    let endpoint = test.id();
     let dir = appdata.join("WaveSprig");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("settings.json");
@@ -1123,7 +1149,8 @@ unsafe fn per_source_mix(obs: &Obs, scene: Opaque, appdata: &Path) {
     two.hide();
     let props = Props::of(obs, two.source);
     assert_status(&props, "未使用");
-    let other = random_endpoint();
+    let other_device = TestEndpoint::random().unwrap();
+    let other = other_device.id();
     two.update(&format!(r#"{{"device_id":"{}"}}"#, other.mmdevice_id()));
     std::fs::write(&path, "{").unwrap();
     let custom = || {
@@ -1288,7 +1315,8 @@ fn run(dir: &Path, appdata: &Path) {
 
         startup_failure_recovers(&obs);
 
-        let endpoint = random_endpoint();
+        let test = TestEndpoint::random().unwrap();
+        let endpoint = test.id();
         let host = Host::start(endpoint, &[[LEFT, RIGHT]]);
         let settings = (obs.obs_data_create)();
         let device = cstring(&endpoint.mmdevice_id());
@@ -1362,7 +1390,8 @@ fn run(dir: &Path, appdata: &Path) {
         });
 
         let other = (obs.obs_data_create)();
-        let missing = cstring(&random_endpoint().mmdevice_id());
+        let other_device = TestEndpoint::random().unwrap();
+        let missing = cstring(&other_device.id().mmdevice_id());
         (obs.obs_data_set_string)(other, c"device_id".as_ptr(), missing.as_ptr());
         (obs.obs_source_update)(source, other);
         thread::sleep(Duration::from_millis(500));
@@ -1388,7 +1417,7 @@ fn run(dir: &Path, appdata: &Path) {
         for item in [item, second_item] {
             assert!((obs.obs_sceneitem_set_visible)(item, false));
         }
-        per_source_scopes(&obs, scene, appdata);
+        per_source_scopes(&obs, scene);
         per_source_mix(&obs, scene, appdata);
         for item in [item, second_item] {
             assert!((obs.obs_sceneitem_set_visible)(item, true));

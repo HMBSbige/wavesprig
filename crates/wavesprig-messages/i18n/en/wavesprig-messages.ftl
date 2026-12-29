@@ -180,9 +180,9 @@ attribution-basis-levels = Its level changes match; this may be wrong
 attribution-basis-none = The source can't be determined
 app-system-sounds = System sounds
 confirm-unavailable = The source of this stream can't be confirmed right now.
-confirm-not-saved = Could not save the last confirmation: { $error }
+confirm-not-shared = The change took effect here but couldn't be shared with other apps: { $error }
 identify-sessions-failed = Couldn't read audio sessions, so only streams with a known source are captured: { $detail }
-identify-confirmations-failed = Couldn't read the stream confirmations shared with other WaveSprig windows: { $detail }
+identify-confirmations-failed = Couldn't sync manually confirmed audio sources: { $detail }
 identify-stopped = Source identification stopped, so streams that need it aren't captured: { $detail }
 scope-undecided = { $count ->
     [one] One stream has an unconfirmed source and isn't captured

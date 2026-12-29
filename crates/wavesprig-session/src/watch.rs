@@ -1,9 +1,9 @@
-//! 进程内按端点共享观察线程，最后一个句柄释放时在注册表锁外停止并等待线程。
+//! 进程内按端点共享观察线程，最后一个句柄释放时在观察者表锁外停止并等待线程。
 //! 观察线程在 MTA 中读取各流峰值、枚举会话、同步确认并发布归属快照。
 use std::collections::{BTreeMap, HashMap};
 use std::mem;
+use std::os::windows::io::AsHandle;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::thread::{self, JoinHandle};
@@ -17,14 +17,13 @@ use wavesprig_identify::{
     AUDIBLE_PEAK, Attribution, Identifier, SessionActivated, SessionId, SessionState, Snapshot,
     Status,
 };
-use wavesprig_settings::{ConfirmationError, Confirmations, Present, SettingsError, Watcher};
 use wavesprig_shm::{qpc_frequency, qpc_now};
-use wavesprig_win::{Endpoints, SessionScanner, port_error};
+use wavesprig_win::{Endpoints, SessionScanner, StreamConfirmations, port_error};
 use windows::Win32::Foundation::RPC_E_DISCONNECTED;
 use windows::Win32::Media::Audio::{AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING};
 use windows::Win32::System::Rpc::RPC_S_SERVER_UNAVAILABLE;
 
-use crate::capture::{EndpointHub, endpoint_hub};
+use crate::capture::{EndpointHub, endpoint_hub, host_alive};
 use crate::os::{Event, Timer};
 use crate::{lock, panic_message};
 
@@ -39,11 +38,8 @@ const SCAN_DECIDED: Duration = Duration::from_secs(1);
 const SCAN_IDLE: Duration = Duration::from_secs(2);
 const SCAN_RETRY: Duration = Duration::from_secs(1);
 const RECONNECT: Duration = Duration::from_secs(2);
-const FILE_POLL: Duration = Duration::from_millis(250);
 // 保留已结束流的最终归属，直到引擎排空。
 const LINGER: Duration = RECEIVING_WINDOW;
-// 确认写回时不能清掉打开不久、可能尚未观察到的流。
-const OBSERVED_MARGIN: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Observation {
@@ -107,8 +103,8 @@ pub enum IdentifyError {
 pub enum ConfirmError {
     #[error("stream {0} is not available for confirmation")]
     NoStream(StreamKey),
-    #[error("confirmation applies here but wasn't saved: {0}")]
-    Save(String),
+    #[error("confirmation applies here but wasn't shared: {0}")]
+    Share(String),
 }
 
 pub(crate) trait Subscriber: Send + Sync {
@@ -174,26 +170,20 @@ fn connect_scanner(endpoint: EndpointId, wake: Waker) -> Result<Box<dyn SessionS
 pub(crate) struct Registry {
     observers: Mutex<HashMap<EndpointId, Weak<Inner>>>,
     connect: Arc<Connect>,
-    confirmations: Option<PathBuf>,
 }
 
-static SYSTEM: LazyLock<Arc<Registry>> = LazyLock::new(|| {
-    Arc::new(Registry::new(
-        Arc::new(connect_scanner),
-        Confirmations::default_path(),
-    ))
-});
+static SYSTEM: LazyLock<Arc<Registry>> =
+    LazyLock::new(|| Arc::new(Registry::new(Arc::new(connect_scanner))));
 
 impl Registry {
     pub(crate) fn system() -> Arc<Self> {
         Arc::clone(&SYSTEM)
     }
 
-    pub(crate) fn new(connect: Arc<Connect>, confirmations: Option<PathBuf>) -> Self {
+    pub(crate) fn new(connect: Arc<Connect>) -> Self {
         Self {
             observers: Mutex::default(),
             connect,
-            confirmations,
         }
     }
 
@@ -203,11 +193,7 @@ impl Registry {
             return Observer(inner);
         }
         observers.retain(|_, w| w.strong_count() > 0);
-        let inner = Arc::new(Inner::spawn(
-            endpoint,
-            Arc::clone(&self.connect),
-            self.confirmations.clone(),
-        ));
+        let inner = Arc::new(Inner::spawn(endpoint, Arc::clone(&self.connect)));
         observers.insert(endpoint, Arc::downgrade(&inner));
         Observer(inner)
     }
@@ -229,51 +215,35 @@ impl Observer {
         Arc::clone(&lock(&self.0.state.observation))
     }
 
-    /// 仅对当前流代次生效。先通知本地采集，再同步保存；写入失败不撤销本地更正。
+    /// 先通知本地采集，再与其他接收端共享；共享失败不撤销本地更正。
     pub fn confirm(&self, key: StreamKey, app: Option<App>) -> Result<(), ConfirmError> {
+        self.confirm_with(key, app, StreamConfirmations::set)
+    }
+
+    fn confirm_with(
+        &self,
+        key: StreamKey,
+        app: Option<App>,
+        share: impl FnOnce(EndpointId, StreamKey, Option<&App>) -> windows::core::Result<()>,
+    ) -> Result<(), ConfirmError> {
         // 同一端点的写入与回执按序提交；观察线程不取这把锁。
         let _writer = lock(&self.0.writer);
         let observation = self.snapshot();
-        let host = observation
-            .host
-            .filter(|_| observation.stream(key).is_some_and(|s| s.open))
-            .ok_or(ConfirmError::NoStream(key))?;
+        if observation.host != Some(key.owner) || !observation.stream(key).is_some_and(|s| s.open) {
+            return Err(ConfirmError::NoStream(key));
+        }
         let state = &self.0.state;
-        state.send(Confirm::Apply {
-            key,
-            app: app.clone(),
-        });
-        let Some(path) = &self.0.confirmations else {
-            return Ok(());
-        };
-        let saved = {
-            let live: Vec<_> = observation
-                .streams
-                .iter()
-                .filter(|s| s.open)
-                .map(|s| s.key)
-                .collect();
-            let margin = Qpc::from_duration(OBSERVED_MARGIN, qpc_frequency());
-            let present = Present {
-                host,
-                streams: &live,
-                observed: observation.at.saturating_sub(margin),
-            };
-            Confirmations::update(path, self.endpoint(), &present, key, app)
-        };
-        let (local, result) = match saved {
-            Ok(()) => (LocalConfirmation::UntilReadable, Ok(())),
-            Err(ConfirmationError::Unavailable(e)) => (
-                LocalConfirmation::UntilReadable,
-                Err(ConfirmError::Save(e.to_string())),
-            ),
-            Err(ConfirmationError::NotSaved { previous, source }) => (
-                LocalConfirmation::Unsaved(previous),
-                Err(ConfirmError::Save(source.to_string())),
-            ),
-        };
-        state.send(Confirm::Finished { key, local });
-        result
+        let shared = app.clone();
+        state.send(Confirm::Apply { key, app });
+        if let Err(e) = share(self.endpoint(), key, shared.as_ref()) {
+            let baseline = StreamConfirmations::current(self.endpoint(), key)
+                .map_or(Baseline::Unknown, Baseline::Known);
+            state.send(Confirm::Failed { key, baseline });
+            let detail = port_error("share stream confirmation", &e);
+            return Err(ConfirmError::Share(detail.to_string()));
+        }
+        state.send(Confirm::Shared(key));
+        Ok(())
     }
 
     pub(crate) fn subscribe(&self, subscriber: Weak<dyn Subscriber>) {
@@ -288,12 +258,11 @@ impl Observer {
 struct Inner {
     state: Arc<State>,
     writer: Mutex<()>,
-    confirmations: Option<PathBuf>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Inner {
-    fn spawn(endpoint: EndpointId, connect: Arc<Connect>, confirmations: Option<PathBuf>) -> Self {
+    fn spawn(endpoint: EndpointId, connect: Arc<Connect>) -> Self {
         let wake = Event::new().map(Arc::new);
         let state = Arc::new(State {
             endpoint,
@@ -309,8 +278,7 @@ impl Inner {
                 .name("wavesprig-observer".into())
                 .spawn({
                     let state = Arc::clone(&state);
-                    let path = confirmations.clone();
-                    move || run(&state, &event, connect.as_ref(), path)
+                    move || run(&state, &event, connect.as_ref())
                 })
                 .map_err(|e| format!("spawn the observer thread: {e}")),
         };
@@ -318,7 +286,6 @@ impl Inner {
         Self {
             state,
             writer: Mutex::new(()),
-            confirmations,
             thread,
         }
     }
@@ -337,21 +304,24 @@ impl Drop for Inner {
 }
 
 enum Confirm {
-    Apply {
-        key: StreamKey,
-        app: Option<App>,
-    },
-    Finished {
-        key: StreamKey,
-        local: LocalConfirmation,
-    },
+    Apply { key: StreamKey, app: Option<App> },
+    Shared(StreamKey),
+    Failed { key: StreamKey, baseline: Baseline },
 }
 
-// 已确认的值（含明确清除）只保存在 Identifier；这里只记何时恢复跟随文件。
-enum LocalConfirmation {
-    Pending,
-    UntilReadable,
-    Unsaved(Option<App>),
+// 共享失败时保留本地选择（包括撤销），直到同一条流的共享值变化。
+#[derive(Default)]
+struct LocalConfirmation {
+    app: Option<App>,
+    pending: bool,
+    baseline: Baseline,
+}
+
+#[derive(Default)]
+enum Baseline {
+    #[default]
+    Unknown,
+    Known(Option<App>),
 }
 
 struct State {
@@ -405,20 +375,20 @@ impl State {
     }
 }
 
-fn run(state: &State, wake: &Arc<Event>, connect: &Connect, confirmations: Option<PathBuf>) {
+fn run(state: &State, wake: &Arc<Event>, connect: &Connect) {
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
         let timer = Timer::new().map_err(|e| port_error("create timer", &e).to_string())?;
         // 会话通知可能在观察线程退出之后仍到达，所以只持有事件本身。
         let event = Arc::clone(wake);
         let waker: Waker = Arc::new(move || event.set());
-        let mut worker = Worker::new(state, connect, waker, confirmations);
+        let mut worker = Worker::new(state, connect, waker);
+        let mut notified = false;
         while !state.stop.load(Ordering::Acquire) {
-            let delay = worker.step();
-            match timer.wait(delay, wake) {
-                Ok(true) => wake.reset(),
-                Ok(false) => {}
-                Err(e) => return Err(port_error("wait for the timer", &e).to_string()),
-            }
+            let delay = worker.step(notified);
+            let changed = worker.confirmations.as_ref().map(AsHandle::as_handle);
+            notified = timer
+                .wait(delay, wake, changed)
+                .map_err(|e| port_error("wait for the timer", &e).to_string())?;
         }
         Ok(())
     }));
@@ -435,7 +405,6 @@ struct Tracked {
     last_block: Option<Qpc>,
     peak: RecentPeak,
     audible: bool,
-    local: Option<LocalConfirmation>,
     attribution: Attribution,
 }
 
@@ -455,22 +424,15 @@ struct Worker<'a> {
     retry_scan: u64,
     apps: Vec<RunningApp>,
     scan_error: Option<IdentifyError>,
-    file: Option<Watcher<Confirmations>>,
-    file_confirmations: HashMap<StreamKey, App>,
-    file_error: Option<IdentifyError>,
-    next_file_poll: u64,
+    confirmations: Option<StreamConfirmations>,
+    confirmation_error: Option<(IdentifyError, u64)>,
+    local: HashMap<StreamKey, LocalConfirmation>,
 }
 
 impl<'a> Worker<'a> {
-    fn new(
-        state: &'a State,
-        connect: &'a Connect,
-        waker: Waker,
-        confirmations: Option<PathBuf>,
-    ) -> Self {
+    fn new(state: &'a State, connect: &'a Connect, waker: Waker) -> Self {
         let frequency = qpc_frequency();
-        let (watcher, loaded) = confirmations.map(Watcher::<Confirmations>::load).unzip();
-        let mut worker = Self {
+        Self {
             state,
             connect,
             waker,
@@ -490,15 +452,10 @@ impl<'a> Worker<'a> {
             retry_scan: 0,
             apps: Vec::new(),
             scan_error: None,
-            file: watcher,
-            file_confirmations: HashMap::new(),
-            file_error: None,
-            next_file_poll: 0,
-        };
-        if let Some(loaded) = loaded {
-            worker.apply_confirmations(loaded);
+            confirmations: None,
+            confirmation_error: None,
+            local: HashMap::new(),
         }
-        worker
     }
 
     fn ticks(&self, d: Duration) -> u64 {
@@ -509,7 +466,7 @@ impl<'a> Worker<'a> {
         now.ticks() / self.ticks(STEP)
     }
 
-    fn step(&mut self) -> Duration {
+    fn step(&mut self, notified: bool) -> Duration {
         // 在读通知与 Hub 前取时刻，保证 advance 不越过尚未读到的事件。
         let now = qpc_now();
         // 新会话仅在枚举时注册通知，尽早注册才能捕获首次活动。
@@ -517,15 +474,26 @@ impl<'a> Worker<'a> {
         if self.rescan {
             self.scan(now.ticks(), true);
         }
-        let mut changed = self.read_hub(now);
+        let changed = self.read_hub(now);
         let (applied, reload) = self.take_confirmations();
-        // 即使保存回执已到达，也先发布本地选择，不能让读回文件拖延切流。
-        if applied {
-            changed |= self.collect(now);
-            self.publish(now, changed);
-            changed = false;
+        // 先切换本地采集；本轮新流须等共享确认就绪才发布首份快照。
+        if applied && !changed {
+            let local = self.collect(now);
+            self.publish(now, local);
         }
-        self.sync_file(now, reload);
+        let retry = self
+            .confirmation_error
+            .as_ref()
+            .is_some_and(|(_, at)| now.ticks() >= *at);
+        if changed || notified || reload || retry {
+            self.confirmation_error = self.sync_confirmations(notified).err().map(|e| {
+                let detail = port_error("sync stream confirmations", &e).to_string();
+                (
+                    IdentifyError::Confirmations(detail),
+                    now.ticks() + self.ticks(RECONNECT),
+                )
+            });
+        }
         let wanted = self.scan_wanted().is_some_and(|at| at <= now);
         self.scan(now.ticks(), wanted);
         self.read_levels();
@@ -568,16 +536,17 @@ impl<'a> Worker<'a> {
             raw,
             identifier,
             streams,
-            file_confirmations,
+            local,
             frequency,
             ..
         } = self;
+        let previous_host = raw.host();
         let mut changed = false;
         raw.poll(now, |event| match event {
             RawEvent::Started { key, format } => {
                 identifier.stream_opened(key, key.opened);
-                if let Some(app) = file_confirmations.get(&key) {
-                    identifier.confirm(key, Some(app.clone()));
+                if let Some(confirmation) = local.get(&key) {
+                    identifier.confirm(key, confirmation.app.clone());
                 }
                 streams.insert(
                     key,
@@ -587,7 +556,6 @@ impl<'a> Worker<'a> {
                         last_block: None,
                         peak: RecentPeak::default(),
                         audible: false,
-                        local: None,
                         #[expect(
                             clippy::expect_used,
                             reason = "stream_opened 已登记该代次，confirm 不移除流"
@@ -643,7 +611,7 @@ impl<'a> Worker<'a> {
                 changed = true;
             }
         });
-        changed
+        changed || previous_host != raw.host()
     }
 
     fn take_confirmations(&mut self) -> (bool, bool) {
@@ -653,16 +621,22 @@ impl<'a> Worker<'a> {
         for confirm in confirms {
             match confirm {
                 Confirm::Apply { key, app } => {
-                    if let Some(stream) = self.streams.get_mut(&key).filter(|s| s.closed.is_none())
-                    {
-                        stream.local = self.file.as_ref().map(|_| LocalConfirmation::Pending);
-                        self.identifier.confirm(key, app);
-                        applied = true;
-                    }
+                    self.identifier.confirm(key, app.clone());
+                    let local = self.local.entry(key).or_default();
+                    local.app = app;
+                    local.pending = true;
+                    applied = true;
                 }
-                Confirm::Finished { key, local } => {
-                    if let Some(stream) = self.streams.get_mut(&key) {
-                        stream.local = Some(local);
+                Confirm::Shared(key) => {
+                    self.local.remove(&key);
+                    reload = true;
+                }
+                Confirm::Failed { key, baseline } => {
+                    if let Some(local) = self.local.get_mut(&key) {
+                        local.pending = false;
+                        if matches!(baseline, Baseline::Known(_)) {
+                            local.baseline = baseline;
+                        }
                     }
                     reload = true;
                 }
@@ -671,59 +645,77 @@ impl<'a> Worker<'a> {
         (applied, reload)
     }
 
-    fn sync_file(&mut self, now: Qpc, reload: bool) {
-        if !reload && now.ticks() < self.next_file_poll {
-            return;
-        }
-        self.next_file_poll = now.ticks() + self.ticks(FILE_POLL);
-        let Some(file) = &mut self.file else { return };
-        // 保存失败时内容可能没变，仍需按写入前的值判断能否恢复跟随文件。
-        if reload {
-            let loaded = file.reload();
-            self.apply_confirmations(loaded);
-        } else if let Some(loaded) = file.poll() {
-            self.apply_confirmations(loaded);
-        }
-    }
-
-    fn apply_confirmations(&mut self, loaded: Result<Confirmations, SettingsError>) {
+    fn sync_confirmations(&mut self, notified: bool) -> windows::core::Result<()> {
+        let Some(host) = self.raw.host() else {
+            self.confirmations = None;
+            return Ok(());
+        };
         let endpoint = self.state.endpoint;
-        self.file_confirmations.clear();
-        match loaded {
-            Ok(confirmations) => {
-                self.file_confirmations.extend(
-                    confirmations
-                        .streams
-                        .into_iter()
-                        .filter(|c| c.endpoint == endpoint)
-                        .map(|c| (c.stream, c.app)),
-                );
-                self.file_error = None;
+        // 暂时没看到流或宿主切换不代表原流已结束。
+        let stale = |key: StreamKey| {
+            if self.streams.get(&key).is_some_and(|s| s.closed.is_none()) {
+                return false;
             }
-            Err(e) => self.file_error = Some(IdentifyError::Confirmations(e.to_string())),
-        }
-        for (&key, stream) in &mut self.streams {
-            if stream.closed.is_some() {
+            if key.owner == host {
+                self.raw.stream_ended(key)
+            } else {
+                key.owner.created < host.created && !host_alive(key.owner)
+            }
+        };
+        self.local.retain(|&key, _| !stale(key));
+        // 登记失败时丢弃旧键，下次重试重新打开。
+        let watcher = match self.confirmations.take() {
+            Some(watcher) => {
+                if notified {
+                    watcher.rearm()?;
+                }
+                watcher
+            }
+            None => StreamConfirmations::watch(endpoint)?,
+        };
+        let watcher = self.confirmations.insert(watcher);
+        let mut result = Ok(());
+        for (&key, stream) in &self.streams {
+            let local = self.local.get_mut(&key);
+            if stream.closed.is_some() || local.as_ref().is_some_and(|l| l.pending) {
                 continue;
             }
-            let persisted = self.file_confirmations.get(&key);
-            if let Some(local) = &stream.local {
-                if self.file_error.is_some()
-                    || matches!(local, LocalConfirmation::Pending)
-                    || matches!(local, LocalConfirmation::Unsaved(base) if base.as_ref() == persisted)
-                {
+            let shared = match watcher.get(key) {
+                Ok(value) => value,
+                Err(e) => {
+                    // 读失败不等于撤销，也不能影响其他流。
+                    result = Err(e);
                     continue;
                 }
-                stream.local = None;
+            };
+            if let Some(local) = local {
+                // 读写均失败时，首次读回的值只作为基准，不是其他接收端的新更正。
+                let Baseline::Known(previous) = &local.baseline else {
+                    local.baseline = Baseline::Known(shared);
+                    continue;
+                };
+                if previous == &shared {
+                    continue;
+                }
+                self.local.remove(&key);
             }
             let current = self
                 .identifier
                 .attribution(key)
                 .and_then(Attribution::user_confirmed);
-            if current != persisted {
-                self.identifier.confirm(key, persisted.cloned());
+            if current != shared.as_ref() {
+                self.identifier.confirm(key, shared);
             }
         }
+
+        if let Ok(keys) = watcher.streams() {
+            for key in keys {
+                if stale(key) {
+                    let _ = StreamConfirmations::set(endpoint, key, None);
+                }
+            }
+        }
+        result
     }
 
     fn scan(&mut self, now: u64, now_due: bool) {
@@ -816,9 +808,10 @@ impl<'a> Worker<'a> {
     }
 
     fn publish(&self, now: Qpc, changed: bool) {
-        let errors: Vec<_> = [&self.scan_error, &self.file_error]
-            .into_iter()
-            .flatten()
+        let errors: Vec<_> = self
+            .scan_error
+            .iter()
+            .chain(self.confirmation_error.as_ref().map(|(error, _)| error))
             .cloned()
             .collect();
         let previous = Arc::clone(&lock(&self.state.observation));

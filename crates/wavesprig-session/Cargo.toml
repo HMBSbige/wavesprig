@@ -28,6 +28,7 @@ features = [
 
 [dev-dependencies]
 tempfile.workspace = true
+wavesprig-win = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

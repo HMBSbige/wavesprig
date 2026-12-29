@@ -1,18 +1,16 @@
 use std::{fmt, str::FromStr};
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
-
 use crate::Qpc;
 
 /// 进程身份。PID 会被复用，因此带上创建时间（FILETIME）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ProcessIdentity {
     pub pid: u32,
     pub created: u64,
 }
 
 /// 共享段重建会重置世代号，即使宿主没变也须用打开时刻区分流。
-/// 场景与设置只接受规范十进制的 slot-generation-pid-created-opened。
+/// OBS 场景和手动确认都使用规范十进制的 slot-generation-pid-created-opened。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StreamKey {
     pub slot: usize,
@@ -73,20 +71,6 @@ fn parse<T: FromStr>(field: Option<&str>) -> Result<T, ParseStreamKeyError> {
         .ok_or(ParseStreamKeyError)
 }
 
-impl Serialize for StreamKey {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for StreamKey {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer)?
-            .parse()
-            .map_err(D::Error::custom)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,9 +88,8 @@ mod tests {
 
     #[test]
     fn stream_key_uses_canonical_text() {
-        let json = format!("\"{TEXT}\"");
-        assert_eq!(serde_json::to_string(&KEY).unwrap(), json);
-        assert_eq!(serde_json::from_str::<StreamKey>(&json).unwrap(), KEY);
+        assert_eq!(KEY.to_string(), TEXT);
+        assert_eq!(TEXT.parse(), Ok(KEY));
         assert!("0-0-0-0-0".parse::<StreamKey>().is_ok());
     }
 

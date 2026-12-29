@@ -790,7 +790,7 @@ impl Page {
         };
         let deadline = settle_deadline();
         let result = observer.confirm(key, app.clone());
-        // 没能保存时也已在本进程生效。
+        // 共享失败不撤销本地更正。
         if !matches!(result, Err(ConfirmError::NoStream(_))) {
             wait_until(deadline, || {
                 observer
