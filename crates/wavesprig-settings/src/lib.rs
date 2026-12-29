@@ -3,20 +3,18 @@
 //! 每端点分流设置与流来源确认的持久化。
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::{self, Write};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 use wavesprig_core::{EndpointId, OutputLayout};
 
+mod file;
 mod streams;
-mod watch;
 
-pub use streams::{Confirmation, Confirmations, ConfirmationsWatcher, Present};
-pub use watch::SettingsWatcher;
+use file::Document;
+pub use file::{SettingsError, Watcher, write_atomic};
+pub use streams::{Confirmation, ConfirmationError, Confirmations, Present};
 
 pub const FOLD_GAIN_DB_RANGE: RangeInclusive<f32> = -60.0..=12.0;
 /// LFE 默认不并入（`lfe_gain_db` 为 `None`），开启并入时的初值。
@@ -123,77 +121,6 @@ impl RouteSettings {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum SettingsError {
-    #[error("read {}: {}", path.display(), io_detail(source))]
-    Read { path: PathBuf, source: io::Error },
-    #[error("{} is corrupt and was left unchanged: {source}", path.display())]
-    Corrupt {
-        path: PathBuf,
-        source: serde_json::Error,
-    },
-    #[error("{} has unsupported version {found} (supported: {supported})", path.display())]
-    UnsupportedVersion {
-        path: PathBuf,
-        found: serde_json::Value,
-        supported: u32,
-    },
-    #[error("write {}: {}", path.display(), io_detail(source))]
-    Write { path: PathBuf, source: io::Error },
-    #[error("lock {}: {}", path.display(), io_detail(source))]
-    Lock { path: PathBuf, source: io::Error },
-}
-
-trait Document: Default + Serialize + serde::de::DeserializeOwned {
-    const VERSION: u32;
-
-    fn normalize(&mut self) {}
-
-    fn from_read(read: io::Result<Option<Vec<u8>>>, path: &Path) -> Result<Self, SettingsError> {
-        let Some(bytes) = read.map_err(|source| SettingsError::Read {
-            path: path.to_owned(),
-            source,
-        })?
-        else {
-            return Ok(Self::default());
-        };
-        let corrupt = |source| SettingsError::Corrupt {
-            path: path.to_owned(),
-            source,
-        };
-        // 先检查版本，避免把未知格式当作损坏文件重建。
-        let document: serde_json::Value = serde_json::from_slice(&bytes).map_err(corrupt)?;
-        let version = document.get("version").unwrap_or(&serde_json::Value::Null);
-        if *version != Self::VERSION {
-            return Err(SettingsError::UnsupportedVersion {
-                path: path.to_owned(),
-                found: version.clone(),
-                supported: Self::VERSION,
-            });
-        }
-        let mut parsed: Self = serde_json::from_value(document).map_err(corrupt)?;
-        parsed.normalize();
-        Ok(parsed)
-    }
-
-    fn save_to(&self, path: &Path) -> Result<(), SettingsError> {
-        let fail = |source| SettingsError::Write {
-            path: path.to_owned(),
-            source,
-        };
-        let json = serde_json::to_vec_pretty(self).map_err(|e| fail(e.into()))?;
-        write_atomic(path, &json).map_err(fail)
-    }
-}
-
-fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
 impl Document for Settings {
     const VERSION: u32 = 1;
 
@@ -206,11 +133,11 @@ impl Document for Settings {
 
 impl Settings {
     pub fn load(path: &Path) -> Result<Self, SettingsError> {
-        Self::from_read(read(path), path)
+        Self::load_from(path)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), SettingsError> {
-        self.save_to(path)
+        self.save_to(path).map(drop)
     }
 
     pub fn route(&self, endpoint: EndpointId) -> RouteSettings {
@@ -218,33 +145,10 @@ impl Settings {
     }
 }
 
-// 系统错误只显示类别与错误码，避免混入系统语言。
-fn io_detail(error: &io::Error) -> String {
-    match error.raw_os_error() {
-        Some(code) => format!("{} (os error {code})", error.kind()),
-        None => error.to_string(),
-    }
-}
-
-fn ensure_parent(path: &Path) -> io::Result<&Path> {
-    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    fs::create_dir_all(dir)?;
-    Ok(dir)
-}
-
-pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
-    let dir = ensure_parent(path)?;
-    let mut temp = NamedTempFile::new_in(dir)?;
-    temp.write_all(data)?;
-    temp.as_file().sync_all()?;
-    let (_file, temp) = temp.keep()?;
-    // 目标正被读取时 persist 会失败，fs::rename 则改用 POSIX 语义替换。
-    fs::rename(&temp, path).inspect_err(|_| _ = fs::remove_file(&temp))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, io};
 
     const ID: EndpointId = EndpointId::from_u128(0x64634a52_d17a_46b5_8915_4c2ee5695a3f);
 
@@ -348,7 +252,7 @@ mod tests {
     fn watcher_reports_changes_only() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested/settings.json");
-        let mut watcher = SettingsWatcher::new(&path);
+        let mut watcher = Watcher::<Settings>::load(&path).0;
         assert!(watcher.poll().is_none());
         let mut settings = Settings::default();
         settings.endpoints.insert(ID, RouteSettings::default());

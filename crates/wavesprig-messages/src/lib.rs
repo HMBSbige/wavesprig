@@ -15,8 +15,8 @@ use wavesprig_deploy::{
 };
 use wavesprig_i18n::{FluentLanguageLoader, Language};
 use wavesprig_session::{
-    AttributionStatus, ConfirmedBy, FailureCode, IdentifyError, Phase, SessionError, SourceError,
-    StopReason,
+    AttributionStatus, ConfirmError, ConfirmedBy, FailureCode, IdentifyError, Phase, SessionError,
+    SourceError, StopReason,
 };
 
 #[derive(RustEmbed)]
@@ -502,10 +502,17 @@ impl Messages {
                         detail = detail.as_str()
                     )
                 }
-                StopReason::Panicked(detail) => {
+                StopReason::CapturePanicked(detail) => {
                     fl!(
                         self.loader,
                         "session-capture-panicked",
+                        detail = detail.as_str()
+                    )
+                }
+                StopReason::ControlPanicked(detail) => {
+                    fl!(
+                        self.loader,
+                        "session-control-panicked",
                         detail = detail.as_str()
                     )
                 }
@@ -553,6 +560,13 @@ impl Messages {
         match app {
             App::SystemSounds => fl!(self.loader, "app-system-sounds"),
             App::Process(name) => name.to_string(),
+        }
+    }
+
+    pub fn confirm_error(&self, error: &ConfirmError) -> String {
+        match error {
+            ConfirmError::NoStream(_) => fl!(self.loader, "confirm-unavailable"),
+            ConfirmError::Save(e) => fl!(self.loader, "confirm-not-saved", error = e.as_str()),
         }
     }
 

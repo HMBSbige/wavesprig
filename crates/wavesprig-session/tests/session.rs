@@ -103,7 +103,7 @@ impl Drop for Host {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct Seen {
     time: u64,
     frame: i64,
@@ -182,6 +182,26 @@ fn assert_level(blocks: &[Seen], expected: [f32; 2]) {
     }
 }
 
+fn assert_timeline(blocks: &[Seen]) {
+    assert!(blocks.len() >= 2);
+    let frequency = qpc_frequency().hz();
+    let block_frames = i64::from(RATE / 100);
+    let block_ticks = block_frames as f64 * (frequency as f64 / f64::from(RATE));
+    // Engine::next_block 仅在积压超过半秒时按整块跳帧。
+    // 阈值处向下取整是合法跳帧的下界，沿用 QPC 换算以涵盖浮点舍入。
+    let min_skipped = (0.5 * frequency as f64 / block_ticks) as i64 * block_frames;
+    for [a, b] in blocks.array_windows() {
+        let frames = b.frame - a.frame;
+        let skipped = frames - a.frames as i64;
+        assert!(
+            skipped == 0 || (skipped >= min_skipped && skipped % block_frames == 0),
+            "非预期跳帧 {skipped}（合法跳帧至少 {min_skipped}）：{a:?} -> {b:?}"
+        );
+        let expected = frames as u64 * frequency / u64::from(RATE);
+        assert!((b.time - a.time).abs_diff(expected) <= 1);
+    }
+}
+
 #[test]
 fn receives_host_data_with_continuous_timestamps() {
     let endpoint = random_endpoint();
@@ -192,20 +212,15 @@ fn receives_host_data_with_continuous_timestamps() {
     let blocks = collect(&rx, Duration::from_secs(1));
     assert!((95..=105).contains(&blocks.len()), "{} 块", blocks.len());
     assert_level(&blocks, [LEFT, RIGHT]);
+    assert_timeline(&blocks);
+    for [a, b] in blocks.array_windows() {
+        assert_eq!(b.frame, a.frame + a.frames as i64);
+    }
 
     let frequency = qpc_frequency().hz();
-    for [a, b] in blocks.array_windows() {
-        assert_eq!((a.frames, a.layout), (480, OutputLayout::Stereo));
-        assert_eq!(b.frame, a.frame + 480);
-        let step = b.time - a.time;
-        let expected = 480 * frequency / u64::from(RATE);
-        assert!(
-            step.abs_diff(expected) <= 1,
-            "时间戳步长 {step}，期望 {expected}"
-        );
-    }
     // 时间戳是经过分流点的时刻，不是交付时刻。
     for block in &blocks {
+        assert_eq!((block.frames, block.layout), (480, OutputLayout::Stereo));
         let lag_ms = (block.delivered - block.time) as f64 * 1000.0 / frequency as f64;
         assert!((50.0..=60.0).contains(&lag_ms), "交付滞后 {lag_ms} ms");
     }
@@ -240,38 +255,62 @@ fn recovers_after_the_capture_thread_stalls() {
     let endpoint = random_endpoint();
     let _host = Host::start(endpoint);
     let (tx, rx) = mpsc::channel();
-    let stall = Arc::new(AtomicBool::new(false));
-    let session = Session::start(config(endpoint), {
-        let stall = Arc::clone(&stall);
-        move |block: &AudioBlock<'_>| {
-            if stall.swap(false, Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(1200));
-            }
-            let _ = tx.send(summarize(block));
-            Ok(())
+    let (release, paused) = mpsc::channel();
+    let (entered, ready) = mpsc::channel();
+    let mut pauses = [OutputLayout::Stereo, OutputLayout::Surround51]
+        .into_iter()
+        .peekable();
+    let session = Session::start(config(endpoint), move |block| {
+        if pauses.next_if_eq(&block.layout).is_some() {
+            let _ = entered.send(());
+            let _ = paused.recv();
         }
+        let _ = tx.send(summarize(block));
+        Ok(())
     })
     .unwrap();
+    // 先于 session 析构，断言失败时也能解除阻塞再等待采集线程退出。
+    let resume = move || release.send(()).unwrap();
+    // 即便首块尚未交回，采集线程也已启动，必须能检测到卡住。
+    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(session.status().capture.state, CaptureState::Running);
+    resume();
     wait_for(&session, "接收", |s| s.phase() == Phase::Receiving);
-    thread::sleep(Duration::from_millis(300));
-    while rx.try_recv().is_ok() {}
-    stall.store(true, Ordering::Relaxed);
+    // 在新布局的首块阻塞，再切回原布局。旧快照值相同，但未采纳最后一次请求。
+    session.set_settings(SettingsSource::Fixed(RouteSettings {
+        output_layout: OutputLayout::Surround51,
+        ..plain_route()
+    }));
+    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        session.status().route.output_layout,
+        OutputLayout::Surround51
+    );
+    session.set_settings(SettingsSource::Fixed(plain_route()));
+    wait_for(&session, "控制线程已恢复原布局", |s| {
+        s.route == plain_route()
+    });
+    let status = session.status();
+    assert!(status.pending || status.capture.stalled);
     wait_for(&session, "报告卡住", |s| s.capture.stalled);
-    assert!(matches!(session.status().phase(), Phase::Error(_)));
+    assert_eq!(
+        session.status().phase(),
+        Phase::Error(SessionError::Stalled)
+    );
+    resume();
     wait_for(&session, "恢复", |s| {
-        !s.capture.stalled && s.phase() == Phase::Receiving
+        !s.pending && s.phase() == Phase::Receiving
     });
     thread::sleep(Duration::from_millis(300));
     let seen: Vec<_> = rx.try_iter().collect();
+    assert_timeline(&seen);
     let jump = seen
-        .windows(2)
-        .position(|pair| pair[1].frame > pair[0].frame + pair[0].frames as i64)
+        .array_windows()
+        .position(|[a, b]| b.frame > a.frame + a.frames as i64)
         .expect("挂起后应跳过积压的帧")
         + 1;
     let frequency = qpc_frequency().hz();
     let ticks = seen[jump].time - seen[jump - 1].time;
-    let frames = (seen[jump].frame - seen[jump - 1].frame) as u64;
-    assert!(ticks.abs_diff(frames * frequency / u64::from(RATE)) <= 1);
     let gap = ticks * 1000 / frequency;
     assert!(gap >= 500, "跳过 {gap} ms");
     assert_level(&seen[jump + 20..], [LEFT, RIGHT]);
@@ -301,6 +340,7 @@ fn settings_file_hot_reloads_and_keeps_last_good_on_error() {
     let path = dir.path().join("settings.json");
     let quiet = RouteSettings {
         output_gain_db: -6.0,
+        volume_follow: VolumeFollow::Mute,
         ..plain_route()
     };
     save(&path, endpoint, quiet);
@@ -309,8 +349,11 @@ fn settings_file_hot_reloads_and_keeps_last_good_on_error() {
         settings: SettingsSource::File(path.clone()),
         ..config(endpoint)
     });
-    wait_for(&session, "接收", |s| s.phase() == Phase::Receiving);
+    wait_for(&session, "接收", |s| {
+        s.phase() == Phase::Receiving && !s.pending
+    });
     assert_eq!(session.status().route, quiet);
+    assert!(session.status().volume.error.is_some());
     thread::sleep(Duration::from_millis(300));
     let half = 10f32.powf(-6.0 / 20.0);
     assert_level(
@@ -324,6 +367,7 @@ fn settings_file_hot_reloads_and_keeps_last_good_on_error() {
     };
     save(&path, endpoint, surround);
     wait_for(&session, "热加载", |s| s.route == surround);
+    assert!(session.status().volume.error.is_none());
     thread::sleep(Duration::from_millis(100));
     let blocks = collect(&rx, Duration::from_millis(300));
     assert!(blocks.iter().all(|b| b.layout == OutputLayout::Surround51));
@@ -338,14 +382,66 @@ fn settings_file_hot_reloads_and_keeps_last_good_on_error() {
     });
     assert_eq!(session.status().route, surround);
 
-    session.set_route(plain_route());
-    wait_for(&session, "固定设置", |s| {
-        s.route == plain_route() && s.settings_error.is_none()
-    });
+    session.set_settings(SettingsSource::File(path.clone()));
+    wait_for(&session, "确认原文件监听", |s| !s.pending);
+    assert_eq!(session.status().route, surround);
+    assert!(session.status().settings_error.is_some());
+
+    session.set_settings(SettingsSource::Fixed(plain_route()));
+    wait_for(&session, "确认固定设置", |s| !s.pending);
+    assert_eq!(session.status().route, plain_route());
+    assert!(session.status().settings_error.is_none());
+
+    save(&path, endpoint, quiet);
     thread::sleep(Duration::from_millis(100));
-    let blocks = collect(&rx, Duration::from_millis(300));
+    let blocks = collect(&rx, Duration::from_millis(600));
     assert!(blocks.iter().all(|b| b.layout == OutputLayout::Stereo));
     assert_level(&blocks, [LEFT, RIGHT]);
+    assert_eq!(session.status().route, plain_route());
+
+    // 重新跟随时读取最新文件，但不能重建引擎、重置帧号或时间戳。
+    session.set_settings(SettingsSource::File(path));
+    wait_for(&session, "确认重新跟随文件", |s| !s.pending);
+    assert_eq!(session.status().route, quiet);
+    assert!(session.status().settings_error.is_none());
+    assert!(session.status().volume.error.is_some());
+    let mut switched = blocks;
+    switched.extend(rx.try_iter());
+    for _ in 0..20 {
+        switched.push(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+    assert_timeline(&switched);
+    assert_level(
+        &collect(&rx, Duration::from_millis(300)),
+        [LEFT * half, RIGHT * half],
+    );
+}
+
+#[test]
+fn first_settings_file_read_falls_back_to_defaults_and_recovers() {
+    let endpoint = random_endpoint();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    for settings in [
+        SettingsSource::File(path.clone()),
+        SettingsSource::Fixed(plain_route()),
+    ] {
+        std::fs::write(&path, b"{ broken").unwrap();
+        let (session, _rx) = start(SessionConfig {
+            settings,
+            ..config(endpoint)
+        });
+        wait_for(&session, "初始设置", |s| !s.pending);
+        session.set_settings(SettingsSource::File(path.clone()));
+        wait_for(&session, "确认首次文件读取", |s| !s.pending);
+        assert_eq!(session.status().route, RouteSettings::default());
+        assert!(session.status().settings_error.is_some());
+
+        save(&path, endpoint, plain_route());
+        wait_for(&session, "文件恢复后清错", |s| {
+            s.route == plain_route() && s.settings_error.is_none() && !s.pending
+        });
+    }
 }
 
 #[test]

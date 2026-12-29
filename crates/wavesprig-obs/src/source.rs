@@ -295,7 +295,7 @@ impl Manager {
                     session.set_scope(config.scope.clone());
                 }
                 if let Some(route) = config.route.filter(|r| running.route != Some(*r)) {
-                    session.set_route(route);
+                    session.set_settings(SettingsSource::Fixed(route));
                 }
             }
             self.running = Some(Arc::clone(config));

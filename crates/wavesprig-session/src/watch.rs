@@ -17,7 +17,7 @@ use wavesprig_identify::{
     AUDIBLE_PEAK, Attribution, Identifier, SessionActivated, SessionId, SessionState, Snapshot,
     Status,
 };
-use wavesprig_settings::{Confirmations, ConfirmationsWatcher, Present, SettingsError};
+use wavesprig_settings::{ConfirmationError, Confirmations, Present, SettingsError, Watcher};
 use wavesprig_shm::{qpc_frequency, qpc_now};
 use wavesprig_win::{Endpoints, SessionScanner, port_error};
 use windows::Win32::Foundation::RPC_E_DISCONNECTED;
@@ -103,12 +103,12 @@ pub enum IdentifyError {
     Stopped(String),
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ConfirmError {
-    #[error("stream {0} is not open")]
+    #[error("stream {0} is not available for confirmation")]
     NoStream(StreamKey),
     #[error("confirmation applies here but wasn't saved: {0}")]
-    Save(SettingsError),
+    Save(String),
 }
 
 pub(crate) trait Subscriber: Send + Sync {
@@ -251,14 +251,21 @@ impl Observer {
             };
             Confirmations::update(path, self.endpoint(), &present, key, app.clone())
         });
+        let (local, result) = match saved {
+            None | Some(Ok(())) => (LocalConfirmation::UntilReadable, Ok(())),
+            Some(Err(ConfirmationError::Unavailable(e))) => (
+                LocalConfirmation::UntilReadable,
+                Err(ConfirmError::Save(e.to_string())),
+            ),
+            Some(Err(ConfirmationError::NotSaved { previous, source })) => (
+                LocalConfirmation::Unsaved(previous),
+                Err(ConfirmError::Save(source.to_string())),
+            ),
+        };
         let state = &self.0.state;
-        lock(&state.inbox).push(Confirm {
-            key,
-            app,
-            saved: matches!(saved, Some(Ok(()))),
-        });
+        lock(&state.inbox).push(Confirm { key, app, local });
         state.wake();
-        saved.transpose().map(drop).map_err(ConfirmError::Save)
+        result
     }
 
     pub(crate) fn subscribe(&self, subscriber: Weak<dyn Subscriber>) {
@@ -323,7 +330,13 @@ impl Drop for Inner {
 struct Confirm {
     key: StreamKey,
     app: Option<App>,
-    saved: bool,
+    local: LocalConfirmation,
+}
+
+// 已确认的值（含明确清除）只保存在 Identifier；这里只记何时恢复跟随文件。
+enum LocalConfirmation {
+    UntilReadable,
+    Unsaved(Option<App>),
 }
 
 struct State {
@@ -402,8 +415,7 @@ struct Tracked {
     last_block: Option<Qpc>,
     peak: RecentPeak,
     audible: bool,
-    // 文件不可读时只保留本进程的确认，随流一起过期。
-    local: bool,
+    local: Option<LocalConfirmation>,
     attribution: Attribution,
 }
 
@@ -423,7 +435,8 @@ struct Worker<'a> {
     retry_scan: u64,
     apps: Vec<RunningApp>,
     scan_error: Option<IdentifyError>,
-    file: Option<(ConfirmationsWatcher, HashMap<StreamKey, App>)>,
+    file: Option<Watcher<Confirmations>>,
+    file_confirmations: HashMap<StreamKey, App>,
     file_error: Option<IdentifyError>,
     next_file_poll: u64,
 }
@@ -436,6 +449,7 @@ impl<'a> Worker<'a> {
         confirmations: Option<PathBuf>,
     ) -> Self {
         let frequency = qpc_frequency();
+        let (watcher, loaded) = confirmations.map(Watcher::<Confirmations>::load).unzip();
         let mut worker = Self {
             state,
             connect,
@@ -456,12 +470,14 @@ impl<'a> Worker<'a> {
             retry_scan: 0,
             apps: Vec::new(),
             scan_error: None,
-            file: confirmations.map(|path| (ConfirmationsWatcher::new(path), HashMap::new())),
+            file: watcher,
+            file_confirmations: HashMap::new(),
             file_error: None,
             next_file_poll: 0,
         };
-        // 先建监视器，避免漏掉首次读取期间的修改。
-        worker.reload_confirmations();
+        if let Some(loaded) = loaded {
+            worker.apply_confirmations(loaded);
+        }
         worker
     }
 
@@ -485,7 +501,7 @@ impl<'a> Worker<'a> {
         self.take_confirmations();
         if now.ticks() >= self.next_file_poll {
             self.next_file_poll = now.ticks() + self.ticks(FILE_POLL);
-            if let Some(loaded) = self.file.as_mut().and_then(|(watcher, _)| watcher.poll()) {
+            if let Some(loaded) = self.file.as_mut().and_then(Watcher::poll) {
                 self.apply_confirmations(loaded);
             }
         }
@@ -531,7 +547,7 @@ impl<'a> Worker<'a> {
             raw,
             identifier,
             streams,
-            file,
+            file_confirmations,
             frequency,
             ..
         } = self;
@@ -539,7 +555,7 @@ impl<'a> Worker<'a> {
         raw.poll(now, |event| match event {
             RawEvent::Started { key, format } => {
                 identifier.stream_opened(key, key.opened);
-                if let Some(app) = file.as_ref().and_then(|(_, f)| f.get(&key)) {
+                if let Some(app) = file_confirmations.get(&key) {
                     identifier.confirm(key, Some(app.clone()));
                 }
                 streams.insert(
@@ -550,7 +566,7 @@ impl<'a> Worker<'a> {
                         last_block: None,
                         peak: RecentPeak::default(),
                         audible: false,
-                        local: false,
+                        local: None,
                         #[expect(
                             clippy::expect_used,
                             reason = "stream_opened 已登记该代次，confirm 不移除流"
@@ -611,36 +627,27 @@ impl<'a> Worker<'a> {
 
     fn take_confirmations(&mut self) {
         let confirms = mem::take(&mut *lock(&self.state.inbox));
-        let mut saved = false;
-        for confirm in confirms {
-            if let Some(stream) = self.streams.get_mut(&confirm.key) {
-                self.identifier.confirm(confirm.key, confirm.app);
-                stream.local = true;
-            }
-            saved |= confirm.saved;
-        }
-        if saved {
-            self.reload_confirmations();
-        }
-    }
-
-    fn reload_confirmations(&mut self) {
-        let Some((watcher, _)) = &self.file else {
+        if confirms.is_empty() {
             return;
-        };
-        let loaded = Confirmations::load(watcher.path());
-        self.apply_confirmations(loaded);
+        }
+        for Confirm { key, app, local } in confirms {
+            if let Some(stream) = self.streams.get_mut(&key).filter(|s| s.closed.is_none()) {
+                stream.local = Some(local);
+                self.identifier.confirm(key, app);
+            }
+        }
+        if let Some(watcher) = &mut self.file {
+            let loaded = watcher.reload();
+            self.apply_confirmations(loaded);
+        }
     }
 
     fn apply_confirmations(&mut self, loaded: Result<Confirmations, SettingsError>) {
-        let Some((_, file)) = &mut self.file else {
-            return;
-        };
-        file.clear();
         let endpoint = self.state.endpoint;
+        self.file_confirmations.clear();
         match loaded {
             Ok(confirmations) => {
-                file.extend(
+                self.file_confirmations.extend(
                     confirmations
                         .streams
                         .into_iter()
@@ -652,19 +659,24 @@ impl<'a> Worker<'a> {
             Err(e) => self.file_error = Some(IdentifyError::Confirmations(e.to_string())),
         }
         for (&key, stream) in &mut self.streams {
-            if self.file_error.is_none() {
-                stream.local = false;
-            }
-            if stream.closed.is_some() || stream.local {
+            if stream.closed.is_some() {
                 continue;
             }
-            let wanted = file.get(&key);
+            let persisted = self.file_confirmations.get(&key);
+            if let Some(local) = &stream.local {
+                if self.file_error.is_some()
+                    || matches!(local, LocalConfirmation::Unsaved(base) if base.as_ref() == persisted)
+                {
+                    continue;
+                }
+                stream.local = None;
+            }
             let current = self
                 .identifier
                 .attribution(key)
                 .and_then(Attribution::user_confirmed);
-            if current != wanted {
-                self.identifier.confirm(key, wanted.cloned());
+            if current != persisted {
+                self.identifier.confirm(key, persisted.cloned());
             }
         }
     }

@@ -134,7 +134,7 @@ impl Monitor {
     }
 
     pub(crate) fn set_route(&self, route: RouteSettings) {
-        self.session.set_route(route);
+        self.session.set_settings(SettingsSource::Fixed(route));
     }
 
     pub(crate) fn set_scope(&self, scope: CaptureScope) {

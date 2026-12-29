@@ -81,7 +81,7 @@ fn observation(identifier: &Identifier<StreamKey>, key: StreamKey) -> Observatio
 }
 
 fn posted_keys(scope: &Scope) -> Option<BTreeSet<StreamKey>> {
-    match lock(&scope.mailbox).take()?.1 {
+    match scope.try_take()?.1 {
         Posted::Streams {
             endpoint: Some(ENDPOINT),
             keys,
@@ -104,7 +104,7 @@ fn guesses_count_only_when_accepted_and_withdrawals_remove_the_stream() {
         let mut config = rule(CaptureMode::Include, &["a.exe"]);
         config.rule.accept_guesses = accept_guesses;
         let scope = Scope::new(&config);
-        lock(&scope.mailbox).take();
+        scope.try_take();
         scope.set(&config, 0, Some(ENDPOINT), None);
         assert_eq!(posted_keys(&scope), Some(BTreeSet::new()));
         scope
@@ -383,10 +383,16 @@ fn status_is_pending_until_it_reflects_the_new_scope() {
             (CaptureScope::default(), Phase::Receiving),
         ] {
             recorder.session.set_scope(scope);
-            assert!(recorder.status().pending);
             assert_eq!(settled().phase(), phase);
         }
     }
+    // 端点订阅错误可以恢复。控制线程还在运行时，不能把未处理的新设置当作已生效。
+    let shared = &recorder.session.shared;
+    lock(&shared.control).error = Some("endpoint subscription".into());
+    shared
+        .settings_requested
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    assert!(recorder.status().pending);
     // 模拟并发投递时旧代次排到末尾；随后投递路由作为已处理的标记。
     recorder
         .session
@@ -397,7 +403,9 @@ fn status_is_pending_until_it_reflects_the_new_scope() {
         output_gain_db: -3.0,
         ..Default::default()
     };
-    recorder.session.set_route(route);
+    recorder
+        .session
+        .set_settings(crate::SettingsSource::Fixed(route));
     wait_until("处理迟到的请求", SECOND, || {
         (recorder.status().route == route).then_some(())
     });

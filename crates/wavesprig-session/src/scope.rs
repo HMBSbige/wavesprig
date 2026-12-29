@@ -65,7 +65,7 @@ impl Posted {
 
 pub(crate) struct Scope {
     /// 待采集线程取走的最新代次与选择。
-    pub mailbox: Mutex<Option<(u64, Posted)>>,
+    mailbox: Mutex<Option<(u64, Posted)>>,
     state: Mutex<ScopeState>,
 }
 
@@ -86,6 +86,10 @@ impl Scope {
                 status: ScopeStatus::default(),
             }),
         })
+    }
+
+    pub(crate) fn try_take(&self) -> Option<(u64, Posted)> {
+        self.mailbox.try_lock().ok()?.take()
     }
 
     pub(crate) fn set(

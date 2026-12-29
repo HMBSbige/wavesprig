@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use wavesprig_core::EndpointId;
-use wavesprig_settings::{RouteSettings, Settings, SettingsError, SettingsWatcher};
+use wavesprig_settings::{RouteSettings, Settings, SettingsError, Watcher};
 use wavesprig_win::io_error;
 
 use crate::model::{SettingsProblem, SettingsView};
 
 pub(crate) struct SettingsModel {
-    watcher: SettingsWatcher,
+    watcher: Watcher<Settings>,
     saved: Settings,
     current: Settings,
     problem: Option<SettingsProblem>,
@@ -21,7 +21,7 @@ pub(crate) struct SettingsModel {
 
 impl SettingsModel {
     pub(crate) fn load(path: impl Into<PathBuf>) -> Self {
-        let watcher = SettingsWatcher::new(path);
+        let (watcher, loaded) = Watcher::<Settings>::load(path);
         let mut model = Self {
             saved: Settings::default(),
             current: Settings::default(),
@@ -29,7 +29,7 @@ impl SettingsModel {
             changed_on_disk: false,
             watcher,
         };
-        model.apply(Settings::load(model.watcher.path()));
+        model.apply(loaded);
         model
     }
 
@@ -83,21 +83,18 @@ impl SettingsModel {
         ) {
             return;
         }
-        match self.current.save(self.path()) {
+        match self.watcher.save(&self.current) {
             Ok(()) => {
                 self.saved.clone_from(&self.current);
                 self.problem = None;
                 self.changed_on_disk = false;
-                // 以刚写入的文件为基准，不把自己的保存当作外部修改。
-                self.watcher = SettingsWatcher::new(self.path());
             }
             Err(e) => self.problem = Some(SettingsProblem::SaveFailed(e.to_string())),
         }
     }
 
     pub(crate) fn revert(&mut self) {
-        self.watcher = SettingsWatcher::new(self.path());
-        let loaded = Settings::load(self.path());
+        let loaded = self.watcher.reload();
         if loaded.is_err() {
             self.current.clone_from(&self.saved);
         }

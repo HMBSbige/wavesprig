@@ -1,7 +1,6 @@
 //! COM 对象在控制线程上创建和释放，MTA 由 [`Endpoints`] 保持；系统通知回调只投递消息。
 
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -10,18 +9,16 @@ use wavesprig_core::EndpointId;
 use wavesprig_deploy::ports::StateStore;
 use wavesprig_dsp::db_to_gain;
 use wavesprig_identify::CaptureMode;
-use wavesprig_settings::{RouteSettings, Settings, SettingsWatcher, VolumeFollow};
+use wavesprig_settings::{RouteSettings, Settings, VolumeFollow, Watcher};
 use wavesprig_win::{
     EndpointEvent, EndpointWatcher, Endpoints, RegistryStore, VolumeLevel, VolumeWatcher,
     port_error,
 };
 
 use crate::scope::CaptureScope;
-use crate::status::VolumeStatus;
+use crate::status::{StopReason, VolumeStatus};
 use crate::watch::{Observer, Registry, Subscriber};
-use crate::{
-    EndpointChoice, SessionConfig, SettingsSource, Shared, Target, lock, mix_config, panic_message,
-};
+use crate::{EndpointChoice, SessionConfig, SettingsSource, Shared, lock, panic_message};
 
 const SETTINGS_POLL: Duration = Duration::from_millis(250);
 /// 重试失败的系统调用与刷新部署状态的间隔。
@@ -29,7 +26,7 @@ const RETRY: Duration = Duration::from_secs(2);
 
 pub(crate) enum Message {
     Stop,
-    Route(RouteSettings),
+    Settings(SettingsSource, u64),
     Scope(CaptureScope, u64),
     Endpoint(EndpointEvent),
     Volume,
@@ -38,19 +35,21 @@ pub(crate) enum Message {
 #[derive(Clone, Debug)]
 pub(crate) struct ControlReport {
     pub endpoint: Option<EndpointId>,
+    /// 每次应用路由都递增，包括文件热更新和端点切换。0 表示尚未初始化。
+    pub route_revision: u64,
     pub route: RouteSettings,
     pub settings_error: Option<String>,
     pub volume: VolumeStatus,
     pub deployed: Option<bool>,
     pub error: Option<String>,
-    // 首次发布前的快照不能用于判断范围是否已生效。
-    pub published: bool,
+    pub settings_request: u64,
 }
 
 impl ControlReport {
     pub(crate) fn new(route: RouteSettings) -> Self {
         Self {
             endpoint: None,
+            route_revision: 0,
             route,
             settings_error: None,
             volume: VolumeStatus {
@@ -60,7 +59,7 @@ impl ControlReport {
             },
             deployed: None,
             error: None,
-            published: false,
+            settings_request: 0,
         }
     }
 }
@@ -78,21 +77,37 @@ pub(crate) fn run(
         control.run(rx);
     }));
     if let Err(payload) = result {
-        let mut report = lock(&shared.control);
-        report.error = Some(format!(
-            "control thread panicked: {}",
-            panic_message(&*payload)
-        ));
-        report.published = true;
+        shared.stop_capture(StopReason::ControlPanicked(panic_message(&*payload)));
     }
 }
 
 enum SettingsState {
     Fixed(RouteSettings),
     File {
-        watcher: SettingsWatcher,
+        watcher: Watcher<Settings>,
         settings: Settings,
+        next_poll: Instant,
     },
+}
+
+impl SettingsState {
+    fn load(source: SettingsSource) -> (Self, Option<String>) {
+        match source {
+            SettingsSource::Fixed(route) => (Self::Fixed(route), None),
+            SettingsSource::File(path) => {
+                let (watcher, loaded) = Watcher::<Settings>::load(path);
+                let error = loaded.as_ref().err().map(ToString::to_string);
+                (
+                    Self::File {
+                        watcher,
+                        settings: loaded.unwrap_or_default(),
+                        next_poll: Instant::now() + SETTINGS_POLL,
+                    },
+                    error,
+                )
+            }
+        }
+    }
 }
 
 struct Control<'a> {
@@ -102,13 +117,11 @@ struct Control<'a> {
     choice: EndpointChoice,
     settings: SettingsState,
     scope: CaptureScope,
-    generation: u64,
+    scope_request: u64,
     observer: Option<Observer>,
     report: ControlReport,
-    sent: Option<Target>,
     endpoints: Option<(Endpoints, EndpointWatcher)>,
     volume: Option<VolumeWatcher>,
-    next_retry: Instant,
 }
 
 impl<'a> Control<'a> {
@@ -119,19 +132,8 @@ impl<'a> Control<'a> {
         tx: Sender<Message>,
     ) -> Self {
         let mut report = lock(&shared.control).clone();
-        report.published = true;
-        let settings = match config.settings {
-            SettingsSource::Fixed(route) => SettingsState::Fixed(route),
-            SettingsSource::File(path) => {
-                // 先建监视器，再读文件，避免漏掉读取期间的修改。
-                let watcher = SettingsWatcher::new(path);
-                let settings = Settings::load(watcher.path()).unwrap_or_else(|e| {
-                    report.settings_error = Some(e.to_string());
-                    Settings::default()
-                });
-                SettingsState::File { watcher, settings }
-            }
-        };
+        let (settings, error) = SettingsState::load(config.settings);
+        report.settings_error = error;
         Self {
             shared,
             registry,
@@ -139,13 +141,11 @@ impl<'a> Control<'a> {
             choice: config.endpoint,
             settings,
             scope: config.scope,
-            generation: 0,
+            scope_request: 0,
             observer: None,
             report,
-            sent: None,
             endpoints: None,
             volume: None,
-            next_retry: Instant::now(),
         }
     }
 
@@ -156,32 +156,45 @@ impl<'a> Control<'a> {
             EndpointChoice::Default => self.default_endpoint(),
         };
         self.set_endpoint(endpoint);
-        self.next_retry = Instant::now() + RETRY;
+        self.publish();
     }
 
     fn run(&mut self, rx: &Receiver<Message>) {
+        // 控制时间只向前推进；通知不会重置文件检查或重试的截止时间。
+        let mut now = Instant::now();
+        let mut next_retry = now + RETRY;
         loop {
-            let timeout = match self.settings {
-                SettingsState::File { .. } => SETTINGS_POLL,
-                SettingsState::Fixed(_) => RETRY,
+            now = now.max(Instant::now());
+            let deadline = match self.settings {
+                SettingsState::File { next_poll, .. } => next_poll.min(next_retry),
+                SettingsState::Fixed(_) => next_retry,
             };
-            match rx.recv_timeout(timeout) {
+            match rx.recv_timeout(deadline.saturating_duration_since(now)) {
                 Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => return,
-                Ok(Message::Route(route)) => self.set_route(route),
-                // 并发 set_scope 的投递顺序可能与取代次的顺序不同。
-                Ok(Message::Scope(_, generation)) if generation <= self.generation => continue,
-                Ok(Message::Scope(scope, generation)) => {
+                Ok(Message::Settings(settings, generation))
+                    if generation > self.report.settings_request =>
+                {
+                    self.report.settings_request = generation;
+                    self.set_settings(settings);
+                }
+                Ok(Message::Scope(scope, generation)) if generation > self.scope_request => {
                     self.scope = scope;
-                    self.generation = generation;
+                    self.scope_request = generation;
                     self.apply_scope();
                 }
+                // 并发投递可能乱序；忽略落后请求，但仍检查定时任务。
                 Ok(Message::Endpoint(event)) => self.on_endpoint_event(&event),
-                Ok(Message::Volume) => self.refresh_volume(),
-                Err(RecvTimeoutError::Timeout) => {}
+                Ok(Message::Volume) => {
+                    self.refresh_volume();
+                    self.publish();
+                }
+                Ok(Message::Settings(..) | Message::Scope(..)) | Err(RecvTimeoutError::Timeout) => {
+                }
             }
-            self.poll_settings();
-            if Instant::now() >= self.next_retry {
-                self.next_retry = Instant::now() + RETRY;
+            now = now.max(Instant::now());
+            self.poll_settings(now);
+            if now >= next_retry {
+                next_retry = now + RETRY;
                 self.retry();
             }
         }
@@ -252,7 +265,7 @@ impl<'a> Control<'a> {
 
     /// 首次调用总会发出目标，让采集线程开始工作。
     fn set_endpoint(&mut self, endpoint: Option<EndpointId>) {
-        if self.sent.is_some() && endpoint == self.report.endpoint {
+        if self.report.route_revision != 0 && self.report.endpoint == endpoint {
             return;
         }
         self.report.endpoint = endpoint;
@@ -261,23 +274,38 @@ impl<'a> Control<'a> {
         self.apply_scope();
         self.subscribe_volume();
         self.refresh_deployed();
-        self.publish();
     }
 
     fn follow(&self) -> VolumeFollow {
         self.report.route.volume_follow
     }
 
-    fn set_route(&mut self, route: RouteSettings) {
-        self.settings = SettingsState::Fixed(route);
-        self.report.settings_error = None;
+    fn set_settings(&mut self, source: SettingsSource) {
+        // 重复指定同一文件仍是原监听，不能丢失读取失败前的有效设置。
+        let same_file = matches!(
+            (&self.settings, &source),
+            (SettingsState::File { watcher, .. }, SettingsSource::File(path))
+                if watcher.path() == path
+        );
+        if !same_file {
+            (self.settings, self.report.settings_error) = SettingsState::load(source);
+        }
         self.route_changed();
     }
 
-    fn poll_settings(&mut self) {
-        let SettingsState::File { watcher, settings } = &mut self.settings else {
+    fn poll_settings(&mut self, now: Instant) {
+        let SettingsState::File {
+            watcher,
+            settings,
+            next_poll,
+        } = &mut self.settings
+        else {
             return;
         };
+        if now < *next_poll {
+            return;
+        }
+        *next_poll = now + SETTINGS_POLL;
         match watcher.poll() {
             None => return,
             Some(Ok(loaded)) => {
@@ -307,15 +335,7 @@ impl<'a> Control<'a> {
         };
         route.normalize();
         self.report.route = route;
-        let target = Target {
-            endpoint: self.report.endpoint,
-            mix: mix_config(&route),
-        };
-        if self.sent != Some(target) {
-            *lock(&self.shared.target) = Some(target);
-            self.sent = Some(target);
-        }
-        self.apply_gain();
+        self.report.route_revision += 1;
     }
 
     // 旧观察者退出前可能回调本会话，释放时不得持锁。
@@ -338,7 +358,7 @@ impl<'a> Control<'a> {
         }
         self.shared.scope.set(
             &self.scope,
-            self.generation,
+            self.scope_request,
             endpoint,
             self.observer.as_ref(),
         );
@@ -348,7 +368,6 @@ impl<'a> Control<'a> {
         self.volume = None;
         self.report.volume.error = None;
         if self.follow() == VolumeFollow::Ignore {
-            self.apply_gain();
             return;
         }
         let (Some((endpoints, _)), Some(id)) = (&self.endpoints, self.report.endpoint) else {
@@ -385,14 +404,6 @@ impl<'a> Control<'a> {
                 self.report.volume.error = Some(port_error("read endpoint volume", &e).to_string());
             }
         }
-        self.apply_gain();
-        self.publish();
-    }
-
-    fn apply_gain(&mut self) {
-        let gain = follow_gain(self.follow(), self.report.volume.level);
-        self.report.volume.gain = gain;
-        self.shared.gain.store(gain.to_bits(), Ordering::Relaxed);
     }
 
     fn refresh_deployed(&mut self) {
@@ -404,7 +415,8 @@ impl<'a> Control<'a> {
         });
     }
 
-    fn publish(&self) {
+    fn publish(&mut self) {
+        self.report.volume.gain = follow_gain(self.follow(), self.report.volume.level);
         *lock(&self.shared.control) = self.report.clone();
     }
 }

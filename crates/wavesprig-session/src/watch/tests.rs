@@ -80,6 +80,8 @@ fn first_step_publishes_even_when_nothing_is_observed() {
 // 两个独立的注册表通过确认文件同步，模拟两个进程。
 #[test]
 fn confirmations_are_shared_through_the_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+
     let endpoint = random_endpoint();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("streams.json");
@@ -102,8 +104,44 @@ fn confirmations_are_shared_through_the_file() {
         });
     };
     confirmed_in(&obs, Some("a.exe"));
-    obs.confirm(key, Some(app("b.exe"))).unwrap();
-    confirmed_in(&gui, Some("b.exe"));
+
+    // A 已写入但回执尚未处理；其他进程写入 B 后，本地选择（或清除）因文件被占用而失败。
+    for wanted in [Some("c.exe"), None] {
+        obs.confirm(key, Some(app("b.exe"))).unwrap();
+        let held = fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let present = Present {
+            host: key.owner,
+            streams: &[key],
+            observed: key.opened,
+        };
+        let Err(ConfirmationError::NotSaved { previous, .. }) =
+            Confirmations::update(&path, endpoint, &present, key, wanted.map(app))
+        else {
+            panic!("替换被占用的文件应失败")
+        };
+        drop(held);
+        lock(&gui.0.state.inbox).extend([
+            Confirm {
+                key,
+                app: Some(app("a.exe")),
+                local: LocalConfirmation::UntilReadable,
+            },
+            Confirm {
+                key,
+                app: wanted.map(app),
+                local: LocalConfirmation::Unsaved(previous),
+            },
+        ]);
+        gui.0.state.wake();
+        confirmed_in(&gui, wanted);
+        confirmed_in(&obs, Some("b.exe"));
+        obs.confirm(key, Some(app("a.exe"))).unwrap();
+        confirmed_in(&gui, Some("a.exe"));
+    }
 
     let unreadable = |contents: &[u8]| {
         fs::write(&path, contents).unwrap();
@@ -116,6 +154,20 @@ fn confirmations_are_shared_through_the_file() {
         }
     };
     unreadable(b"{ broken");
+    let held = fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    assert!(matches!(
+        gui.confirm(key, Some(app("b.exe"))),
+        Err(ConfirmError::Save(_))
+    ));
+    confirmed_in(&gui, Some("b.exe"));
+    drop(held);
+    fs::remove_file(&path).unwrap();
+    confirmed_in(&gui, None);
+
     gui.confirm(key, Some(app("a.exe"))).unwrap();
     for observer in [&gui, &obs] {
         confirmed_in(observer, Some("a.exe"));
@@ -124,15 +176,14 @@ fn confirmations_are_shared_through_the_file() {
         });
     }
 
+    let saved = fs::read(&path).unwrap();
     unreadable(br#"{ "version": 99 }"#);
     let result = gui.confirm(key, Some(app("b.exe")));
     assert!(matches!(result, Err(ConfirmError::Save(_))), "{result:?}");
     confirmed_in(&gui, Some("b.exe"));
-    thread::sleep(SECOND / 2);
-    assert_eq!(
-        observed(&obs, key).unwrap().attribution.user_confirmed(),
-        None
-    );
+    confirmed_in(&obs, None);
+    fs::write(&path, saved).unwrap();
+    confirmed_in(&gui, Some("a.exe"));
 }
 
 fn started_by(stream: &ObservedStream) -> Option<&App> {

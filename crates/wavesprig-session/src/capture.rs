@@ -1,6 +1,6 @@
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use wavesprig_capture::{AudioBlock, Engine, EngineStatus, HubDiagnostics, HubSource, SourceError};
@@ -12,8 +12,8 @@ use windows::core::h;
 
 use crate::os::Timer;
 use crate::scope::Posted;
-use crate::status::{CaptureHealth, CaptureState, StopReason};
-use crate::{Shared, SinkError, lock, panic_message};
+use crate::status::StopReason;
+use crate::{Shared, SinkError, lock, mix_config, panic_message};
 
 type OpenHub = Box<dyn FnMut() -> Result<Arc<dyn SharedMemory>, SourceError> + Send>;
 type HostAlive = fn(ProcessIdentity) -> bool;
@@ -26,8 +26,9 @@ const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CaptureReport {
-    pub health: CaptureHealth,
+    pub stopped: Option<StopReason>,
     pub endpoint: Option<EndpointId>,
+    pub route_revision: u64,
     /// 已采用的采集范围的代次。
     pub scope: u64,
     pub engine: Option<EngineStatus>,
@@ -43,10 +44,10 @@ pub(crate) fn run(
     let reason = panic::catch_unwind(AssertUnwindSafe(|| {
         run_loop(shared, timer, &mut report, &mut sink)
     }))
-    .unwrap_or_else(|payload| StopReason::Panicked(panic_message(&*payload)));
+    .unwrap_or_else(|payload| StopReason::CapturePanicked(panic_message(&*payload)));
     // sink 的析构也可能 panic，同样捕获。
     let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(sink)));
-    report.health.state = CaptureState::Stopped(reason);
+    report.stopped = Some(reason);
     *lock(&shared.capture) = Arc::new(report);
 }
 
@@ -62,18 +63,18 @@ fn run_loop(
     let mut engine: Option<HubEngine> = None;
     let mut posted = Posted::NOTHING;
     let mut next_publish = 0;
-    report.health.state = CaptureState::Running;
     loop {
-        match timer.wait(PERIOD, &shared.stop) {
-            Ok(false) => {}
-            Ok(true) => return StopReason::Requested,
-            Err(e) => return StopReason::Timer(port_error("wait for the timer", &e).to_string()),
+        if let Err(e) = timer.wait(PERIOD, &shared.stop) {
+            return StopReason::Timer(port_error("wait for the timer", &e).to_string());
+        }
+        if let Some(reason) = shared.stop_reason.get() {
+            return reason.clone();
         }
         let now = qpc_now();
         shared.heartbeat.store(now.ticks(), Ordering::Relaxed);
 
         // 范围或目标生效后立即发布，以便调用方确认代次。
-        if let Some((generation, next)) = try_take(&shared.scope.mailbox) {
+        if let Some((generation, next)) = shared.scope.try_take() {
             posted = next;
             report.scope = generation;
             next_publish = 0;
@@ -81,34 +82,46 @@ fn run_loop(
                 engine.set_selection(posted.selection(report.endpoint));
             }
         }
-        if let Some(target) = try_take(&shared.target) {
-            if let Some(engine) = &mut engine
-                && report.endpoint == target.endpoint
-            {
-                engine.set_mix(target.mix);
-            } else {
-                engine = Some(Engine::new(
-                    endpoint_hub(target.endpoint),
-                    shared.frequency,
-                    shared.sample_rate,
-                    target.mix,
-                    posted.selection(target.endpoint),
-                ));
+        // 只拷贝同一份快照中的路由和增益，释放锁后再调整引擎。
+        let control = shared
+            .control
+            .try_lock()
+            .ok()
+            .map(|c| (c.route_revision, c.endpoint, c.route, c.volume.gain));
+        if let Some((revision, endpoint, route, gain)) = control {
+            if revision != report.route_revision {
+                let mix = mix_config(&route);
+                if let Some(engine) = &mut engine
+                    && report.endpoint == endpoint
+                {
+                    engine.set_mix(mix);
+                } else {
+                    engine = Some(Engine::new(
+                        endpoint_hub(endpoint),
+                        shared.frequency,
+                        shared.sample_rate,
+                        mix,
+                        posted.selection(endpoint),
+                    ));
+                }
+                report.endpoint = endpoint;
+                report.route_revision = revision;
+                next_publish = 0;
             }
-            report.endpoint = target.endpoint;
-            next_publish = 0;
+            if let Some(engine) = &mut engine {
+                engine.set_endpoint_gain(gain);
+            }
         }
 
         if let Some(engine) = &mut engine {
-            engine.set_endpoint_gain(f32::from_bits(shared.gain.load(Ordering::Relaxed)));
             while let Some(block) = engine.next_block(now) {
                 match panic::catch_unwind(AssertUnwindSafe(|| sink(&block))) {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => return StopReason::Sink(e.to_string()),
                     Err(payload) => return StopReason::SinkPanicked(panic_message(&*payload)),
                 }
-                if shared.stopping.load(Ordering::Acquire) {
-                    return StopReason::Requested;
+                if let Some(reason) = shared.stop_reason.get() {
+                    return reason.clone();
                 }
             }
         }
@@ -125,11 +138,6 @@ fn run_loop(
             }
         }
     }
-}
-
-/// 投递方正持有锁时留待下次唤醒，不等待。
-fn try_take<T>(slot: &Mutex<Option<T>>) -> Option<T> {
-    slot.try_lock().ok()?.take()
 }
 
 /// 没有默认播放设备时按共享段不存在处理。

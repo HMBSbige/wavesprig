@@ -91,11 +91,118 @@ fn updates_and_cleans_stale_entries_of_the_same_endpoint() {
 }
 
 #[test]
+fn cleanup_only_removes_confirmations_from_strictly_older_hosts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.json");
+    let live = key(0, 10);
+    let present = Present {
+        host: HOST,
+        streams: &[live],
+        observed: Qpc::from_ticks(1_000),
+    };
+    // 不同启动的 QPC 不可排序，旧宿主的计数也可能大于当前观测值。
+    for (pid, created, opened, keep) in [
+        (99, 1, 5_000, false),
+        (101, 1, 10, false),
+        (HOST.pid, 1, 1_000, false),
+        (99, HOST.created, 10, true),
+        (101, HOST.created, 1_000, true),
+        (99, 8, 10, true),
+        (101, 8, 5_000, true),
+        (HOST.pid, 8, 1_000, true),
+    ] {
+        let other = StreamKey {
+            owner: ProcessIdentity { pid, created },
+            ..key(1, opened)
+        };
+        let saved = Confirmation {
+            endpoint: EP,
+            stream: other,
+            app: app("other.exe"),
+        };
+        Confirmations {
+            streams: vec![saved.clone()],
+            ..Default::default()
+        }
+        .save_to(&path)
+        .unwrap();
+
+        Confirmations::update(&path, EP, &present, live, None).unwrap();
+        let expected = if keep { vec![saved] } else { vec![] };
+        assert_eq!(
+            Confirmations::load(&path).unwrap().streams,
+            expected,
+            "{other:?}"
+        );
+    }
+}
+
+#[test]
+fn same_host_cleanup_preserves_listed_and_not_yet_observed_streams() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.json");
+    let live = key(0, 10);
+    for (opened, listed, keep) in [
+        (999, false, false),
+        (999, true, true),
+        (1_000, false, true),
+        (1_001, false, true),
+    ] {
+        let saved = Confirmation {
+            endpoint: EP,
+            stream: key(1, opened),
+            app: app("other.exe"),
+        };
+        Confirmations {
+            streams: vec![saved.clone()],
+            ..Default::default()
+        }
+        .save_to(&path)
+        .unwrap();
+
+        let streams = [live, saved.stream];
+        let present = Present {
+            host: HOST,
+            streams: if listed { &streams } else { &streams[..1] },
+            observed: Qpc::from_ticks(1_000),
+        };
+        Confirmations::update(&path, EP, &present, live, None).unwrap();
+        let expected = if keep { vec![saved] } else { vec![] };
+        assert_eq!(
+            Confirmations::load(&path).unwrap().streams,
+            expected,
+            "opened={opened}, listed={listed}"
+        );
+    }
+}
+
+#[test]
+fn watcher_sees_replaced_confirmations_with_unchanged_size_and_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.json");
+    let replace = |name| {
+        Confirmations::update(&path, EP, &UNOBSERVED, key(0, 1), Some(app(name))).unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        file.metadata().unwrap().len()
+    };
+    let len = replace("a.exe");
+    let (mut watcher, _) = crate::Watcher::<Confirmations>::load(&path);
+    assert_eq!(replace("b.exe"), len);
+    assert_eq!(
+        watcher.poll().unwrap().unwrap().streams[0].app,
+        app("b.exe")
+    );
+    assert!(watcher.poll().is_none());
+}
+
+#[test]
 fn corrupt_file_is_rebuilt_but_unsupported_versions_are_kept() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("streams.json");
     Confirmations::update(&path, EP, &UNOBSERVED, key(0, 1), Some(app("a.exe"))).unwrap();
-    let mut watcher = ConfirmationsWatcher::new(&path);
+    let (mut watcher, loaded) = crate::Watcher::<Confirmations>::load(&path);
+    assert_eq!(loaded.unwrap().streams.len(), 1);
     assert!(watcher.poll().is_none());
     fs::write(&path, br#"{ "streams": [ { "endpoint": "#).unwrap();
     assert!(matches!(
@@ -123,15 +230,22 @@ fn corrupt_file_is_rebuilt_but_unsupported_versions_are_kept() {
         r#"{"version":-1}"#,
     ] {
         fs::write(&path, json).unwrap();
-        for result in [
-            Confirmations::load(&path).map(drop),
-            Confirmations::update(&path, EP, &UNOBSERVED, key(1, 1), None),
-        ] {
-            assert!(
-                matches!(result, Err(SettingsError::UnsupportedVersion { .. })),
-                "{json}"
-            );
-        }
+        assert!(
+            matches!(
+                Confirmations::load(&path),
+                Err(SettingsError::UnsupportedVersion { .. })
+            ),
+            "{json}"
+        );
+        assert!(
+            matches!(
+                Confirmations::update(&path, EP, &UNOBSERVED, key(1, 1), None),
+                Err(ConfirmationError::Unavailable(
+                    SettingsError::UnsupportedVersion { .. }
+                ))
+            ),
+            "{json}"
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), json);
     }
 }
@@ -174,4 +288,33 @@ fn concurrent_writers_in_threads_and_processes_keep_every_entry() {
         .collect();
     names.sort();
     assert_eq!(names, ["streams.json", "streams.json.lock"]);
+}
+
+#[test]
+fn stalled_writer_does_not_block_confirmation_or_overwrite_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streams.json");
+    let update = |name| Confirmations::update(&path, EP, &UNOBSERVED, key(1, 1), Some(app(name)));
+    update("old.exe").unwrap();
+    let held = lock(&path).unwrap();
+    thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _ = tx.send(update("new.exe"));
+        });
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        drop(held);
+        assert!(
+            matches!(
+                &result,
+                Ok(Err(ConfirmationError::NotSaved {
+                    source: SettingsError::Lock { .. },
+                    previous: Some(previous),
+                })) if *previous == app("old.exe")
+            ),
+            "{result:?}"
+        );
+    });
+    let loaded = Confirmations::load(&path).unwrap();
+    assert_eq!(loaded.streams[0].app, app("old.exe"));
 }

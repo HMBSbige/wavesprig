@@ -1,13 +1,13 @@
 //! GUI 与 OBS 共用流来源确认。写入方用独立锁文件串行读改写，读取方依靠原子替换免锁。
 
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use wavesprig_core::{App, EndpointId, ProcessIdentity, Qpc, StreamKey};
 
-use crate::watch::FileWatch;
-use crate::{Document, SettingsError, data_dir, ensure_parent, read};
+use crate::{Document, SettingsError, data_dir, file::ensure_parent};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Confirmations {
@@ -24,17 +24,33 @@ pub struct Confirmation {
     pub app: App,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ConfirmationError {
+    #[error(transparent)]
+    Unavailable(#[from] SettingsError),
+    /// 写入失败时，用本次读到的值判定其他进程是否更改了同一条确认。
+    #[error("{source}")]
+    NotSaved {
+        source: SettingsError,
+        previous: Option<App>,
+    },
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Present<'a> {
     pub host: ProcessIdentity,
     pub streams: &'a [StreamKey],
-    /// 此时及之后打开的流可能还没出现在列表里，不能清掉其他进程对它们的确认。
+    /// 本宿主此时及之后打开的流可能还没出现在列表里，不能清掉其他进程对它们的确认。
     pub observed: Qpc,
 }
 
 impl Present<'_> {
     fn stale(&self, key: &StreamKey) -> bool {
-        key.owner != self.host || (key.opened < self.observed && !self.streams.contains(key))
+        if key.owner != self.host {
+            // QPC 不能跨启动比较；旧宿主的快照也无权清理较新宿主的确认。
+            return key.owner.created < self.host.created;
+        }
+        key.opened < self.observed && !self.streams.contains(key)
     }
 }
 
@@ -57,7 +73,7 @@ impl Confirmations {
     }
 
     pub fn load(path: &Path) -> Result<Self, SettingsError> {
-        Self::from_read(read(path), path)
+        Self::load_from(path)
     }
 
     /// 损坏的确认仅影响当前流代次，允许重建；未知版本和读取错误不得覆盖。
@@ -67,15 +83,19 @@ impl Confirmations {
         present: &Present<'_>,
         stream: StreamKey,
         app: Option<App>,
-    ) -> Result<(), SettingsError> {
-        let _lock = lock(path)?;
-        let mut confirmations = match Self::load(path) {
-            Err(SettingsError::Corrupt { .. }) => Self::default(),
-            loaded => loaded?,
+    ) -> Result<(), ConfirmationError> {
+        let guard = lock(path);
+        let (mut confirmations, readable) = match Self::load(path) {
+            Err(SettingsError::Corrupt { .. }) => (Self::default(), false),
+            loaded => (loaded?, true),
         };
-        confirmations.streams.retain(|c| {
-            c.endpoint != endpoint || (c.stream != stream && !present.stale(&c.stream))
-        });
+        let previous = confirmations
+            .streams
+            .extract_if(.., |c| {
+                c.endpoint == endpoint && (c.stream == stream || present.stale(&c.stream))
+            })
+            .filter_map(|c| (c.stream == stream).then_some(c.app))
+            .last();
         if let Some(app) = app {
             confirmations.streams.push(Confirmation {
                 endpoint,
@@ -83,7 +103,15 @@ impl Confirmations {
                 app,
             });
         }
-        confirmations.save_to(path)
+        guard
+            .and_then(|_lock| confirmations.save_to(path).map(drop))
+            .map_err(|source| {
+                if readable {
+                    ConfirmationError::NotSaved { source, previous }
+                } else {
+                    ConfirmationError::Unavailable(source)
+                }
+            })
     }
 }
 
@@ -101,25 +129,15 @@ fn lock(path: &Path) -> Result<File, SettingsError> {
         .truncate(false)
         .open(&lock_path)
         .map_err(fail)?;
-    file.lock().map_err(fail)?;
+    // OBS 属性页和桌面控制线程同步确认，其他写者挂起时也必须能返回。
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while let Err(error) = file.try_lock() {
+        if !matches!(error, TryLockError::WouldBlock) || Instant::now() >= deadline {
+            return Err(fail(error.into()));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
     Ok(file)
-}
-
-#[derive(Debug)]
-pub struct ConfirmationsWatcher(FileWatch);
-
-impl ConfirmationsWatcher {
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self(FileWatch::new(path.into()))
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.0.path
-    }
-
-    pub fn poll(&mut self) -> Option<Result<Confirmations, SettingsError>> {
-        self.0.poll()
-    }
 }
 
 #[cfg(test)]

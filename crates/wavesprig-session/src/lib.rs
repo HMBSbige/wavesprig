@@ -9,9 +9,9 @@ mod status;
 mod watch;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -29,8 +29,8 @@ pub use status::{
 };
 pub use watch::{ConfirmError, IdentifyError, Observation, ObservedStream, Observer, RunningApp};
 pub use wavesprig_capture::{
-    AudioBlock, EngineStatus, FailureCode, HubState, Selection, SourceError, StreamState,
-    StreamStatus, receiving,
+    AudioBlock, EngineStatus, FailureCode, HubState, Selection, SourceError, StreamCounters,
+    StreamState, StreamStatus,
 };
 use wavesprig_capture::{MixConfig, MixGains};
 pub use wavesprig_identify::{Attribution, Candidates, ConfirmedBy, Status as AttributionStatus};
@@ -52,7 +52,8 @@ pub enum EndpointChoice {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SettingsSource {
     Fixed(RouteSettings),
-    /// `settings.json`，变化后热加载；读取失败时沿用上次成功的设置并在状态中报告。
+    /// `settings.json`，变化后热加载；首次读取失败用默认值，监听中失败保留最近有效值。
+    /// 两种失败都会报告错误，文件恢复后继续加载。
     File(PathBuf),
 }
 
@@ -89,28 +90,27 @@ fn mix_config(route: &RouteSettings) -> MixConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Target {
-    endpoint: Option<EndpointId>,
-    mix: MixConfig,
-}
-
 struct Shared {
     sample_rate: u32,
     frequency: QpcFrequency,
-    stopping: AtomicBool,
+    stop_reason: OnceLock<StopReason>,
     stop: os::Event,
-    /// 端点增益的 `f32` 位模式，由控制线程写入，采集线程每次唤醒时同步到引擎。
-    gain: AtomicU32,
-    /// 待采集线程取走的最新目标。
-    target: Mutex<Option<Target>>,
     scope: Arc<Scope>,
     /// 最近一次 [`Session::set_scope`] 的代次，启动时为 0。
-    requested: AtomicU64,
+    scope_requested: AtomicU64,
+    /// 最近一次 [`Session::set_settings`] 的代次，由控制线程确认。
+    settings_requested: AtomicU64,
     /// 采集线程最近一次唤醒的 QPC，用于判断是否卡住。
     heartbeat: AtomicU64,
     capture: Mutex<Arc<CaptureReport>>,
     control: Mutex<ControlReport>,
+}
+
+impl Shared {
+    fn stop_capture(&self, reason: StopReason) {
+        let _ = self.stop_reason.set(reason);
+        self.stop.set();
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -160,12 +160,11 @@ impl Session {
         let shared = Arc::new(Shared {
             sample_rate: config.sample_rate,
             frequency: qpc_frequency(),
-            stopping: AtomicBool::new(false),
+            stop_reason: OnceLock::new(),
             stop: os::Event::new().map_err(|e| StartError::Os(port_error("create event", &e)))?,
-            gain: AtomicU32::new(1.0_f32.to_bits()),
-            target: Mutex::default(),
             scope: Scope::new(&config.scope),
-            requested: AtomicU64::new(0),
+            scope_requested: AtomicU64::new(0),
+            settings_requested: AtomicU64::new(0),
             heartbeat: AtomicU64::new(0),
             capture: Mutex::default(),
             control: Mutex::new(ControlReport::new(route)),
@@ -200,14 +199,22 @@ impl Session {
         Ok(session)
     }
 
-    /// 采用固定设置，同时停止文件热加载。
-    pub fn set_route(&self, route: RouteSettings) {
-        let _ = self.control_tx.send(Message::Route(route));
+    /// 原地切换固定设置或文件热加载，不重建会话。
+    /// 重复指定同一文件会保留监听及最近有效值。
+    pub fn set_settings(&self, settings: SettingsSource) {
+        let generation = self
+            .shared
+            .settings_requested
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        let _ = self
+            .control_tx
+            .send(Message::Settings(settings, generation));
     }
 
     /// 更换范围不打断时间线，移出的流立即淡出。
     pub fn set_scope(&self, scope: CaptureScope) {
-        let generation = self.shared.requested.fetch_add(1, Ordering::Relaxed) + 1;
+        let generation = self.shared.scope_requested.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = self.control_tx.send(Message::Scope(scope, generation));
     }
 
@@ -224,8 +231,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.shared.stopping.store(true, Ordering::Release);
-        self.shared.stop.set();
+        self.shared.stop_capture(StopReason::Requested);
         let _ = self.control_tx.send(Message::Stop);
         let current = thread::current().id();
         for handle in self.threads.drain(..) {

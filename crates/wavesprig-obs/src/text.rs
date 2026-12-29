@@ -351,11 +351,8 @@ impl Texts {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-    use std::path::PathBuf;
 
     use wavesprig_core::{AppName, ChannelMask, EndpointId, ProcessIdentity, Qpc, StreamKey};
-    use wavesprig_settings::SettingsError;
 
     use super::*;
 
@@ -541,10 +538,7 @@ mod tests {
             zh().confirm_error(&ConfirmError::NoStream(key))
                 .contains("结束")
         );
-        let save = ConfirmError::Save(SettingsError::Write {
-            path: PathBuf::from("streams.json"),
-            source: io::Error::other("disk full"),
-        });
+        let save = ConfirmError::Save("disk full".into());
         assert!(en().confirm_error(&save).contains("disk full"));
     }
 

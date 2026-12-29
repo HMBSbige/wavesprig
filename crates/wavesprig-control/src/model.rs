@@ -226,7 +226,7 @@ impl Deployment {
 pub struct HubView {
     pub host_pid: Option<u32>,
     pub streams: usize,
-    /// 其中最近有数据到达的流（见 [`wavesprig_session::receiving`]）。播放器暂停后可能保持流打开。
+    /// 其中最近有数据到达的流（见 [`wavesprig_capture::receiving`]）。播放器暂停后可能保持流打开。
     pub receiving: usize,
     pub streams_opened: u64,
     pub streams_rejected: u64,

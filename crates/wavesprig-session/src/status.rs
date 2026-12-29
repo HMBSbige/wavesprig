@@ -28,7 +28,7 @@ pub struct SessionStatus {
     pub scope: ScopeStatus,
     pub capture: CaptureHealth,
     pub control_error: Option<String>,
-    /// 控制或采集线程尚未反映请求。停止或卡住时不能等待。
+    /// 控制或采集线程尚未反映请求。停止或卡住时不再等待。
     pub pending: bool,
 }
 
@@ -39,7 +39,7 @@ pub struct VolumeStatus {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CaptureHealth {
     pub state: CaptureState,
     /// 运行中但超过 1 秒没有唤醒，通常是 sink 阻塞。
@@ -63,7 +63,9 @@ pub enum StopReason {
     #[error("output panicked: {0}")]
     SinkPanicked(String),
     #[error("capture thread panicked: {0}")]
-    Panicked(String),
+    CapturePanicked(String),
+    #[error("control thread panicked: {0}")]
+    ControlPanicked(String),
     #[error("timer failed: {0}")]
     Timer(String),
 }
@@ -139,19 +141,31 @@ impl SessionStatus {
 pub(crate) fn assemble(shared: &Shared) -> SessionStatus {
     let capture = Arc::clone(&lock(&shared.capture));
     let control = lock(&shared.control).clone();
-    let mut health = capture.health.clone();
-    if health.state == CaptureState::Running {
-        let last = Qpc::from_ticks(shared.heartbeat.load(Ordering::Relaxed));
-        health.stalled = qpc_now().saturating_sub(last).as_duration(shared.frequency) > STALL;
+    let mut health = CaptureHealth::default();
+    let last = shared.heartbeat.load(Ordering::Relaxed);
+    if let Some(reason) = &capture.stopped {
+        health.state = CaptureState::Stopped(reason.clone());
+    } else if last != 0 {
+        // 首块也可能阻塞输出，早于第一份采集报告。
+        health.state = CaptureState::Running;
+        health.stalled = qpc_now()
+            .saturating_sub(Qpc::from_ticks(last))
+            .as_duration(shared.frequency)
+            > STALL;
     }
-    let pending = !matches!(health.state, CaptureState::Stopped(_))
+    let pending = capture.stopped.is_none()
         && !health.stalled
-        && (!control.published
-            || capture.engine.is_none()
-            || capture.scope < shared.requested.load(Ordering::Relaxed));
+        && (control.settings_request != shared.settings_requested.load(Ordering::Relaxed)
+            || capture.route_revision == 0
+            || capture.route_revision != control.route_revision
+            || capture.scope < shared.scope_requested.load(Ordering::Relaxed));
     SessionStatus {
         // 引擎附着前沿用控制线程的选择。
-        endpoint: capture.endpoint.or(control.endpoint),
+        endpoint: if capture.route_revision == 0 {
+            control.endpoint
+        } else {
+            capture.endpoint
+        },
         route: control.route,
         settings_error: control.settings_error,
         deployed: control.deployed,

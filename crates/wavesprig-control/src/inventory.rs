@@ -4,6 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use wavesprig_capture::receiving;
 use wavesprig_core::{EndpointId, EndpointState, ProcessIdentity, Qpc, QpcFrequency};
 use wavesprig_deploy::ports::{AudioProtection, PortError};
 use wavesprig_deploy::{
@@ -11,7 +12,6 @@ use wavesprig_deploy::{
     Journal, PropertyKey, Role, SignatureStatus, Step, assess, environment_reasons, format_clsid,
     parse_clsid, pid,
 };
-use wavesprig_session::receiving;
 use wavesprig_shm::{is_process_alive, open_reader, qpc_frequency, qpc_now};
 use wavesprig_transport::HubReader;
 use wavesprig_win::{AudioServiceControl, Endpoints, RegistryStore, check_apo, port_error};
