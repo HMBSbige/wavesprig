@@ -1,156 +1,225 @@
-use eframe::egui::{self, Color32, Margin, RichText, Stroke, Ui};
-use wavesprig_control::{Action, Command, ComponentStatus, Snapshot, TaskState};
-use wavesprig_messages::Explanation;
+use nsh_base::theme;
+use nsh_core::prelude::*;
+use wavesprig_control::{Action, Command, ComponentStatus, Reason, Task, TaskState};
 
-use super::theme::Palette;
-use super::widgets::admin_button;
-use super::{UiState, request};
-use crate::locale::{Locale, t};
+use super::{
+    Page, Panel, Workspace,
+    theme::{GOOD, WARNING},
+    widgets::{Kind, badge, heading, hint, notice, wrap},
+};
+use crate::locale::t;
 
-pub(super) fn frame(ui: &mut Ui, color: Color32, add: impl FnOnce(&mut Ui)) {
-    let p = Palette::of(ui);
-    egui::Frame::NONE
-        .fill(p.tint(color))
-        .stroke(Stroke::new(1.0, color.gamma_multiply(0.5)))
-        .corner_radius(6)
-        .inner_margin(Margin::symmetric(14, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui);
+impl Workspace {
+    pub(super) fn banners(self) -> [AnyElement; 5] {
+        let task = computed(move || {
+            self.state.with(|s| {
+                let task = s.task.as_ref()?;
+                let name = task
+                    .action
+                    .endpoint()
+                    .and_then(|id| s.endpoint(id))
+                    .map(|e| self.locale().endpoint_name(e));
+                Some((task.clone(), name, s.system.audio_process_protected))
+            })
         });
-    ui.add_space(8.0);
-}
+        let pending = computed(move || self.state.with(|s| s.system.pending));
+        let component = computed(move || {
+            self.state
+                .with(|s| (s.system.component, s.system.install_refused.clone()))
+        });
+        [
+            dynamic(move || self.alerts()),
+            when(
+                move || {
+                    self.panel.get() != Some(Panel::Mix) && self.state.with(|s| s.settings.dirty)
+                },
+                move || self.unsaved_banner(),
+            )
+            .into_element(),
+            dynamic(move || {
+                task.with(|t| {
+                    t.as_ref().map(|(task, name, protected)| {
+                        self.task_banner(task, name.as_deref(), *protected)
+                    })
+                })
+            }),
+            dynamic(move || {
+                pending.get().map(|pending| {
+                    let l = self.locale();
+                    notice(theme().destructive)
+                        .child(heading(t!(
+                            l,
+                            "pending-title",
+                            operation = l.messages.operation(pending)
+                        )))
+                        .child(text(t!(l, "pending-text")))
+                        .child(wrap().child(self.admin(
+                            "banner-recover",
+                            l.action(Action::Recover),
+                            Kind::Primary,
+                            Action::Recover,
+                        )))
+                })
+            }),
+            dynamic(move || {
+                component.with(|(status, refused)| self.component_banner(*status, refused))
+            }),
+        ]
+    }
 
-pub(super) fn show(
-    ui: &mut Ui,
-    snapshot: &Snapshot,
-    state: &mut UiState,
-    l: &Locale,
-    out: &mut Vec<Command>,
-) {
-    let p = Palette::of(ui);
-    let enabled = snapshot.can_run_task();
-    if let Some(task) = &snapshot.task {
+    fn alerts(self) -> Vec<View> {
+        let snapshot = self.state.get();
+        let l = self.locale();
+        let mut banners = Vec::new();
+
+        if let Some(failure) = snapshot
+            .recording
+            .as_ref()
+            .and_then(|r| self.recording_failure(r))
+        {
+            banners.push(notice(theme().destructive).child(text(failure)));
+        }
+        if let Some(error) = &snapshot.preferences_error {
+            banners.push(notice(WARNING).child(text(t!(
+                l,
+                "preferences-save-failed",
+                error = l.messages.port_error(error)
+            ))));
+        }
+        if !snapshot.inventory_errors.is_empty() {
+            banners.push(
+                notice(WARNING)
+                    .child(heading(t!(l, "inventory-error")))
+                    .children(
+                        snapshot
+                            .inventory_errors
+                            .iter()
+                            .map(|error| text(l.messages.port_error(error))),
+                    ),
+            );
+        }
+        banners
+    }
+
+    fn unsaved_banner(self) -> View {
+        let note = move || {
+            self.state.with(|state| {
+                let l = self.locale();
+                let settings = &state.settings;
+                match &settings.problem {
+                    Some(problem) => l.settings_problem(problem),
+                    None if settings.changed_on_disk => t!(l, "settings-changed-on-disk"),
+                    None => t!(l, "unsaved-mix"),
+                }
+            })
+        };
+        notice(WARNING).child(
+            wrap()
+                .justify_between()
+                .child(text(note).flex_1().min_w(px(0.)))
+                .child(self.settings_actions()),
+        )
+    }
+
+    fn task_banner(self, task: &Task, name: Option<&str>, protected: Option<bool>) -> View {
+        let l = self.locale();
         let action = l.action(task.action);
-        let title = match task.endpoint.and_then(|id| snapshot.endpoint(id)) {
-            Some(endpoint) => format!("{action} · {}", l.endpoint_name(endpoint)),
+        let title = match name {
+            Some(name) => format!("{action} · {name}"),
             None => action,
         };
         match &task.state {
-            TaskState::Running { step } => frame(ui, p.accent, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.strong(&title);
-                    ui.weak(l.step(*step));
-                });
-            }),
-            TaskState::Cancelled => frame(ui, p.neutral, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(t!(l, "task-cancelled", title = title.as_str()));
-                    dismiss(ui, l, out);
-                });
-            }),
+            TaskState::Running { step } => notice(theme().primary).child(
+                wrap()
+                    .child(heading(title).flex_1().min_w(px(0.)))
+                    .child(badge(l.step(*step), theme().primary)),
+            ),
+            TaskState::Cancelled => notice(theme().muted_foreground)
+                .child(self.banner_task_header(t!(l, "task-cancelled", title = title))),
             TaskState::Finished(outcome) => {
                 let success = outcome.succeeded();
-                let color = if success { p.good } else { p.error };
-                let Explanation { summary, notes } = l.outcome(outcome);
-                frame(ui, color, |ui| {
-                    ui.horizontal(|ui| {
-                        let head = if success {
-                            t!(l, "task-done", title = title.as_str())
+                let color = if success { GOOD } else { theme().destructive };
+                let title = if success {
+                    t!(l, "task-done", title = title)
+                } else {
+                    t!(l, "task-failed", title = title)
+                };
+                let explanation = l.outcome(outcome);
+                let mut banner = notice(color)
+                    .child(self.banner_task_header(title))
+                    .child(text(explanation.summary))
+                    .children(explanation.notes.into_iter().map(hint));
+                if success
+                    && matches!(task.action, Action::Uninstall | Action::FinishUninstall)
+                    && protected == Some(false)
+                {
+                    banner = banner.child(hint(t!(
+                        l,
+                        "uninstall-protection-hint",
+                        page = t!(l, "nav-recovery")
+                    )));
+                }
+                if let Some(next) = outcome.next_action() {
+                    banner = banner.child(wrap().child(self.admin(
+                        "task-follow-up",
+                        l.action(next),
+                        if next == Action::FinishUninstall {
+                            Kind::Danger
                         } else {
-                            t!(l, "task-failed", title = title.as_str())
-                        };
-                        ui.colored_label(color, head);
-                        dismiss(ui, l, out);
-                    });
-                    ui.label(summary);
-                    for note in &notes {
-                        ui.label(RichText::new(format!("· {note}")).small().weak());
-                    }
-                    // 卸载后只提示恢复音频保护，不代用户开启。
-                    if success
-                        && matches!(task.action, Action::Uninstall | Action::FinishUninstall)
-                        && snapshot.system.audio_process_protected == Some(false)
-                    {
-                        ui.label(t!(
-                            l,
-                            "uninstall-protection-hint",
-                            page = t!(l, "nav-recovery")
-                        ));
-                    }
-                    if let Some(next) = outcome.next_action() {
-                        ui.add_space(2.0);
-                        if admin_button(ui, l, &l.action(next), true, enabled).clicked() {
-                            request(next, task.endpoint, state, out);
-                        }
-                    }
-                });
+                            Kind::Primary
+                        },
+                        next,
+                    )));
+                }
+                banner
             }
         }
     }
-    if let Some(pending) = snapshot.system.pending {
-        frame(ui, p.error, |ui| {
-            let operation = l.messages.operation(pending);
-            ui.colored_label(p.error, t!(l, "pending-title", operation = operation));
-            ui.label(t!(l, "pending-text"));
-            if admin_button(ui, l, &l.action(Action::Recover), true, enabled).clicked() {
-                request(Action::Recover, None, state, out);
-            }
-        });
-    }
-    component(ui, snapshot, state, l, out);
-    if !snapshot.inventory_errors.is_empty() {
-        frame(ui, p.warning, |ui| {
-            ui.colored_label(p.warning, t!(l, "inventory-error"));
-            for error in &snapshot.inventory_errors {
-                ui.label(l.messages.port_error(error));
-            }
-        });
-    }
-}
 
-fn component(
-    ui: &mut Ui,
-    snapshot: &Snapshot,
-    state: &mut UiState,
-    l: &Locale,
-    out: &mut Vec<Command>,
-) {
-    let p = Palette::of(ui);
-    let system = &snapshot.system;
-    let (color, title, text) = match system.component {
-        ComponentStatus::Missing => (
-            p.error,
-            t!(l, "component-missing-title"),
-            t!(l, "component-missing-text"),
-        ),
-        ComponentStatus::Outdated => (
-            p.accent,
-            t!(l, "component-outdated-title"),
-            t!(l, "component-outdated-text"),
-        ),
-        _ => return,
-    };
-    frame(ui, color, |ui| {
-        ui.colored_label(color, title);
-        ui.label(text);
-        for reason in &system.install_refused {
-            let text = t!(l, "update-refused", reason = l.messages.reason(reason));
-            ui.colored_label(p.warning, format!("· {text}"));
-        }
-        ui.add_space(2.0);
-        let label = l.action(Action::UpdateComponent);
-        if admin_button(ui, l, &label, true, snapshot.can_update_component()).clicked() {
-            request(Action::UpdateComponent, None, state, out);
-        }
-    });
-}
+    fn component_banner(self, status: ComponentStatus, refused: &[Reason]) -> Option<View> {
+        let l = self.locale();
+        let (color, title, explanation) = match status {
+            ComponentStatus::Missing => (
+                theme().destructive,
+                t!(l, "component-missing-title"),
+                t!(l, "component-missing-text"),
+            ),
+            ComponentStatus::Outdated
+                if matches!(self.page.get(), Page::Device | Page::Recovery) =>
+            {
+                (
+                    theme().primary,
+                    t!(l, "component-outdated-title"),
+                    t!(l, "component-outdated-text"),
+                )
+            }
+            _ => return None,
+        };
+        Some(
+            notice(color)
+                .child(heading(title))
+                .child(text(explanation))
+                .children(refused.iter().map(|reason| {
+                    hint(t!(l, "update-refused", reason = l.messages.reason(reason)))
+                        .text_color(WARNING)
+                }))
+                .child(wrap().child(self.admin(
+                    "banner-update-component",
+                    l.action(Action::UpdateComponent),
+                    Kind::Primary,
+                    Action::UpdateComponent,
+                ))),
+        )
+    }
 
-fn dismiss(ui: &mut Ui, l: &Locale, out: &mut Vec<Command>) {
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        if ui.small_button(t!(l, "close")).clicked() {
-            out.push(Command::DismissTask);
-        }
-    });
+    fn banner_task_header(self, title: String) -> View {
+        wrap()
+            .child(heading(title).flex_1().min_w(px(0.)))
+            .child(self.command(
+                "task-dismiss",
+                t!(self.locale(), "close"),
+                Kind::Quiet,
+                Command::DismissTask,
+            ))
+    }
 }

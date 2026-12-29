@@ -1,6 +1,5 @@
 //! 无法从 `runas` 获取标准输出，按 PID 匹配 `LastOperation`。
 
-use wavesprig_core::EndpointId;
 use wavesprig_deploy::helper::{Action as HelperAction, Exit, Output, SETUP_ARG};
 use wavesprig_deploy::ports::PortError;
 use wavesprig_deploy::{DeployError, Outcome, Status};
@@ -37,10 +36,9 @@ impl Launcher for SystemLauncher {
 pub(crate) fn run(
     launcher: &dyn Launcher,
     action: Action,
-    endpoint: Option<EndpointId>,
     mut progress: impl FnMut(TaskStep),
 ) -> TaskState {
-    let mut run_step = |action, step| match arguments(launcher, action, endpoint) {
+    let mut run_step = |action, step| match arguments(launcher, action) {
         Ok(args) => {
             progress(step);
             run_once(launcher, &args)
@@ -79,29 +77,24 @@ fn run_once(launcher: &dyn Launcher, args: &[String]) -> TaskState {
 }
 
 // 提权参数只允许固定命令、端点 ID 和当前用户 SID，禁止透传路径或任意命令行。
-fn arguments(
-    launcher: &dyn Launcher,
-    action: Action,
-    endpoint: Option<EndpointId>,
-) -> Result<Vec<String>, TaskOutcome> {
-    let endpoint = || {
-        endpoint
-            .map(|e| e.to_string())
-            .ok_or(TaskOutcome::NoEndpoint)
-    };
+fn arguments(launcher: &dyn Launcher, action: Action) -> Result<Vec<String>, TaskOutcome> {
     let mut args = vec![SETUP_ARG.to_owned()];
     match action {
-        Action::Enable | Action::Repair => args.extend([
+        Action::Enable(id) | Action::Repair(id) => args.extend([
             "enable".to_owned(),
             "--endpoint".to_owned(),
-            endpoint()?,
+            id.to_string(),
             "--reader-sid".to_owned(),
             launcher
                 .reader_sid()
                 .map_err(|error| TaskOutcome::NoUserSid { error })?,
         ]),
-        Action::Disable => {
-            args.extend(["disable".to_owned(), "--endpoint".to_owned(), endpoint()?]);
+        Action::Disable(id) => {
+            args.extend([
+                "disable".to_owned(),
+                "--endpoint".to_owned(),
+                id.to_string(),
+            ]);
         }
         Action::Recover => args.push("recover".to_owned()),
         Action::RestartAudio => args.push("restart-audio".to_owned()),
@@ -157,6 +150,7 @@ impl TaskOutcome {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use wavesprig_core::EndpointId;
     use wavesprig_deploy::ports::PortErrorKind;
     use wavesprig_deploy::{Command, Merge, Report};
 
@@ -247,7 +241,7 @@ mod tests {
 
     fn run_action(launcher: &FakeLauncher, action: Action) -> (TaskState, Vec<TaskStep>) {
         let mut steps = Vec::new();
-        let completion = run(launcher, action, Some(EP), |s| steps.push(s));
+        let completion = run(launcher, action, |s| steps.push(s));
         (completion, steps)
     }
 
@@ -264,14 +258,14 @@ mod tests {
         let ep = EP.to_string();
         for (action, args) in [
             (
-                Action::Enable,
+                Action::Enable(EP),
                 vec!["enable", "--endpoint", &ep, "--reader-sid", SID],
             ),
             (
-                Action::Repair,
+                Action::Repair(EP),
                 vec!["enable", "--endpoint", &ep, "--reader-sid", SID],
             ),
-            (Action::Disable, vec!["disable", "--endpoint", &ep]),
+            (Action::Disable(EP), vec!["disable", "--endpoint", &ep]),
             (Action::Recover, vec!["recover"]),
             (Action::RestartAudio, vec!["restart-audio"]),
             (Action::Uninstall, vec!["uninstall"]),
@@ -279,14 +273,10 @@ mod tests {
             (Action::ProtectAudio, vec!["protection", "on"]),
             (Action::UnprotectAudio, vec!["protection", "off"]),
         ] {
-            let actual = arguments(&launcher, action, Some(EP)).unwrap();
+            let actual = arguments(&launcher, action).unwrap();
             assert_eq!(actual[0], "--setup");
             assert_eq!(actual[1..], args);
         }
-        assert_eq!(
-            arguments(&launcher, Action::Disable, None),
-            Err(TaskOutcome::NoEndpoint)
-        );
     }
 
     #[test]
@@ -294,7 +284,7 @@ mod tests {
         let error = PortError::other("read SID");
         let mut launcher = FakeLauncher::new(vec![exited(HelperAction::Disable, Exit::Success)]);
         launcher.sid = Err(error.clone());
-        for action in [Action::Enable, Action::Repair] {
+        for action in [Action::Enable(EP), Action::Repair(EP)] {
             let (state, steps) = run_action(&launcher, action);
             assert_eq!(steps, []);
             assert_eq!(
@@ -305,14 +295,14 @@ mod tests {
             );
         }
         assert_eq!(launcher.calls(), Vec::<Vec<String>>::new());
-        assert!(finished(run_action(&launcher, Action::Disable).0).succeeded());
+        assert!(finished(run_action(&launcher, Action::Disable(EP)).0).succeeded());
     }
 
     #[test]
     fn cancelled_uac_is_not_an_error() {
         let launcher = FakeLauncher::new(vec![(Ok(ElevatedExit::Cancelled), None)]);
         assert_eq!(
-            run_action(&launcher, Action::Enable).0,
+            run_action(&launcher, Action::Enable(EP)).0,
             TaskState::Cancelled
         );
     }
@@ -325,7 +315,7 @@ mod tests {
             Ok(ElevatedExit::Exited { pid: 77, code: 0 }),
             Some(saved.clone()),
         )]);
-        let (completion, steps) = run_action(&launcher, Action::Enable);
+        let (completion, steps) = run_action(&launcher, Action::Enable(EP));
         let result = finished(completion);
         assert!(result.succeeded(), "{result:?}");
         assert_eq!(result, TaskOutcome::Report(Box::new(saved)));
@@ -362,7 +352,7 @@ mod tests {
             }),
             None,
         )]);
-        let result = finished(run_action(&crashed, Action::Disable).0);
+        let result = finished(run_action(&crashed, Action::Disable(EP)).0);
         assert_eq!(result, TaskOutcome::Crashed { code: 0xC000_0005 });
     }
 

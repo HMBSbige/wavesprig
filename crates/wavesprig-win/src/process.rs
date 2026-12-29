@@ -13,9 +13,6 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::{
     FOLDERID_Music, FOLDERID_ProgramFiles, FOLDERID_System, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
-};
 use windows::core::{GUID, HSTRING, Owned, PWSTR};
 
 pub(super) fn process_token() -> windows::core::Result<Owned<HANDLE>> {
@@ -117,19 +114,6 @@ pub fn ui_languages() -> windows::core::Result<Vec<String>> {
         .filter(|tag| !tag.is_empty())
         .map(String::from_utf16_lossy)
         .collect())
-}
-
-pub fn activate_window(title: &str) {
-    // SAFETY: 标题为以 NUL 结尾的宽字符串；窗口句柄只用于本次调用，失效时各函数返回失败。
-    unsafe {
-        let Ok(window) = FindWindowW(None, &HSTRING::from(title)) else {
-            return;
-        };
-        if IsIconic(window).as_bool() {
-            _ = ShowWindow(window, SW_RESTORE);
-        }
-        _ = SetForegroundWindow(window);
-    }
 }
 
 #[cfg(test)]

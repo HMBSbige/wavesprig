@@ -162,7 +162,7 @@ impl Updater {
         true
     }
 
-    /// 能否安装由 [`crate::Snapshot::can_install_update`] 判断。
+    /// 能否安装由 [`crate::ControlState::can_install_update`] 判断。
     pub(crate) fn install(&mut self) {
         let Some(release) = self.view.state.release().cloned() else {
             return;
@@ -224,11 +224,15 @@ impl Updater {
         }
     }
 
+    pub(crate) fn stop_job(&mut self) {
+        self.job = None;
+    }
+
     fn spawn(
         &mut self,
         work: impl FnOnce(&AtomicBool, &Notify) + Send + 'static,
     ) -> Result<(), PortError> {
-        self.job = None;
+        self.stop_job();
         let cancelled = Arc::new(AtomicBool::new(false));
         let thread = thread::Builder::new()
             .name("wavesprig-update".into())
@@ -289,7 +293,7 @@ impl Version {
 }
 
 impl Release {
-    pub(crate) fn page(&self) -> String {
+    pub fn page(&self) -> String {
         format!("{RELEASES}/tag/v{}", self.version)
     }
 

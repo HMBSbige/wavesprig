@@ -1,253 +1,357 @@
 mod banner;
-mod fonts;
+mod device;
+mod mix;
 mod monitor;
 mod obs;
+mod output;
 mod overview;
+mod panel;
 mod recording;
 mod recovery;
+mod scope;
 mod sidebar;
-pub mod theme;
+mod theme;
 mod update;
 mod widgets;
 
-use std::time::Duration;
+use std::{rc::Rc, sync::Arc};
 
-use eframe::egui::{self, CentralPanel, Key, Margin, Modal, Panel, RichText, ScrollArea, Ui};
-use wavesprig_control::{Action, Command, Endpoint, EndpointId, Live, Snapshot};
+use nsh_base::theme;
+use nsh_core::prelude::*;
+use wavesprig_control::{
+    CloseState, Command, ControlState, EndpointId, Live, Monitor, MonitorError, Snapshot,
+};
 
-use crate::locale::{Locale, t};
-use theme::Palette;
-use widgets::{admin_button, badge};
-
-const LIVE_REPAINT: Duration = Duration::from_millis(100);
+use crate::locale::{Language, Locale, t};
+use panel::Panel;
+use widgets::{col, heading, hint, radio_group, section, wrap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Page {
-    Endpoint(Tab),
+enum Page {
+    Device,
     Obs,
     Recovery,
-    Update,
+    Settings,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tab {
-    Overview,
-    Recording,
-    Monitor,
+#[derive(Clone, Copy)]
+pub(crate) struct Workspace {
+    pub(super) state: Signal<Arc<ControlState>>,
+    live: Signal<Arc<Live>>,
+    send: Stored<Box<dyn Fn(u64, Command)>>,
+    locale: Signal<Rc<Locale>>,
+    selected: Signal<Option<EndpointId>>,
+    page: Signal<Page>,
+    panel: Signal<Option<Panel>>,
+    last_command: Stored<u64>,
+    pending: Signal<Vec<(u64, Command)>>,
+    record_mix: Signal<bool>,
+    record_raw: Signal<bool>,
+    pub(super) error: Signal<Option<String>>,
 }
 
-#[derive(Clone, Debug)]
-pub struct UiState {
-    pub selected: Option<EndpointId>,
-    pub page: Page,
-    pub confirm: Option<Action>,
-    pub record_mix: bool,
-    pub record_raw: bool,
-    /// 录音文件夹输入框的内容；为空时取快照中的目录。
-    pub recordings_dir: String,
-    pub app_input: String,
-    pub app_input_invalid: bool,
-}
-
-impl Default for UiState {
-    fn default() -> Self {
+impl Workspace {
+    pub(crate) fn new(
+        snapshot: Snapshot,
+        system: Language,
+        send: impl Fn(u64, Command) + 'static,
+    ) -> Self {
+        let state = snapshot.state;
         Self {
-            selected: None,
-            page: Page::Endpoint(Tab::Overview),
-            confirm: None,
-            record_mix: true,
-            record_raw: false,
-            recordings_dir: String::new(),
-            app_input: String::new(),
-            app_input_invalid: false,
+            selected: signal(initial_device(&state)),
+            last_command: stored(state.applied_command),
+            pending: signal_with(Vec::new(), SignalEquals::Never),
+            locale: signal_with(
+                Rc::new(Locale::new(language(&state), system)),
+                SignalEquals::Never,
+            ),
+            state: signal_with(state, SignalEquals::Never),
+            live: signal_with(snapshot.live, SignalEquals::Never),
+            send: stored(Box::new(send)),
+            page: signal(Page::Device),
+            panel: signal(None),
+            record_mix: signal(true),
+            record_raw: signal(false),
+            error: signal(None),
         }
     }
-}
 
-pub fn show(
-    ui: &mut Ui,
-    snapshot: &Snapshot,
-    live: &Live,
-    state: &mut UiState,
-    locale: &mut Locale,
-    out: &mut Vec<Command>,
-) {
-    if state
-        .selected
-        .is_none_or(|id| snapshot.endpoint(id).is_none())
-    {
-        state.selected = snapshot.endpoints.first().map(|e| e.id);
-    }
-    if ui.input(|i| i.key_pressed(Key::F5)) {
-        out.push(Command::Refresh);
+    pub(crate) fn locale(self) -> Rc<Locale> {
+        self.locale.get()
     }
 
-    let p = Palette::of(ui);
-    Panel::left("sidebar")
-        .exact_size(theme::SIDEBAR_WIDTH)
-        .resizable(false)
-        .frame(
-            egui::Frame::NONE
-                .fill(p.sidebar)
-                .inner_margin(Margin::symmetric(10, 14)),
-        )
-        .show(ui, |ui| sidebar::show(ui, snapshot, state, locale, out));
-    let l = &*locale;
-
-    CentralPanel::default()
-        .frame(
-            egui::Frame::NONE
-                .fill(p.background)
-                .inner_margin(Margin::symmetric(28, 20)),
-        )
-        .show(ui, |ui| {
-            if snapshot.loading {
-                return empty(ui, snapshot, l);
-            }
-            banner::show(ui, snapshot, state, l, out);
-            match state.page {
-                Page::Endpoint(_) => match state.selected.and_then(|id| snapshot.endpoint(id)) {
-                    Some(endpoint) => endpoint_page(ui, snapshot, live, endpoint, state, l, out),
-                    None => empty(ui, snapshot, l),
-                },
-                Page::Obs => scroll(ui, |ui| obs::show(ui, snapshot, l, out)),
-                Page::Recovery => scroll(ui, |ui| recovery::show(ui, snapshot, state, l, out)),
-                Page::Update => scroll(ui, |ui| update::show(ui, snapshot, l, out)),
-            }
+    pub(crate) fn send(self, command: Command) {
+        let sequence = self.last_command.with(|sequence| {
+            *sequence += 1;
+            *sequence
         });
-
-    confirm_dialog(ui, snapshot, state, l, out);
-}
-
-fn scroll(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        add(ui);
-        ui.add_space(8.0);
-    });
-}
-
-fn empty(ui: &mut Ui, snapshot: &Snapshot, l: &Locale) {
-    ui.add_space(40.0);
-    ui.vertical_centered(|ui| {
-        if snapshot.loading {
-            ui.spinner();
-            ui.label(t!(l, "loading-endpoints"));
-        } else {
-            ui.label(RichText::new(t!(l, "no-endpoints")).size(18.0).strong());
-            ui.weak(t!(l, "empty-hint"));
+        // 编辑属于工作区，不随面板、语言或设备切换丢失；回执到达后只认控制器快照。
+        if matches!(
+            command,
+            Command::EditRoute { .. }
+                | Command::SetCaptureMode(_)
+                | Command::SetAcceptGuesses(_)
+                | Command::SelectApp { .. }
+                | Command::SelectStream { .. }
+                | Command::SetAutoUpdateCheck(_)
+                | Command::SetLanguage(_)
+        ) {
+            self.pending
+                .update(|edits| edits.push((sequence, command.clone())));
         }
-    });
-}
+        self.send.with(|send| send(sequence, command));
+    }
 
-fn endpoint_page(
-    ui: &mut Ui,
-    snapshot: &Snapshot,
-    live: &Live,
-    endpoint: &Endpoint,
-    state: &mut UiState,
-    l: &Locale,
-    out: &mut Vec<Command>,
-) {
-    let Page::Endpoint(tab) = state.page else {
-        return;
-    };
-    header(ui, endpoint, l);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for (t, label) in [
-            (Tab::Overview, t!(l, "tab-overview")),
-            (Tab::Recording, t!(l, "tab-recording")),
-            (Tab::Monitor, t!(l, "tab-monitor")),
-        ] {
-            if widgets::tab(ui, tab == t, &label).clicked() {
-                state.page = Page::Endpoint(t);
+    fn latest<T>(self, value: impl Fn(&Command) -> Option<T>) -> Option<T> {
+        self.pending
+            .with(|edits| edits.iter().rev().find_map(|(_, command)| value(command)))
+    }
+
+    pub(crate) fn sync(self, snapshot: Snapshot) {
+        let Snapshot { state, live } = snapshot;
+        batch(|| {
+            if !self.live.with_untracked(|prev| Arc::ptr_eq(prev, &live)) {
+                self.live.set(live);
             }
-        }
-    });
-    ui.separator();
-    ui.add_space(4.0);
-    scroll(ui, |ui| match tab {
-        Tab::Overview => overview::show(ui, snapshot, endpoint, state, l, out),
-        Tab::Recording => recording::show(ui, snapshot, live, endpoint, state, l, out),
-        Tab::Monitor => monitor::show(ui, snapshot, live, endpoint, state, l, out),
-    });
-}
-
-fn header(ui: &mut Ui, endpoint: &Endpoint, l: &Locale) {
-    let p = Palette::of(ui);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(l.endpoint_name(endpoint)).heading().strong());
-        if endpoint.is_default {
-            badge(ui, &t!(l, "default"), p.accent);
-        }
-        let tone = if endpoint.deployment.entry_present() {
-            p.good
-        } else {
-            p.neutral
-        };
-        badge(ui, &l.deployment(&endpoint.deployment), tone);
-    });
-    let mut facts = Vec::new();
-    if !endpoint.device.is_empty() {
-        facts.push(endpoint.device.clone());
-    }
-    if let Some(format) = endpoint.format {
-        facts.push(l.stream_format(format));
-    }
-    if !facts.is_empty() {
-        ui.weak(facts.join("  ·  "));
-    }
-}
-
-fn request(
-    action: Action,
-    endpoint: Option<EndpointId>,
-    state: &mut UiState,
-    out: &mut Vec<Command>,
-) {
-    let endpoint = endpoint.filter(|_| action.targets_endpoint());
-    if action.needs_confirmation() {
-        debug_assert!(endpoint.is_none());
-        state.confirm = Some(action);
-    } else {
-        out.push(Command::Run { action, endpoint });
-    }
-}
-
-fn confirm_dialog(
-    ui: &mut Ui,
-    snapshot: &Snapshot,
-    state: &mut UiState,
-    l: &Locale,
-    out: &mut Vec<Command>,
-) {
-    let Some(action) = state.confirm else {
-        return;
-    };
-    let (title, impact, confirm_label) = l.confirmation(action);
-    let frame = egui::Frame::window(ui.style()).inner_margin(22);
-    let response = Modal::new(egui::Id::unique("wavesprig-confirm"))
-        .frame(frame)
-        .show(ui.ctx(), |ui| {
-            ui.set_width(440.0);
-            ui.label(RichText::new(title).size(18.0).strong());
-            ui.add_space(4.0);
-            ui.label(impact);
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if admin_button(ui, l, &confirm_label, true, snapshot.can_run_task()).clicked() {
-                    out.push(Command::Run {
-                        action,
-                        endpoint: None,
-                    });
-                    ui.close();
+            if self.state.with_untracked(|prev| Arc::ptr_eq(prev, &state)) {
+                return;
+            }
+            if self.pending.with_untracked(|edits| {
+                edits
+                    .first()
+                    .is_some_and(|(sequence, _)| *sequence <= state.applied_command)
+            }) {
+                self.pending.update(|edits| {
+                    edits.retain(|(sequence, _)| *sequence > state.applied_command);
+                });
+            }
+            let locale = self.locale.get_untracked();
+            let choice = language(&state);
+            if locale.choice() != choice {
+                self.locale.set(Rc::new(locale.with_choice(choice)));
+            }
+            let selected = self.selected.get_untracked();
+            if selected.and_then(|id| state.endpoint(id)).is_none() {
+                let next = initial_device(&state);
+                if selected != next {
+                    self.selected.set(next);
+                    if self.page.get_untracked() == Page::Device {
+                        self.close_panel();
+                    }
                 }
-                if ui.button(t!(l, "cancel")).clicked() {
-                    ui.close();
-                }
+            }
+            self.state.set(state);
+        });
+    }
+
+    fn navigate(self, page: Page) {
+        self.page.set(page);
+        self.close_panel();
+    }
+
+    fn localized<E: IntoElements>(self, render: impl Fn(&Locale) -> E + 'static) -> AnyElement {
+        dynamic(move || {
+            let locale = self.locale();
+            untracked(|| render(&locale))
+        })
+    }
+
+    fn settings(self) -> View {
+        let choices = std::iter::once(None)
+            .chain(Language::ALL.map(Some))
+            .map(move |choice| {
+                (choice, move || {
+                    choice.map_or_else(
+                        || t!(self.locale(), "language-system"),
+                        |lang| lang.native_name().to_owned(),
+                    )
+                })
             });
-        });
-    if response.should_close() {
-        state.confirm = None;
+        col()
+            .gap_5()
+            .child(
+                section(move || t!(self.locale(), "language")).child(radio_group(
+                    "language",
+                    move || {
+                        self.latest(|command| match command {
+                            Command::SetLanguage(tag) => {
+                                Some(tag.as_deref().and_then(Language::from_tag))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| self.locale().choice())
+                    },
+                    choices,
+                    move |choice| {
+                        self.send(Command::SetLanguage(
+                            choice.map(|lang| lang.tag().to_owned()),
+                        ));
+                    },
+                )),
+            )
+            .child(
+                section(move || t!(self.locale(), "local-capture")).child(
+                    wrap()
+                        .child(self.panel_button(
+                            "settings-scope",
+                            move || t!(self.locale(), "capture-scope"),
+                            Panel::Scope,
+                        ))
+                        .child(self.panel_button(
+                            "settings-recording",
+                            move || t!(self.locale(), "recorder"),
+                            Panel::Recording,
+                        )),
+                ),
+            )
+            .child(self.localized(move |_| self.updates()))
     }
+
+    fn body(self, page: Page, selected: Option<EndpointId>) -> Scroll {
+        fn title(label: impl IntoReactive<SharedString>) -> AnyElement {
+            text(label)
+                .text_size(px(22.))
+                .line_height(px(30.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .into_element()
+        }
+        let l = self.locale();
+        let (header, content) = match page {
+            Page::Device => match selected {
+                Some(id) => (self.device_header(id).into_element(), self.device(id)),
+                None => (
+                    title(move || {
+                        if self.state.with(|s| s.loading) {
+                            t!(self.locale(), "playback-devices")
+                        } else {
+                            t!(self.locale(), "no-endpoints")
+                        }
+                    }),
+                    view().child(hint(move || {
+                        if self.state.with(|s| s.loading) {
+                            t!(self.locale(), "loading-endpoints")
+                        } else {
+                            t!(self.locale(), "empty-hint")
+                        }
+                    })),
+                ),
+            },
+            Page::Obs => (title(t!(l, "nav-obs")), self.obs()),
+            Page::Recovery => (title(t!(l, "nav-recovery")), self.recovery()),
+            Page::Settings => (
+                title(move || t!(self.locale(), "nav-settings")),
+                self.settings(),
+            ),
+        };
+        scroll()
+            .key(format!("{page:?}-{selected:?}"))
+            .flex_1()
+            .min_h_0()
+            .child(
+                col()
+                    .p_6()
+                    .gap_4()
+                    .child(header)
+                    .child(self.localized(move |_| self.banners()))
+                    .child(content),
+            )
+    }
+
+    fn shell(self) -> View {
+        let current = computed(move || match self.page.get() {
+            Page::Device => (Page::Device, self.selected.get()),
+            page => (page, None),
+        });
+        view()
+            .flex_row()
+            .size_full()
+            .child(self.localized(move |l| self.sidebar(l)))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w_0()
+                    .child(dynamic(move || {
+                        let (page, selected) = current.get();
+                        // 语言切换时保留设置页控件及键盘焦点，其他页按新语言构造。
+                        if page == Page::Settings {
+                            untracked(|| self.body(page, selected)).into_element()
+                        } else {
+                            self.localized(move |_| self.body(page, selected))
+                        }
+                    }))
+                    .child(
+                        when(
+                            move || self.state.with(|s| s.is_recording()),
+                            move || self.localized(move |_| self.recording_status()),
+                        )
+                        .otherwise(move || {
+                            dynamic(move || {
+                                current
+                                    .get()
+                                    .1
+                                    .map(|id| self.localized(move |_| self.recorder(id)))
+                            })
+                        }),
+                    ),
+            )
+            .child(dynamic(move || {
+                self.panel
+                    .get()
+                    .map(|panel| self.localized(move |_| self.overlay(panel)))
+            }))
+    }
+
+    pub(crate) fn view(self) -> View {
+        on_key("f5", move |_| self.send(Command::Refresh));
+        let closing = computed(move || {
+            self.state
+                .with(|s| matches!(s.close, CloseState::Quit | CloseState::Restart))
+        });
+        let theme = theme();
+        view()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .font_family("Segoe UI Variable Text")
+            .text_size(px(14.))
+            .line_height(px(20.))
+            .child(dynamic(move || {
+                if let Some(message) = self.error.get() {
+                    return col().p_6().child(heading("WaveSprig")).child(text(message));
+                }
+                if closing.get() {
+                    return col()
+                        .p_6()
+                        .child(heading("WaveSprig"))
+                        .child(text(t!(self.locale(), "closing")));
+                }
+                untracked(|| self.shell())
+            }))
+    }
+}
+
+fn language(state: &ControlState) -> Option<Language> {
+    state.language.as_deref().and_then(Language::from_tag)
+}
+
+fn monitor(state: &ControlState, id: EndpointId) -> Option<&Monitor> {
+    state
+        .monitor
+        .as_ref()
+        .filter(|m| m.endpoint == id && !matches!(m.error, Some(MonitorError::Start(_))))
+}
+
+fn initial_device(snapshot: &ControlState) -> Option<EndpointId> {
+    snapshot
+        .monitor
+        .as_ref()
+        .and_then(|m| snapshot.endpoint(m.endpoint))
+        .or_else(|| {
+            snapshot
+                .endpoints
+                .iter()
+                .find(|e| e.deployment.entry_present())
+        })
+        .or_else(|| snapshot.endpoints.first())
+        .map(|e| e.id)
 }

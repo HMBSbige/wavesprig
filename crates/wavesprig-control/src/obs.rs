@@ -4,15 +4,17 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use wavesprig_deploy::ports::{ModuleProbe, PortError};
 use wavesprig_win::{
-    Hive, LoadedModules, RegistryView, file_version, io_error, port_error, read_registry_string,
+    Hive, LoadedModules, RegistryView, dll_matches, file_version, io_error, port_error,
+    read_registry_string,
 };
 
-use crate::model::{ObsError, ObsInstall, ObsResult, ObsSource, ObsView, PluginState};
+use crate::model::{ObsAction, ObsError, ObsInstall, ObsResult, ObsSource, ObsView, PluginState};
 
 /// 插件模块名：OBS 按 DLL 文件名识别模块。
 const MODULE: &str = "wavesprig";
@@ -43,14 +45,19 @@ impl Plugin {
     }
 
     fn state(&self) -> PluginState {
-        match fs::read(&self.path) {
+        match dll_matches(&self.path, self.data) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => PluginState::NotInstalled,
-            Ok(actual) if actual == self.data => PluginState::Current,
+            Ok(true) => PluginState::Current,
             _ => PluginState::Outdated,
         }
     }
 
-    pub(crate) fn view(&self, last_result: Option<ObsResult>) -> ObsView {
+    pub(crate) fn apply(&self, action: ObsAction, previous: Option<&ObsView>) -> ObsView {
+        let last_result = match action {
+            ObsAction::Refresh => previous.and_then(|view| view.last_result.clone()),
+            ObsAction::Install => Some(Arc::new(self.install())),
+            ObsAction::Remove => Some(Arc::new(self.remove())),
+        };
         let (installs, detection_errors) = detect();
         ObsView {
             installs,
@@ -61,7 +68,7 @@ impl Plugin {
         }
     }
 
-    pub(crate) fn install(&self) -> ObsResult {
+    fn install(&self) -> ObsResult {
         let state = self.state();
         if state == PluginState::Current {
             return ObsResult::AlreadyCurrent;
@@ -77,7 +84,7 @@ impl Plugin {
         }
     }
 
-    pub(crate) fn remove(&self) -> ObsResult {
+    fn remove(&self) -> ObsResult {
         let result = match fs::remove_file(&self.path) {
             Ok(()) => ObsResult::Removed,
             Err(e) if e.kind() == io::ErrorKind::NotFound => ObsResult::NotInstalled,
@@ -210,9 +217,6 @@ fn detect() -> (Vec<ObsInstall>, Vec<PortError>) {
         installs.push(ObsInstall {
             source,
             version: file_version(&exe).ok().flatten(),
-            running: LoadedModules
-                .is_loaded(&exe.to_string_lossy())
-                .unwrap_or(false),
             path,
         });
     }

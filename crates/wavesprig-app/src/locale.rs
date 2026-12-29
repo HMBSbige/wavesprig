@@ -1,12 +1,12 @@
 use rust_embed::RustEmbed;
 use wavesprig_control::{
-    Action, App, CaptureMode, CaptureView, ComponentStatus, ConfirmFailure, Deployment, Effect,
-    EffectRole, Endpoint, EndpointState, Exit, FailureCode, Health, LinkState, MonitorError,
-    ObsError, ObsResult, ObsSource, PortError, PortErrorKind, PreviewSupport, RecordingError,
-    StreamFormat, TaskOutcome, TaskStep, UpdateError,
+    Action, App, CaptureMode, CaptureRule, ComponentStatus, Deployment, Effect, EffectRole,
+    Endpoint, EndpointState, Exit, FailureCode, Health, LinkState, MonitorError, ObsError,
+    ObsResult, ObsSource, PortError, PortErrorKind, PreviewSupport, RecordingError,
+    SettingsProblem, Source, StreamFormat, StreamRow, TaskOutcome, TaskStep, UpdateError,
 };
 use wavesprig_i18n::FluentLanguageLoader;
-pub use wavesprig_i18n::Language;
+pub(crate) use wavesprig_i18n::Language;
 use wavesprig_messages::{Explanation, Messages};
 
 #[derive(RustEmbed)]
@@ -20,7 +20,7 @@ macro_rules! t {
 }
 pub(crate) use t;
 
-pub struct Locale {
+pub(crate) struct Locale {
     choice: Option<Language>,
     system: Language,
     pub(crate) loader: FluentLanguageLoader,
@@ -28,7 +28,7 @@ pub struct Locale {
 }
 
 impl Locale {
-    pub fn new(choice: Option<Language>, system: Language) -> Self {
+    pub(crate) fn new(choice: Option<Language>, system: Language) -> Self {
         let language = choice.unwrap_or(system);
         Self {
             choice,
@@ -39,16 +39,16 @@ impl Locale {
     }
 
     /// 用户选择的语言；`None` 表示跟随系统。
-    pub fn choice(&self) -> Option<Language> {
+    pub(crate) fn choice(&self) -> Option<Language> {
         self.choice
     }
 
-    pub(crate) fn set_choice(&mut self, choice: Option<Language>) {
-        *self = Self::new(choice, self.system);
+    pub(crate) fn with_choice(&self, choice: Option<Language>) -> Self {
+        Self::new(choice, self.system)
     }
 
     // 设备卸载期间仍可能列出端点，但两个名称都为空。
-    pub fn endpoint_name(&self, endpoint: &Endpoint) -> String {
+    pub(crate) fn endpoint_name(&self, endpoint: &Endpoint) -> String {
         match (
             endpoint.state,
             endpoint.name.as_str(),
@@ -69,6 +69,21 @@ impl Locale {
         }
     }
 
+    pub(crate) fn stream_name(&self, stream: &StreamRow) -> String {
+        match &stream.source {
+            Source::Confirmed { app, .. } | Source::Guessed(app) => self.messages.app_name(app),
+            Source::Unknown => match stream.candidates.len() {
+                0 => t!(self, "source-no-clue"),
+                1..=3 => t!(
+                    self,
+                    "source-candidates",
+                    apps = self.apps(stream.candidates.iter())
+                ),
+                count => t!(self, "source-many", count = count),
+            },
+        }
+    }
+
     pub(crate) fn stream_format(&self, format: StreamFormat) -> String {
         t!(
             self,
@@ -80,9 +95,9 @@ impl Locale {
 
     pub(crate) fn action(&self, action: Action) -> String {
         match action {
-            Action::Enable => t!(self, "action-enable"),
-            Action::Repair => t!(self, "action-repair"),
-            Action::Disable => t!(self, "action-disable"),
+            Action::Enable(_) => t!(self, "action-enable"),
+            Action::Repair(_) => t!(self, "action-repair"),
+            Action::Disable(_) => t!(self, "action-disable"),
             Action::Recover => t!(self, "action-recover"),
             Action::RestartAudio => t!(self, "action-restart-audio"),
             Action::Uninstall => t!(self, "action-uninstall"),
@@ -119,17 +134,6 @@ impl Locale {
                 let label = self.action(other);
                 (label.clone(), String::new(), label)
             }
-        }
-    }
-
-    pub(crate) fn deployment(&self, deployment: &Deployment) -> String {
-        match deployment {
-            Deployment::Ready => t!(self, "deployment-ready"),
-            Deployment::Unsupported { .. } => t!(self, "deployment-unsupported"),
-            Deployment::Enabled | Deployment::Modified { .. } => t!(self, "deployment-enabled"),
-            Deployment::Overridden => t!(self, "deployment-overridden"),
-            Deployment::Unrecorded => t!(self, "deployment-unrecorded"),
-            Deployment::Unknown { .. } => t!(self, "deployment-unknown"),
         }
     }
 
@@ -236,12 +240,7 @@ impl Locale {
                 "advice-waiting",
                 receiving = t!(self, "health-receiving")
             ),
-            Health::Receiving { .. } => t!(
-                self,
-                "advice-receiving",
-                monitor = t!(self, "tab-monitor"),
-                recording = t!(self, "tab-recording")
-            ),
+            Health::Receiving { .. } => t!(self, "advice-receiving"),
             Health::Bypassed { hub_present: false } => t!(self, "advice-not-loaded"),
             Health::Bypassed { hub_present: true } => t!(self, "advice-bypassed"),
             Health::ApoFailure {
@@ -285,7 +284,6 @@ impl Locale {
             TaskOutcome::NoUserSid { error } => {
                 t!(self, "outcome-no-user-sid", error = port(error))
             }
-            TaskOutcome::NoEndpoint => t!(self, "outcome-no-endpoint"),
         };
         Explanation { summary, notes }
     }
@@ -342,7 +340,11 @@ impl Locale {
             UpdateError::NotWritable { dir } => {
                 t!(self, "update-not-writable", dir = dir.display().to_string())
             }
-            UpdateError::Download(_) => t!(self, "update-download-failed"),
+            UpdateError::Download(error) => t!(
+                self,
+                "update-download-failed",
+                error = self.messages.port_error(error)
+            ),
             UpdateError::Failed(error) => t!(
                 self,
                 "update-failed",
@@ -359,6 +361,7 @@ impl Locale {
 
     pub(crate) fn recording_error(&self, error: &RecordingError) -> String {
         match error {
+            RecordingError::Session(error) => self.messages.session_error(error),
             RecordingError::NoMonitor => t!(self, "recording-no-monitor"),
             RecordingError::DiskFull { path } => t!(
                 self,
@@ -404,6 +407,17 @@ impl Locale {
         }
     }
 
+    pub(crate) fn settings_problem(&self, problem: &SettingsProblem) -> String {
+        match problem {
+            SettingsProblem::SaveFailed(error) => {
+                t!(self, "settings-last-save-failed", error = error.as_str())
+            }
+            SettingsProblem::Corrupt(error) | SettingsProblem::Unreadable(error) => {
+                t!(self, "settings-unreadable", error = error.as_str())
+            }
+        }
+    }
+
     pub(crate) fn capture_mode(&self, mode: CaptureMode) -> String {
         match mode {
             CaptureMode::All => t!(self, "mode-all"),
@@ -428,16 +442,11 @@ impl Locale {
         }
     }
 
-    pub(crate) fn capture_summary(&self, capture: &CaptureView) -> String {
-        let rule = &capture.rule;
+    pub(crate) fn capture_summary(&self, rule: &CaptureRule, stream_count: usize) -> String {
         let mode = self.capture_mode(rule.mode);
         let scope = match rule.mode {
             CaptureMode::All => mode,
-            CaptureMode::PerStream => t!(
-                self,
-                "capture-summary-streams",
-                count = capture.streams.len()
-            ),
+            CaptureMode::PerStream => t!(self, "capture-summary-streams", count = stream_count),
             CaptureMode::Include | CaptureMode::Exclude if rule.apps.is_empty() => {
                 t!(self, "capture-summary-empty", mode = mode)
             }
@@ -450,14 +459,11 @@ impl Locale {
                 )
             }
         };
-        let scope = if rule.accept_guesses
-            && matches!(rule.mode, CaptureMode::Include | CaptureMode::Exclude)
-        {
+        if rule.accept_guesses && matches!(rule.mode, CaptureMode::Include | CaptureMode::Exclude) {
             t!(self, "capture-summary-guesses", scope = scope)
         } else {
             scope
-        };
-        t!(self, "capture-summary", scope = scope)
+        }
     }
 
     pub(crate) fn preview_unavailable(&self, support: &PreviewSupport) -> Option<String> {
@@ -470,15 +476,6 @@ impl Locale {
                 "preview-check-failed",
                 error = self.messages.port_error(error)
             )),
-        }
-    }
-
-    pub(crate) fn confirm_failure(&self, failure: &ConfirmFailure) -> String {
-        match failure {
-            ConfirmFailure::Ended => t!(self, "confirm-ended"),
-            ConfirmFailure::NotSaved(error) => {
-                t!(self, "confirm-not-saved", error = error.as_str())
-            }
         }
     }
 }

@@ -1,686 +1,601 @@
-use std::collections::{BTreeMap, BTreeSet};
-
-use eframe::egui::containers::menu::MenuButton;
-use eframe::egui::{
-    self, Button, CollapsingHeader, ComboBox, FontId, Key, Label, Margin, RichText, Role,
-    ScrollArea, Sense, Sides, TextEdit, Ui, WidgetInfo, vec2,
-};
+use nsh_base::theme;
+use nsh_core::prelude::*;
 use wavesprig_control::{
-    App, AppName, CaptureMode, CaptureRule, Command, Endpoint, Level, LinkState, Live, Monitor,
-    OutputLayout, PreviewState, Snapshot, Source, StreamCapture, StreamRow, StreamState,
+    App, CaptureMode, Command, ConfirmError, Monitor, PreviewState, PreviewSupport, Source,
+    StreamCapture, StreamKey, StreamRow, StreamState, StreamStats,
 };
 
-use super::banner;
-use super::theme::{Palette, card};
-use super::widgets::{
-    LEVEL_WIDTH, button, checkbox, choice, fields, meter, preferences_error, section, section_card,
-    stream_level,
+use super::{
+    Panel, Workspace,
+    theme::{GOOD, WARNING},
+    widgets::{
+        Kind, badge, button, check, col, field, glyph, heading, hint, notice, row, section,
+        select_button, tooltip, wrap,
+    },
 };
-use super::{LIVE_REPAINT, UiState};
-use crate::locale::{Locale, t};
+use crate::locale::t;
 
-const ROWS_MAX_HEIGHT: f32 = 400.0;
-const LINE_HEIGHT: f32 = 21.0;
-const ROW_MARGIN: i8 = 4;
-const ROW_SPACING: f32 = 2.0;
-const ROW_HEIGHT: f32 = 2.0 * LINE_HEIGHT + 2.0 * ROW_MARGIN as f32;
+impl Workspace {
+    pub(super) fn streams(self, monitor: Memo<Option<Monitor>>) -> View {
+        let l = self.locale();
+        let count = computed(move || self.live.with(|l| l.streams.len()));
+        let undecided = computed(move || self.live.with(|l| l.undecided));
+        let errors = computed(move || self.live.with(|l| l.identify_errors.clone()));
 
-fn channel_names(l: &Locale, layout: OutputLayout) -> Vec<String> {
-    let mut names = vec![t!(l, "channel-left"), t!(l, "channel-right")];
-    if layout != OutputLayout::Stereo {
-        names.extend([t!(l, "channel-center"), t!(l, "channel-lfe")]);
-        if layout == OutputLayout::Surround71 {
-            names.extend([t!(l, "channel-back-left"), t!(l, "channel-back-right")]);
-        }
-        names.extend([t!(l, "channel-side-left"), t!(l, "channel-side-right")]);
-    }
-    names
-}
-
-pub(super) fn show(
-    ui: &mut Ui,
-    snapshot: &Snapshot,
-    live: &Live,
-    endpoint: &Endpoint,
-    state: &mut UiState,
-    l: &Locale,
-    out: &mut Vec<Command>,
-) {
-    let monitor = snapshot
-        .monitor
-        .as_ref()
-        .filter(|m| m.endpoint == endpoint.id && m.error.is_none());
-    card(ui, |ui| {
-        session(ui, snapshot, live, endpoint, monitor.is_some(), l, out);
-    });
-    ui.add_space(12.0);
-    card(ui, |ui| {
-        scope(ui, snapshot, live, monitor.is_some(), state, l, out);
-    });
-    let Some(monitor) = monitor else {
-        return;
-    };
-    ui.ctx().request_repaint_after(LIVE_REPAINT);
-    ui.add_space(12.0);
-    card(ui, |ui| streams(ui, snapshot, live, monitor, l, out));
-    ui.add_space(12.0);
-    section_card(ui, &t!(l, "output-levels"), |ui| {
-        let names = channel_names(l, live.layout);
-        if live.levels.is_empty() {
-            for name in &names {
-                meter(ui, l, name, 0.0, 0.0);
-            }
-        }
-        for (i, Level { peak, rms }) in live.levels.iter().enumerate() {
-            meter(ui, l, names.get(i).map_or("?", String::as_str), *peak, *rms);
-        }
-    });
-}
-
-fn session(
-    ui: &mut Ui,
-    snapshot: &Snapshot,
-    live: &Live,
-    endpoint: &Endpoint,
-    running: bool,
-    l: &Locale,
-    out: &mut Vec<Command>,
-) {
-    let p = Palette::of(ui);
-    let recording = snapshot.is_recording();
-    let monitor = snapshot.monitor.as_ref();
-    section(ui, &t!(l, "monitor-session"));
-    ui.horizontal_wrapped(|ui| {
-        if running {
-            let stop = button(ui, &t!(l, "stop-monitor"), false, !recording);
-            let stop = stop.on_disabled_hover_text(t!(l, "stop-monitor-blocked"));
-            if stop.clicked() {
-                out.push(Command::StopMonitor);
-            }
-            let color = match live.link {
-                LinkState::OutOfScope => p.warning,
-                LinkState::Idle | LinkState::Receiving => p.good,
-                _ => p.weak,
-            };
-            ui.colored_label(color, l.link(&live.link));
-            return;
-        }
-        if button(ui, &t!(l, "start-monitor"), true, !recording).clicked() {
-            out.push(Command::StartMonitor(endpoint.id));
-        }
-        if let Some(m) = monitor.filter(|m| m.endpoint == endpoint.id)
-            && let Some(error) = &m.error
-        {
-            ui.colored_label(p.error, l.monitor_error(error));
-        } else if let Some(other) = monitor
-            .filter(|m| m.endpoint != endpoint.id)
-            .and_then(|m| snapshot.endpoint(m.endpoint))
-        {
-            let name = l.endpoint_name(other);
-            ui.weak(t!(l, "monitoring-other", name = name));
-        }
-    });
-}
-
-fn scope(
-    ui: &mut Ui,
-    snapshot: &Snapshot,
-    live: &Live,
-    running: bool,
-    state: &mut UiState,
-    l: &Locale,
-    out: &mut Vec<Command>,
-) {
-    let p = Palette::of(ui);
-    let capture = &snapshot.capture;
-    let mut rule = capture.rule.clone();
-    section(ui, &t!(l, "capture-scope"));
-    ui.weak(t!(l, "capture-scope-note"));
-    ui.add_space(4.0);
-    fields("capture-scope").show(ui, |ui| {
-        choice(
-            ui,
-            t!(l, "capture-mode"),
-            ComboBox::from_id_salt("capture-mode").width(180.0),
-            &mut rule.mode,
-            [
-                CaptureMode::All,
-                CaptureMode::Include,
-                CaptureMode::Exclude,
-                CaptureMode::PerStream,
-            ],
-            |mode| l.capture_mode(mode),
-        );
-        let text = match rule.mode {
-            CaptureMode::All => t!(l, "mode-all-note"),
-            CaptureMode::Include => t!(l, "mode-include-note"),
-            CaptureMode::Exclude => t!(l, "mode-exclude-note"),
-            CaptureMode::PerStream => t!(l, "mode-per-stream-note"),
-        };
-        ui.label("");
-        ui.label(RichText::new(text).small().weak());
-        ui.end_row();
-        if rule.mode == CaptureMode::PerStream && capture.streams.is_empty() {
-            ui.label("");
-            ui.label(
-                RichText::new(t!(l, "mode-per-stream-empty"))
-                    .small()
-                    .color(p.warning),
-            );
-            ui.end_row();
-        }
-        if matches!(rule.mode, CaptureMode::Include | CaptureMode::Exclude) {
-            ui.vertical(|ui| {
-                ui.add_space(1.0);
-                ui.label(t!(l, "capture-apps"))
-            });
-            ui.vertical(|ui| {
-                app_list(
-                    ui,
-                    running.then_some(live),
-                    &capture.rule.apps,
-                    &mut rule,
-                    state,
-                    l,
-                );
-            });
-            ui.end_row();
-            ui.label(t!(l, "capture-guesses"));
-            checkbox(ui, &mut rule.accept_guesses, t!(l, "accept-guesses"));
-            ui.end_row();
-            ui.label("");
-            ui.label(RichText::new(t!(l, "accept-guesses-note")).small().weak());
-            ui.end_row();
-        }
-    });
-    preferences_error(ui, snapshot, l);
-    if rule != capture.rule {
-        out.push(Command::SetCaptureRule(rule));
-    }
-}
-
-fn app_list(
-    ui: &mut Ui,
-    live: Option<&Live>,
-    saved: &BTreeSet<App>,
-    rule: &mut CaptureRule,
-    state: &mut UiState,
-    l: &Locale,
-) {
-    let p = Palette::of(ui);
-    ui.spacing_mut().item_spacing.y = 2.0;
-    ui.spacing_mut().interact_size.y = 22.0;
-    // 值为是否正在发声；已保存而没有会话的应用为 `None`。
-    let mut apps = BTreeMap::new();
-    if let Some(live) = live {
-        for app in &live.apps {
-            apps.insert(&app.app, Some(app.active));
-        }
-    }
-    for app in saved {
-        apps.entry(app).or_insert(None);
-    }
-    for (app, active) in apps {
-        ui.horizontal(|ui| {
-            let mut on = rule.apps.contains(app);
-            if checkbox(ui, &mut on, l.messages.app_name(app)).changed() {
-                if on {
-                    rule.apps.insert(app.clone());
-                } else {
-                    rule.apps.remove(app);
-                }
-            }
-            match active {
-                Some(true) => {
-                    ui.label(
-                        RichText::new(format!("● {}", t!(l, "app-active")))
-                            .small()
-                            .color(p.good),
-                    );
-                }
-                None if live.is_some() => {
-                    ui.label(RichText::new(t!(l, "app-not-running")).small().weak());
-                }
-                _ => {}
-            }
-        });
-    }
-    match live {
-        None => {
-            ui.label(RichText::new(t!(l, "apps-need-monitor")).small().weak());
-        }
-        Some(live) if live.apps.is_empty() => {
-            ui.label(RichText::new(t!(l, "apps-none-running")).small().weak());
-        }
-        _ => {}
-    }
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        // 占位文字比次要文字更浅，沿用 egui 的默认颜色。
-        ui.visuals_mut().weak_text_color = None;
-        let edit = ui.add(
-            TextEdit::singleline(&mut state.app_input)
-                .hint_text(t!(l, "add-app-hint"))
-                .desired_width(240.0),
-        );
-        if edit.changed() {
-            state.app_input_invalid = false;
-        }
-        let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        let input = state.app_input.trim();
-        let add = ui.add_enabled(!input.is_empty(), Button::new(t!(l, "add-app")));
-        if (add.clicked() || entered) && !input.is_empty() {
-            match AppName::new(input) {
-                Ok(name) => {
-                    rule.apps.insert(App::Process(name));
-                    state.app_input.clear();
-                }
-                Err(_) => state.app_input_invalid = true,
-            }
-        }
-    });
-    if state.app_input_invalid {
-        ui.label(
-            RichText::new(t!(l, "add-app-invalid"))
-                .small()
-                .color(p.error),
-        );
-    }
-    if rule.apps.is_empty() {
-        let (text, color) = match rule.mode {
-            CaptureMode::Include => (t!(l, "apps-empty-include"), p.warning),
-            _ => (t!(l, "apps-empty-exclude"), p.weak),
-        };
-        ui.label(RichText::new(text).small().color(color));
-    }
-}
-
-fn streams(
-    ui: &mut Ui,
-    snapshot: &Snapshot,
-    live: &Live,
-    monitor: &Monitor,
-    l: &Locale,
-    out: &mut Vec<Command>,
-) {
-    let p = Palette::of(ui);
-    let rule = &snapshot.capture.rule;
-    ui.horizontal(|ui| {
-        section(ui, &t!(l, "streams"));
-        if !live.streams.is_empty() {
-            ui.weak(live.streams.len().to_string());
-        }
-    });
-    ui.weak(t!(l, "streams-note"));
-    if live.undecided > 0 && matches!(rule.mode, CaptureMode::Include | CaptureMode::Exclude) {
-        ui.add_space(4.0);
-        banner::frame(ui, p.warning, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let text = l.messages.undecided_streams(live.undecided);
-                ui.label(t!(l, "undecided-hint", text = text));
-                if !rule.accept_guesses && ui.small_button(t!(l, "accept-guesses")).clicked() {
-                    out.push(Command::SetCaptureRule(CaptureRule {
-                        accept_guesses: true,
-                        ..rule.clone()
-                    }));
-                }
-            });
-        });
-    }
-    for error in &live.identify_errors {
-        ui.colored_label(p.warning, l.messages.identify_error(error));
-    }
-    if let Some(failure) = &monitor.confirm_error {
-        ui.colored_label(p.error, l.confirm_failure(failure));
-    }
-    if let Some(reason) = l.preview_unavailable(&monitor.preview_support) {
-        ui.label(RichText::new(reason).small().weak());
-    }
-    if let Some(preview) = &monitor.preview
-        && let PreviewState::Failed(error) = &preview.state
-    {
-        let error = l.messages.port_error(error);
-        ui.colored_label(p.error, t!(l, "preview-failed", error = error));
-    }
-    ui.add_space(4.0);
-    if live.streams.is_empty() {
-        ui.weak(t!(l, "no-streams"));
-    } else {
-        let context = RowContext {
-            per_stream: rule.mode == CaptureMode::PerStream,
-            snapshot,
-            live,
-            monitor,
-            chip: chip_width(ui, l),
-        };
-        // `show_rows` 按外层的行距计算各行位置与总高，须与行间实际的行距一致。
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = ROW_SPACING;
-            ScrollArea::vertical()
-                .id_salt("stream-rows")
-                .max_height(ROWS_MAX_HEIGHT)
-                // 内层列表不能被外层滚动区剩余的高度截断。
-                .min_scrolled_height(ROWS_MAX_HEIGHT)
-                .auto_shrink([false, true])
-                .show_rows(ui, ROW_HEIGHT, live.streams.len(), |ui, range| {
-                    for (i, stream) in live
-                        .streams
+        col()
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        row()
+                            .child(heading(t!(l, "streams")))
+                            .child(hint(move || count.get().to_string())),
+                    )
+                    .child(self.panel_button(
+                        "stream-statistics",
+                        t!(l, "stream-details"),
+                        Panel::Stats,
+                    )),
+            )
+            .child(hint(t!(l, "streams-note")))
+            .child(when(
+                move || {
+                    undecided.get() > 0
+                        && self.state.with(|s| {
+                            matches!(
+                                s.capture.rule.mode,
+                                CaptureMode::Include | CaptureMode::Exclude
+                            )
+                        })
+                },
+                move || {
+                    let l = self.locale();
+                    notice(WARNING)
+                        .child(text(move || {
+                            t!(
+                                l,
+                                "undecided-hint",
+                                text = l.messages.undecided_streams(undecided.get())
+                            )
+                        }))
+                        .child(when(
+                            move || self.state.with(|s| !s.capture.rule.accept_guesses),
+                            move || {
+                                self.command(
+                                    "stream-accept-guesses",
+                                    t!(self.locale(), "accept-guesses"),
+                                    Kind::Quiet,
+                                    Command::SetAcceptGuesses(true),
+                                )
+                            },
+                        ))
+                },
+            ))
+            .child(dynamic(move || {
+                let l = self.locale();
+                errors.with(|errors| {
+                    errors
                         .iter()
-                        .enumerate()
-                        .take(range.end)
-                        .skip(range.start)
+                        .map(|e| notice(WARNING).child(text(l.messages.identify_error(e))))
+                        .collect::<Vec<_>>()
+                })
+            }))
+            .child(dynamic(move || {
+                monitor.with(|m| {
+                    let Some(monitor) = m else { return Vec::new() };
+                    let l = self.locale();
+                    let mut messages = Vec::new();
+                    if let Some(error) = &monitor.confirm_error {
+                        messages.push(
+                            notice(theme().destructive)
+                                .child(text(l.messages.confirm_error(error)))
+                                .into_element(),
+                        );
+                    }
+                    if let Some(message) = l.preview_unavailable(&monitor.preview_support) {
+                        messages.push(hint(message).into_element());
+                    }
+                    if let Some(PreviewState::Failed(error)) =
+                        monitor.preview.as_ref().map(|p| &p.state)
                     {
-                        stream_row(ui, stream, i, &context, l, out);
+                        messages.push(
+                            notice(theme().destructive)
+                                .child(text(t!(
+                                    l,
+                                    "preview-failed",
+                                    error = l.messages.port_error(error)
+                                )))
+                                .into_element(),
+                        );
                     }
-                });
-        });
+                    messages
+                })
+            }))
+            .child(when(
+                move || count.get() == 0,
+                move || hint(t!(self.locale(), "no-streams")),
+            ))
+            .child(
+                col()
+                    .gap_0()
+                    .border_t_1()
+                    .border_color(theme().border)
+                    .child(each(
+                        move || self.live.with(|live| live.streams.clone()),
+                        |stream| stream.key,
+                        move |stream, _| self.stream_row(stream, monitor),
+                    )),
+            )
     }
-    ui.add_space(2.0);
-    CollapsingHeader::new(RichText::new(t!(l, "stream-details")).weak())
-        .id_salt("stream-details")
-        .show(ui, |ui| details(ui, live, l));
-}
 
-struct RowContext<'a> {
-    per_stream: bool,
-    snapshot: &'a Snapshot,
-    live: &'a Live,
-    monitor: &'a Monitor,
-    chip: f32,
-}
-
-fn chip_width(ui: &Ui, l: &Locale) -> f32 {
-    use wavesprig_control::AttributionStatus as S;
-    let font = FontId::proportional(12.0);
-    [
-        S::Unknown,
-        S::Guessed(&App::SystemSounds),
-        S::Confirmed {
-            app: &App::SystemSounds,
-            by: wavesprig_control::ConfirmedBy::User,
-        },
-    ]
-    .into_iter()
-    .map(|s| {
-        let text = l.messages.attribution_status(s);
-        ui.painter()
-            .layout_no_wrap(text, font.clone(), egui::Color32::WHITE)
-            .size()
-            .x
-    })
-    .fold(0.0, f32::max)
-        + 14.0
-}
-
-fn stream_row(
-    ui: &mut Ui,
-    row: &StreamRow,
-    index: usize,
-    context: &RowContext<'_>,
-    l: &Locale,
-    out: &mut Vec<Command>,
-) {
-    let p = Palette::of(ui);
-    let fill = if index % 2 == 1 {
-        p.tint(p.neutral)
-    } else {
-        egui::Color32::TRANSPARENT
-    };
-    egui::Frame::NONE
-        .fill(fill)
-        .corner_radius(5)
-        .inner_margin(Margin::symmetric(8, ROW_MARGIN))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_height(2.0 * LINE_HEIGHT);
-            if row.dormant {
-                ui.multiply_opacity(0.55);
-            }
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.spacing_mut().interact_size.y = 20.0;
-            Sides::new()
-                .height(LINE_HEIGHT)
-                .shrink_left()
-                .truncate()
-                .show(
-                    ui,
-                    |ui| {
-                        stream_level(ui, l, row.level);
-                        source(ui, row, context.chip, l);
-                    },
-                    |ui| {
-                        confirm_menu(ui, row, context, l, out);
-                        preview_button(ui, row, context.monitor, l, out);
-                    },
-                );
-            ui.horizontal(|ui| {
-                ui.set_height(LINE_HEIGHT);
-                ui.add_space(LEVEL_WIDTH + ui.spacing().item_spacing.x);
-                if context.per_stream {
-                    let mut on = context.snapshot.capture.streams.contains(&row.key);
-                    let text = RichText::new(t!(l, "capture-select")).small();
-                    if checkbox(ui, &mut on, text).changed() {
-                        out.push(Command::SelectStream {
-                            stream: row.key,
-                            selected: on,
-                        });
-                    }
-                } else {
-                    let (text, color) = match row.capture {
-                        StreamCapture::Recorded => (t!(l, "capture-recorded"), p.good),
-                        StreamCapture::OutOfScope => (t!(l, "capture-out-of-scope"), p.weak),
-                        StreamCapture::Undecided => (t!(l, "capture-undecided"), p.warning),
-                        StreamCapture::Silent => (t!(l, "capture-silent"), p.weak),
-                    };
-                    ui.label(RichText::new(text).small().color(color));
-                }
-                let receiving = if row.receiving {
-                    t!(l, "stream-receiving")
-                } else {
-                    t!(l, "stream-idle")
-                };
-                let facts = format!("·  {}  ·  {receiving}", l.stream_format(row.format));
-                ui.add(Label::new(RichText::new(facts).small().weak()).truncate());
-            });
-        });
-}
-
-fn source(ui: &mut Ui, row: &StreamRow, chip: f32, l: &Locale) {
-    let p = Palette::of(ui);
-    let status = row.source.status();
-    let color = match row.source {
-        Source::Confirmed { .. } => p.good,
-        Source::Guessed(_) => p.warning,
-        Source::Unknown => p.neutral,
-    };
-    let label = l.messages.attribution_status(status);
-    let (rect, response) = ui.allocate_exact_size(vec2(chip, 18.0), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        painter.add(super::widgets::badge_frame(ui, color).paint(rect));
-        let galley = painter.layout_no_wrap(label.clone(), FontId::proportional(12.0), color);
-        painter.galley(rect.center() - galley.size() / 2.0, galley, color);
-    }
-    let basis = l.messages.attribution_basis(status);
-    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &label));
-    response.on_hover_text(basis);
-    let (name, color) = match &row.source {
-        Source::Confirmed { app, .. } | Source::Guessed(app) => {
-            (l.messages.app_name(app), p.strong)
-        }
-        Source::Unknown => {
-            let text = match row.candidates.len() {
-                0 => t!(l, "source-no-clue"),
-                1..=3 => t!(l, "source-candidates", apps = l.apps(row.candidates.iter())),
-                count => t!(l, "source-many", count = count),
-            };
-            (text, p.weak)
-        }
-    };
-    ui.add(Label::new(RichText::new(name).color(color)).truncate());
-}
-
-fn preview_button(
-    ui: &mut Ui,
-    row: &StreamRow,
-    monitor: &Monitor,
-    l: &Locale,
-    out: &mut Vec<Command>,
-) {
-    let p = Palette::of(ui);
-    let playing = monitor
-        .preview
-        .as_ref()
-        .is_some_and(|v| v.stream == row.key && v.state == PreviewState::Playing);
-    let unavailable = l.preview_unavailable(&monitor.preview_support);
-    let button = if playing {
-        let text = RichText::new(t!(l, "preview-stop")).color(p.on_accent);
-        Button::new(text).small().fill(p.accent)
-    } else {
-        Button::new(t!(l, "preview")).small()
-    };
-    let response = ui.add_enabled(unavailable.is_none(), button);
-    let response = match unavailable {
-        Some(reason) => response.on_disabled_hover_text(reason),
-        None => response,
-    };
-    if response.clicked() {
-        out.push(Command::Preview((!playing).then_some(row.key)));
-    }
-}
-
-fn confirm_menu(
-    ui: &mut Ui,
-    row: &StreamRow,
-    context: &RowContext<'_>,
-    l: &Locale,
-    out: &mut Vec<Command>,
-) {
-    MenuButton::from_button(Button::new(t!(l, "confirm-source")).small()).ui(ui, |ui| {
-        let confirmed = row.source.user_confirmed();
-        let guess = match &row.source {
-            Source::Guessed(app) => Some(app),
-            _ => None,
-        };
-        let extra = confirmed.filter(|a| !row.candidates.contains(a));
-        let first_empty = extra.is_none() && row.candidates.is_empty();
-        let mut others = context
-            .live
-            .apps
-            .iter()
-            .map(|a| &a.app)
-            .filter(|a| Some(*a) != extra && !row.candidates.contains(a))
-            .peekable();
-        ui.set_min_width(200.0);
-        let mut choose = |ui: &mut Ui, app: &App| {
-            let name = if Some(app) == guess {
-                t!(l, "confirm-guess", app = l.messages.app_name(app))
+    fn stream_row(self, stream: ReadSignal<StreamRow>, monitor: Memo<Option<Monitor>>) -> View {
+        let l = self.locale();
+        let theme = theme();
+        let key = stream.with_untracked(|s| s.key);
+        let name = computed(move || stream.with(|s| self.locale().stream_name(s)));
+        let source = computed(move || stream.with(|s| s.source.clone()));
+        let level = computed(move || stream.with(|s| s.level));
+        let receiving = computed(move || stream.with(|s| s.receiving));
+        let playing =
+            computed(move || monitor.with(|m| m.as_ref().is_some_and(|m| m.playing(key))));
+        let preview = computed(move || {
+            if playing.get() {
+                t!(self.locale(), "preview-stop")
             } else {
-                l.messages.app_name(app)
-            };
-            if ui
-                .add(Button::selectable(confirmed == Some(app), name))
-                .clicked()
-            {
-                out.push(Command::ConfirmSource {
-                    stream: row.key,
-                    app: Some(app.clone()),
+                t!(self.locale(), "preview")
+            }
+        });
+        let preview_enabled = computed(move || {
+            playing.get()
+                || monitor.with(|m| {
+                    m.as_ref()
+                        .is_some_and(|m| m.preview_support == PreviewSupport::Supported)
+                })
+        });
+
+        wrap()
+            .test_id(&format!("stream-{key}"))
+            .w_full()
+            .min_h(px(64.))
+            .flex_none()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .hover(|row| row.bg(theme.accent))
+            .opacity(move || stream.with(|s| if s.dormant { 0.55_f32 } else { 1. }))
+            .child(
+                col()
+                    .flex_1()
+                    .flex_grow(2.)
+                    .min_w(px(100.))
+                    .gap_1()
+                    .child(
+                        text(move || name.get())
+                            .test_id("stream-name")
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .tooltip(dynamic(move || tooltip(name.get()))),
+                    )
+                    .child(
+                        hint(l.stream_format(stream.with_untracked(|s| s.format)))
+                            .text_size(px(12.)),
+                    ),
+            )
+            .child(
+                col()
+                    .w(px(76.))
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .child(self.source_badge(source))
+                    .child(
+                        hint(move || {
+                            if receiving.get() {
+                                t!(self.locale(), "stream-receiving")
+                            } else {
+                                t!(self.locale(), "stream-idle")
+                            }
+                        })
+                        .text_size(px(12.)),
+                    ),
+            )
+            .child(self.input_level(level))
+            .child(self.capture_status(stream, key))
+            .child(
+                row()
+                    .flex_none()
+                    .gap_1()
+                    .child(
+                        select_button("stream-preview", move || preview.get(), playing)
+                            .w(px(58.))
+                            .px_2()
+                            .border_color(AdaptiveColor::TRANSPARENT)
+                            .disabled(move || !preview_enabled.get())
+                            .on_press(move || {
+                                if preview_enabled.get_untracked() {
+                                    self.send(Command::TogglePreview(key));
+                                }
+                            }),
+                    )
+                    .child(self.panel_button(
+                        "stream-source",
+                        t!(l, "confirm-source"),
+                        Panel::Source(key),
+                    )),
+            )
+    }
+
+    fn capture_status(self, stream: ReadSignal<StreamRow>, key: StreamKey) -> View {
+        row()
+            .w(px(94.))
+            .flex_none()
+            .justify_center()
+            .text_center()
+            .child(
+                when(
+                    move || {
+                        self.state
+                            .with(|s| s.capture.rule.mode == CaptureMode::PerStream)
+                    },
+                    move || {
+                        check(
+                            "stream-capture",
+                            t!(self.locale(), "capture-select"),
+                            move || {
+                                self.latest(|command| match command {
+                                    Command::SelectStream { stream, selected }
+                                        if *stream == key =>
+                                    {
+                                        Some(*selected)
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or_else(|| {
+                                    self.state.with(|s| s.capture.streams.contains(&key))
+                                })
+                            },
+                            move |selected| {
+                                self.send(Command::SelectStream {
+                                    stream: key,
+                                    selected,
+                                });
+                            },
+                        )
+                        .h(px(24.))
+                        .min_h_0()
+                        .py_0()
+                    },
+                )
+                .otherwise(move || {
+                    let capture = computed(move || stream.with(|s| s.capture));
+                    dynamic(move || {
+                        let l = self.locale();
+                        let status = row()
+                            .test_id("capture-status")
+                            .gap_1()
+                            .text_size(px(12.))
+                            .line_height(px(16.));
+                        match capture.get() {
+                            StreamCapture::Recorded => status
+                                .child(view().size(px(6.)).rounded_full().bg(GOOD))
+                                .child(text(t!(l, "capture-recorded"))),
+                            StreamCapture::OutOfScope => status
+                                .text_color(theme().muted_foreground)
+                                .child(text(t!(l, "capture-out-of-scope"))),
+                            StreamCapture::Undecided => status
+                                .text_color(WARNING)
+                                .child(text(t!(l, "capture-undecided"))),
+                            StreamCapture::Silent => status
+                                .text_color(theme().muted_foreground)
+                                .child(text(t!(l, "capture-silent"))),
+                        }
+                    })
+                }),
+            )
+    }
+
+    fn source_badge(self, source: Memo<Source>) -> AnyElement {
+        dynamic(move || {
+            source.with(|s| {
+                let label = self.locale().messages.attribution_status(s.status());
+                match s {
+                    Source::Confirmed { .. } => row()
+                        .gap_1()
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .child(glyph("\u{e73e}").text_size(px(12.)).text_color(GOOD))
+                        .child(text(label)),
+                    Source::Guessed(_) => badge(label, WARNING),
+                    Source::Unknown => badge(label, theme().muted_foreground),
+                }
+            })
+        })
+    }
+
+    pub(super) fn source_panel(self, key: StreamKey) -> View {
+        let endpoint = self
+            .state
+            .with_untracked(|s| s.monitor.as_ref().map(|m| m.endpoint));
+        let monitor = computed(move || {
+            self.state.with(|s| {
+                s.monitor
+                    .as_ref()
+                    .filter(|m| Some(m.endpoint) == endpoint)
+                    .cloned()
+            })
+        });
+        let stream = computed(move || {
+            self.live
+                .with(|live| live.streams.iter().find(|s| s.key == key).cloned())
+        });
+        let problem = computed(move || {
+            monitor.with(|m| {
+                let l = self.locale();
+                match m {
+                    Some(Monitor {
+                        error: Some(error), ..
+                    }) => Some((theme().destructive, l.monitor_error(error))),
+                    Some(_) if stream.with(Option::is_some) => None,
+                    _ => Some((
+                        WARNING,
+                        l.messages.confirm_error(&ConfirmError::NoStream(key)),
+                    )),
+                }
+            })
+        });
+        let available = computed(move || problem.with(Option::is_none));
+        col()
+            .child(dynamic(move || {
+                problem
+                    .get()
+                    .map(|(color, label)| notice(color).child(text(label)))
+            }))
+            .child(when(available, move || {
+                let l = self.locale();
+                let source = computed(move || {
+                    stream.with(|s| s.as_ref().map_or(Source::Unknown, |s| s.source.clone()))
                 });
-                ui.close();
-            }
-        };
-        for app in extra.into_iter().chain(&row.candidates) {
-            choose(ui, app);
-        }
-        if others.peek().is_some() {
-            if !first_empty {
-                ui.separator();
-            }
-            for app in others {
-                choose(ui, app);
-            }
-        } else if first_empty {
-            ui.weak(t!(l, "apps-none-running"));
-        }
-        if confirmed.is_some() {
-            ui.separator();
-            if ui.button(t!(l, "confirm-clear")).clicked() {
-                out.push(Command::ConfirmSource {
-                    stream: row.key,
-                    app: None,
+                let name = computed(move || {
+                    stream.with(|s| {
+                        s.as_ref()
+                            .map_or_else(String::new, |s| self.locale().stream_name(s))
+                    })
                 });
-                ui.close();
-            }
-        }
-    });
+                let format =
+                    stream.with_untracked(|s| s.as_ref().map(|s| l.stream_format(s.format)));
+                let choices = computed(move || {
+                    stream.with(|s| {
+                        let Some(s) = s else { return Vec::new() };
+                        self.live.with(|live| source_choices(s, &live.apps))
+                    })
+                });
+                let confirm = move |app| {
+                    if available.get_untracked() {
+                        self.send(Command::ConfirmSource { stream: key, app });
+                        self.close_panel();
+                    }
+                };
+                col()
+                    .child(heading(move || name.get()))
+                    .child(
+                        wrap()
+                            .child(self.source_badge(source))
+                            .children(format.map(hint)),
+                    )
+                    .child(hint(move || {
+                        source.with(|s| self.locale().messages.attribution_basis(s.status()))
+                    }))
+                    .child(field(t!(l, "column-slot"), text(key.slot.to_string())))
+                    .child(hint(t!(l, "streams-note")))
+                    .child(dynamic(move || {
+                        monitor.with(|m| {
+                            let error = m.as_ref()?.confirm_error.as_ref()?;
+                            Some(
+                                notice(theme().destructive)
+                                    .child(text(self.locale().messages.confirm_error(error))),
+                            )
+                        })
+                    }))
+                    .child(
+                        section(t!(l, "capture-apps")).child(
+                            col()
+                                .gap_1()
+                                .child(each(
+                                    choices,
+                                    |(app, _)| app.clone(),
+                                    move |choice, _| {
+                                        let app = choice.with_untracked(|(app, _)| app.clone());
+                                        self.source_choice(app, choice, source, confirm)
+                                    },
+                                ))
+                                .child(when(
+                                    move || choices.with(Vec::is_empty),
+                                    move || hint(t!(self.locale(), "apps-none-running")),
+                                )),
+                        ),
+                    )
+                    .child(when(
+                        move || source.with(|s| s.user_confirmed().is_some()),
+                        move || {
+                            button(
+                                "stream-clear-source",
+                                t!(self.locale(), "confirm-clear"),
+                                Kind::Quiet,
+                            )
+                            .on_press(move || confirm(None))
+                        },
+                    ))
+            }))
+    }
+
+    fn source_choice(
+        self,
+        app: App,
+        choice: ReadSignal<(App, bool)>,
+        source: Memo<Source>,
+        confirm: impl Fn(Option<App>) + 'static,
+    ) -> View {
+        let label = computed(move || {
+            choice.with(|(app, _)| {
+                let l = self.locale();
+                let name = l.messages.app_name(app);
+                if source.with(|s| matches!(s,Source::Guessed(guess) if guess==app)) {
+                    t!(l, "confirm-guess", app = name)
+                } else {
+                    name
+                }
+            })
+        });
+        let selected =
+            move || choice.with(|(app, _)| source.with(|s| s.user_confirmed() == Some(app)));
+        view()
+            .style_when(
+                move || choice.with(|(_, divider)| *divider),
+                |s| s.pt_2().border_t_1().border_color(theme().border),
+            )
+            .child(
+                select_button(
+                    &format!("stream-source-app-{app}"),
+                    move || label.get(),
+                    selected,
+                )
+                .w_full()
+                .min_w_0()
+                .justify_start()
+                .tooltip(dynamic(move || tooltip(label.get())))
+                .on_press(move || confirm(Some(app.clone()))),
+            )
+    }
+
+    pub(super) fn statistics(self) -> View {
+        let l = self.locale();
+        let totals = computed(move || self.live.with(|l| l.totals));
+        let rows = computed(move || {
+            self.live.with(|live| {
+                live.streams
+                    .iter()
+                    .filter_map(|s| {
+                        let stats = s.stats?;
+                        Some((s.key, self.locale().stream_name(s), s.format, stats))
+                    })
+                    .collect::<Vec<_>>()
+            })
+        });
+        col()
+            .child(hint(move || {
+                let total = totals.get();
+                t!(
+                    l,
+                    "stream-totals",
+                    gaps = total.gaps,
+                    lost = total.lost_frames,
+                    overruns = total.overruns,
+                    reanchors = total.reanchors,
+                    late = total.late_frames
+                )
+            }))
+            .child(when(
+                move || rows.with(Vec::is_empty),
+                move || hint(t!(self.locale(), "stream-statistics-empty")),
+            ))
+            .child(each(
+                rows,
+                |(key, ..)| *key,
+                move |stream, _| {
+                    let l = self.locale();
+                    let (key, _, format, _) = stream.get_untracked();
+                    let state = computed(move || stream.with(|(_, _, _, s)| s.state));
+                    let metric = |label: String, value: fn(StreamStats) -> String| {
+                        col()
+                            .gap_0()
+                            .child(hint(label))
+                            .child(text(move || stream.with(|(_, _, _, s)| value(*s))))
+                    };
+                    col()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(theme().border)
+                        .child(heading(move || stream.with(|(_, name, ..)| name.clone())))
+                        .child(
+                            wrap()
+                                .child(hint(format!("{} {}", t!(l, "column-slot"), key.slot)))
+                                .child(hint(l.stream_format(format))),
+                        )
+                        .child(
+                            view()
+                                .grid()
+                                .grid_cols(4)
+                                .gap_2()
+                                .child(
+                                    col()
+                                        .gap_0()
+                                        .items_start()
+                                        .child(hint(t!(l, "status")))
+                                        .child(dynamic(move || {
+                                            let l = self.locale();
+                                            match state.get() {
+                                                StreamState::Receiving => {
+                                                    badge(t!(l, "stream-receiving"), GOOD)
+                                                }
+                                                StreamState::Idle => badge(
+                                                    t!(l, "stream-idle"),
+                                                    theme().muted_foreground,
+                                                ),
+                                                StreamState::Draining => badge(
+                                                    t!(l, "stream-draining"),
+                                                    theme().muted_foreground,
+                                                ),
+                                            }
+                                        })),
+                                )
+                                .child(metric(t!(l, "column-drift"), |s| {
+                                    let drift = (s.drift_ppm * 10.).round() / 10. + 0.;
+                                    format!("{drift:+.1} ppm")
+                                }))
+                                .child(metric(t!(l, "column-buffer"), |s| {
+                                    format!("{:.0} ms", s.buffered * 1000.)
+                                }))
+                                .child(metric(t!(l, "column-gaps"), |s| {
+                                    s.counters.gaps.to_string()
+                                }))
+                                .child(metric(t!(l, "column-lost"), |s| {
+                                    s.counters.lost_frames.to_string()
+                                }))
+                                .child(metric(t!(l, "column-overruns"), |s| {
+                                    s.counters.overruns.to_string()
+                                }))
+                                .child(metric(t!(l, "column-reanchors"), |s| {
+                                    s.counters.reanchors.to_string()
+                                }))
+                                .child(metric(t!(l, "column-late"), |s| {
+                                    s.counters.late_frames.to_string()
+                                })),
+                        )
+                },
+            ))
+    }
 }
 
-fn details(ui: &mut Ui, live: &Live, l: &Locale) {
-    let p = Palette::of(ui);
-    let mut rows = live
-        .streams
-        .iter()
-        .filter_map(|r| r.stats.as_ref().map(|s| (r, s)))
-        .peekable();
-    if rows.peek().is_some() {
-        ScrollArea::horizontal()
-            .id_salt("stream-stats")
-            .show(ui, |ui| {
-                egui::Grid::new("stream-stats-grid")
-                    .num_columns(9)
-                    .striped(true)
-                    .spacing(vec2(18.0, 6.0))
-                    .show(ui, |ui| {
-                        for title in [
-                            t!(l, "column-slot"),
-                            t!(l, "column-format"),
-                            t!(l, "column-state"),
-                            t!(l, "column-drift"),
-                            t!(l, "column-buffer"),
-                            t!(l, "column-gaps"),
-                            t!(l, "column-lost"),
-                            t!(l, "column-overruns"),
-                            t!(l, "column-reanchors"),
-                        ] {
-                            ui.label(RichText::new(title).small().weak());
-                        }
-                        ui.end_row();
-                        for (row, s) in rows {
-                            ui.label(row.key.slot.to_string());
-                            ui.label(l.stream_format(row.format));
-                            let (state, color) = match s.state {
-                                StreamState::Receiving => (t!(l, "stream-receiving"), p.good),
-                                StreamState::Idle => (t!(l, "stream-idle"), p.weak),
-                                StreamState::Draining => (t!(l, "stream-draining"), p.weak),
-                            };
-                            ui.colored_label(color, state);
-                            // 舍入到零时显示 +0.0 而不是 -0.0。
-                            let drift = (s.drift_ppm * 10.0).round() / 10.0 + 0.0;
-                            ui.label(RichText::new(format!("{drift:+.1} ppm")).monospace());
-                            ui.label(
-                                RichText::new(format!("{:.0} ms", s.buffered * 1000.0)).monospace(),
-                            );
-                            let c = &s.counters;
-                            for value in [c.gaps, c.lost_frames, c.overruns, c.reanchors] {
-                                ui.label(RichText::new(value.to_string()).monospace());
-                            }
-                            ui.end_row();
-                        }
-                    });
-            });
+// 优先列出已确认项和候选，再用分隔线区分其余运行中的应用。
+fn source_choices(stream: &StreamRow, apps: &[wavesprig_control::RunningApp]) -> Vec<(App, bool)> {
+    let mut choices = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for app in stream
+        .source
+        .user_confirmed()
+        .into_iter()
+        .chain(&stream.candidates)
+    {
+        if seen.insert(app) {
+            choices.push((app.clone(), false));
+        }
     }
-    let c = &live.totals;
-    ui.label(
-        RichText::new(t!(
-            l,
-            "stream-totals",
-            gaps = c.gaps,
-            lost = c.lost_frames,
-            overruns = c.overruns,
-            reanchors = c.reanchors,
-            late = c.late_frames
-        ))
-        .small()
-        .weak(),
-    );
+    let split = choices.len();
+    for entry in apps {
+        if seen.insert(&entry.app) {
+            choices.push((entry.app.clone(), split > 0 && split == choices.len()));
+        }
+    }
+    choices
 }

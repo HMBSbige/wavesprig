@@ -1,13 +1,13 @@
 [package]
 name = "wavesprig-app"
-description = "WaveSprig 管理界面（egui 原生窗口）"
+description = "WaveSprig 桌面应用"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [features]
-bundled = ["dep:wavesprig-setup"]
+bundled = ["dep:wavesprig-setup", "dep:wavesprig-win"]
 
 [[bin]]
 name = "wavesprig"
@@ -19,27 +19,29 @@ name = "cli"
 required-features = ["bundled"]
 
 [dependencies]
-eframe.workspace = true
-egui_system_font_provider.workspace = true
-fontique.workspace = true
+async-channel.workspace = true
 i18n-embed-fl.workspace = true
+nsh-base.workspace = true
+nsh-core.workspace = true
+nsh-platform-windows.workspace = true
 rust-embed.workspace = true
 wavesprig-control.workspace = true
 wavesprig-i18n.workspace = true
 wavesprig-messages.workspace = true
 wavesprig-setup = { workspace = true, optional = true }
+wavesprig-win = { workspace = true, optional = true }
 
 [build-dependencies]
 winresource.workspace = true
 
 [dev-dependencies]
-egui_kittest.workspace = true
+nsh-engine.workspace = true
+nsh-testing.workspace = true
 object.workspace = true
 serde_json.workspace = true
 wavesprig-core.workspace = true
 wavesprig-deploy.workspace = true
 wavesprig-i18n = { workspace = true, features = ["testing"] }
-wavesprig-win.workspace = true
 
 [lints]
 workspace = true

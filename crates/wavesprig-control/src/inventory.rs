@@ -1,10 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::path::Path;
+use std::time::Instant;
 
-use wavesprig_capture::receiving;
+use wavesprig_capture::{receiving, resolve_host};
 use wavesprig_core::{EndpointId, EndpointState, ProcessIdentity, Qpc, QpcFrequency};
 use wavesprig_deploy::ports::{AudioProtection, PortError};
 use wavesprig_deploy::{
@@ -14,9 +13,12 @@ use wavesprig_deploy::{
 };
 use wavesprig_shm::{is_process_alive, open_reader, qpc_frequency, qpc_now};
 use wavesprig_transport::HubReader;
-use wavesprig_win::{AudioServiceControl, Endpoints, RegistryStore, check_apo, port_error};
+use wavesprig_win::{
+    AudioServiceControl, EndpointWatcher, Endpoints, PeakMeter, RegistryStore, check_apo,
+    dll_matches, port_error,
+};
 
-use crate::health::{self, Inputs};
+use crate::health::{self, BypassTracker, Health, Inputs};
 use crate::model::{
     ComponentStatus, Deployment, Effect, EffectChain, EffectRole, Endpoint, HubView, SystemStatus,
 };
@@ -27,78 +29,53 @@ pub(crate) struct Inventory {
     pub(crate) errors: Vec<PortError>,
 }
 
+struct Activity {
+    meter: Option<PeakMeter>,
+    bypass: BypassTracker,
+}
+
 pub(crate) struct SystemReader {
-    pub(crate) endpoints: Endpoints,
+    endpoints: Endpoints,
+    watcher: Option<EndpointWatcher>,
+    activity: HashMap<EndpointId, Activity>,
     registry: RegistryStore,
     signature: Result<Option<SignatureStatus>, PortError>,
-    component: ComponentCache,
-}
-
-struct ComponentCache {
     apo: &'static [u8],
-    entries: HashMap<PathBuf, (SystemTime, ComponentStatus)>,
 }
 
-impl ComponentCache {
-    fn new(apo: &'static [u8]) -> Self {
-        Self {
-            apo,
-            entries: HashMap::new(),
-        }
-    }
-
-    fn status(&mut self, registered: &Path) -> ComponentStatus {
-        let metadata = match fs::metadata(registered) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.entries.remove(registered);
-                return ComponentStatus::Missing;
-            }
-            Err(_) => return ComponentStatus::Unknown,
-        };
-        if metadata.len() != self.apo.len() as u64 {
-            self.entries.remove(registered);
-            return ComponentStatus::Outdated;
-        }
-        let modified = metadata.modified().ok();
-        if let Some((cached, status)) = self.entries.get(registered)
-            && Some(*cached) == modified
-        {
-            return *status;
-        }
-        let status = match fs::read(registered) {
-            Ok(data) if data == self.apo => ComponentStatus::Current,
-            Ok(_) => ComponentStatus::Outdated,
-            Err(_) => return ComponentStatus::Unknown,
-        };
-        if let Some(stamp) = modified {
-            self.entries.insert(registered.to_owned(), (stamp, status));
-        }
-        status
-    }
-
-    fn overall(&mut self, registered: &[String]) -> ComponentStatus {
-        self.entries
-            .retain(|path, _| registered.iter().any(|r| Path::new(r) == path));
-        registered
-            .iter()
-            .map(|path| self.status(Path::new(path)))
-            .max()
-            .unwrap_or_default()
-    }
+fn component_status(registered: &[String], apo: &[u8]) -> ComponentStatus {
+    registered
+        .iter()
+        .map(|path| match dll_matches(Path::new(path), apo) {
+            Ok(true) => ComponentStatus::Current,
+            Ok(false) => ComponentStatus::Outdated,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => ComponentStatus::Missing,
+            Err(_) => ComponentStatus::Unknown,
+        })
+        .max()
+        .unwrap_or_default()
 }
 
 impl SystemReader {
     pub(crate) fn new(apo: &'static [u8]) -> Result<Self, PortError> {
         Ok(Self {
             endpoints: Endpoints::new().map_err(|e| port_error("access audio endpoints", &e))?,
+            watcher: None,
+            activity: HashMap::new(),
             registry: RegistryStore::system(),
             signature: check_apo(apo),
-            component: ComponentCache::new(apo),
+            apo,
         })
     }
 
-    pub(crate) fn read(&mut self) -> Result<Inventory, PortError> {
+    pub(crate) fn read(
+        &mut self,
+        changed: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Inventory, PortError> {
+        // 订阅失败时仍能轮询，并在下次清单刷新时重试。
+        if self.watcher.is_none() {
+            self.watcher = self.endpoints.watch(move |_| changed()).ok();
+        }
         let list = self
             .endpoints
             .list()
@@ -161,6 +138,7 @@ impl SystemReader {
             }
         }
         let mut endpoints = Vec::with_capacity(shown.len());
+        let mut activity = HashMap::new();
         for (id, info) in shown {
             let snapshot = scan
                 .snapshots
@@ -188,6 +166,17 @@ impl SystemReader {
                     i.mix_format,
                 )
             });
+            if deployment.entry_present() && state == Some(EndpointState::Active) {
+                // 刷新后重新获取设备接口；仍在监测的端点保留持续发声计时。
+                let bypass = self.activity.get(&id).map_or_default(|a| a.bypass);
+                activity.insert(
+                    id,
+                    Activity {
+                        meter: None,
+                        bypass,
+                    },
+                );
+            }
             endpoints.push(Endpoint {
                 id,
                 name,
@@ -196,7 +185,7 @@ impl SystemReader {
                 is_default,
                 format,
                 health: match &protection {
-                    Err(error) => health::Health::Unknown {
+                    Err(error) => Health::Unknown {
                         error: error.clone(),
                     },
                     Ok(_) => health::classify(&Inputs {
@@ -205,9 +194,6 @@ impl SystemReader {
                         effects_disabled: chain.effects_disabled,
                         pending: pending.contains(&id),
                         protected,
-                        hub: None,
-                        bypassing: false,
-                        recent_failure: None,
                     }),
                 },
                 hub: None,
@@ -229,8 +215,9 @@ impl SystemReader {
         let component = if registered.is_empty() && !errors.is_empty() {
             ComponentStatus::Unknown
         } else {
-            self.component.overall(&registered)
+            component_status(&registered, self.apo)
         };
+        self.activity = activity;
         Ok(Inventory {
             system: SystemStatus {
                 audio_process_protected: protection.ok(),
@@ -244,6 +231,26 @@ impl SystemReader {
             endpoints,
             errors,
         })
+    }
+
+    pub(crate) fn observe(&mut self, endpoint: &Endpoint) -> Option<(Option<HubView>, Health)> {
+        let id = endpoint.id;
+        let activity = self.activity.get_mut(&id)?;
+        if activity.meter.is_none() {
+            activity.meter = self.endpoints.meter(id).ok();
+        }
+        let peak = activity.meter.as_ref().and_then(|m| m.peak().ok());
+        let (now, frequency) = (qpc_now(), qpc_frequency());
+        let hub = open_reader(id).ok().flatten().map(|reader| {
+            hub_view(&reader, now, frequency, |owner| {
+                is_process_alive(owner.pid, Some(owner.created))
+            })
+        });
+        let bypassing = activity.bypass.observe(Instant::now(), peak, hub.as_ref());
+        let health = endpoint
+            .health
+            .observe(hub.as_ref(), bypassing, now, frequency);
+        (endpoint.hub != hub || endpoint.health != health).then_some((hub, health))
     }
 }
 
@@ -350,22 +357,19 @@ fn deployment(assessment: Assessment) -> Deployment {
     }
 }
 
-pub(crate) fn observe_hub(endpoint: EndpointId) -> Option<HubView> {
-    let reader = open_reader(endpoint).ok()??;
-    Some(hub_view(&reader, qpc_now(), qpc_frequency(), |owner| {
-        is_process_alive(owner.pid, Some(owner.created))
-    }))
-}
-
 fn hub_view(
     reader: &HubReader,
     now: Qpc,
     frequency: QpcFrequency,
-    mut alive: impl FnMut(ProcessIdentity) -> bool,
+    alive: impl FnMut(ProcessIdentity) -> bool,
 ) -> HubView {
     let diagnostics = reader.diagnostics();
+    let host = resolve_host(reader, None, alive).ok();
     let (mut streams, mut receiving_streams) = (0, 0);
-    for s in reader.streams().filter(|s| !s.ended && alive(s.key.owner)) {
+    for s in reader
+        .streams()
+        .filter(|s| !s.ended && Some(s.key.owner) == host)
+    {
         streams += 1;
         receiving_streams += usize::from(receiving(s.last_block, now, frequency));
     }
@@ -382,6 +386,8 @@ fn hub_view(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use uuid::Uuid;
     use wavesprig_deploy::APO_CLSID;
 
@@ -406,14 +412,22 @@ mod tests {
     fn component_is_compared_by_content() {
         let temp = tempfile::tempdir().unwrap();
         let registered = temp.path().join("installed.dll");
-        let mut cache = ComponentCache::new(b"v1");
-        assert_eq!(cache.status(&registered), ComponentStatus::Missing);
+        let paths = [registered.to_string_lossy().into_owned()];
+        let status = || component_status(&paths, b"v1");
+        assert_eq!(status(), ComponentStatus::Missing);
         fs::write(&registered, b"v1").unwrap();
-        assert_eq!(cache.status(&registered), ComponentStatus::Current);
-        fs::write(&registered, b"v2-longer").unwrap();
-        assert_eq!(cache.status(&registered), ComponentStatus::Outdated);
+        let modified = registered.metadata().unwrap().modified().unwrap();
+        assert_eq!(status(), ComponentStatus::Current);
+        fs::write(&registered, b"v2").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&registered)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(status(), ComponentStatus::Outdated);
         fs::remove_file(&registered).unwrap();
-        assert_eq!(cache.status(&registered), ComponentStatus::Missing);
+        assert_eq!(status(), ComponentStatus::Missing);
     }
 
     #[test]
@@ -423,16 +437,18 @@ mod tests {
             ["a.dll", "b.dll", "c.dll"].map(|n| temp.path().join(n).to_string_lossy().into_owned());
         fs::write(&current, b"v2").unwrap();
         fs::write(&outdated, b"v1").unwrap();
-        let mut cache = ComponentCache::new(b"v2");
         let mut paths = Vec::new();
-        assert_eq!(cache.overall(&paths), ComponentStatus::Unregistered);
+        assert_eq!(
+            component_status(&paths, b"v2"),
+            ComponentStatus::Unregistered
+        );
         for (path, status) in [
             (current, ComponentStatus::Current),
             (outdated, ComponentStatus::Outdated),
             (gone, ComponentStatus::Missing),
         ] {
             paths.push(path);
-            assert_eq!(cache.overall(&paths), status);
+            assert_eq!(component_status(&paths, b"v2"), status);
         }
     }
 
@@ -523,7 +539,7 @@ mod tests {
         assert_eq!(chain.gfx, Some(foreign(hosted, Some("Vendor SFX"))));
         assert!(chain.modern());
         assert_eq!(chain.pre_mix(), &chain.stream[..]);
-        assert_eq!(chain.post_mix(), [&foreign(unnamed, None)]);
+        assert!(chain.post_mix().eq([&foreign(unnamed, None)]));
         assert_eq!(chain.our_position(), Some(0));
 
         let legacy = FxSnapshot {
@@ -537,7 +553,7 @@ mod tests {
         let chain = super::chain(&legacy, &catalog);
         assert!(!chain.modern());
         assert_eq!(chain.pre_mix(), [host]);
-        assert_eq!(chain.post_mix(), [&foreign(hosted, Some("Vendor SFX"))]);
+        assert!(chain.post_mix().eq([&foreign(hosted, Some("Vendor SFX"))]));
         assert_eq!(chain.our_position(), Some(0));
     }
 
@@ -556,7 +572,7 @@ mod tests {
         };
         let memory = Arc::new(HeapMemory::new());
         let writer = HubWriter::new(memory.clone(), host, frequency).unwrap();
-        let reader = HubReader::new(memory).unwrap();
+        let reader = HubReader::new(memory.clone()).unwrap();
         let format = StreamFormat::new(48_000, 2, wavesprig_core::ChannelMask::STEREO).unwrap();
         let mut streams: Vec<_> = (0..5)
             .map(|_| writer.open_stream(format, ms(0), |_, _| true).unwrap())
@@ -597,5 +613,18 @@ mod tests {
         assert_eq!(view(1_400, &anyone), (Some(100), 4, 3));
         assert_eq!(view(3_100, &anyone), (Some(100), 4, 0));
         assert_eq!(view(2_000, &|owner| owner != host), (Some(100), 0, 0));
+
+        let reused = ProcessIdentity {
+            created: host.created + 1,
+            ..host
+        };
+        let writer = HubWriter::new(memory.clone(), reused, frequency).unwrap();
+        let new = writer.open_stream(format, ms(2_000), |_, _| true).unwrap();
+        assert_eq!(view(2_000, &anyone), (Some(100), 1, 0));
+        memory.interrupt_registration();
+        assert_eq!(view(2_000, &anyone), (None, 0, 0));
+        assert_eq!(view(2_000, &|owner| owner == host), (None, 4, 2));
+        drop(new);
+        assert_eq!(view(2_000, &anyone), (None, 4, 2));
     }
 }

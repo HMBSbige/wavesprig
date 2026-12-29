@@ -1,376 +1,327 @@
-use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
-    Ui, pos2, vec2,
-};
+use nsh_base::theme;
+use nsh_core::prelude::*;
 use wavesprig_control::{
-    Action, Command, Deployment, Effect, EffectRole, Endpoint, Health, Reason, Snapshot,
+    Action, Command, Deployment, Effect, EffectChain, EffectRole, EndpointId, Health, HubView,
 };
 
-use super::theme::{CARD_RADIUS, Palette, card, card_frame};
-use super::widgets::{
-    FIELD_SPACING, admin_button, button, elided, field, field_title, fields, section, section_card,
+use super::{
+    Page, Workspace,
+    theme::{WARNING, tone},
+    widgets::{Kind, button, col, field, heading, hint, notice, section, wrap},
 };
-use super::{Page, UiState, request};
-use crate::locale::{Locale, t};
+use crate::locale::t;
 
-pub(super) fn show(
-    ui: &mut Ui,
-    snapshot: &Snapshot,
-    endpoint: &Endpoint,
-    state: &mut UiState,
-    l: &Locale,
-    out: &mut Vec<Command>,
-) {
-    status(ui, snapshot.can_run_task(), endpoint, state, l, out);
-    ui.add_space(12.0);
-    section_card(ui, &t!(l, "signal-path"), |ui| {
-        ui.add_space(4.0);
-        signal_path(ui, endpoint, l);
-        ui.add_space(6.0);
-        ui.weak(t!(l, "signal-note"));
-    });
-    ui.add_space(12.0);
-    card(ui, |ui| details(ui, endpoint, l));
-}
-
-fn status(
-    ui: &mut Ui,
-    enabled: bool,
-    endpoint: &Endpoint,
-    state: &mut UiState,
-    l: &Locale,
-    out: &mut Vec<Command>,
-) {
-    let p = Palette::of(ui);
-    let health = &endpoint.health;
-    let tone = p.tone(health.tone());
-    let response = card_frame(ui)
-        .inner_margin(egui::Margin {
-            left: 22,
-            ..egui::Margin::same(16)
-        })
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(l.health_title(health)).size(20.0).color(tone));
-            ui.label(l.health_reason(health));
-            ui.weak(l.health_advice(health));
-            ui.add_space(6.0);
-            let actions = health.actions(&endpoint.deployment);
-            if !actions.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    for (i, &action) in actions.iter().enumerate() {
-                        let label = match (action, health) {
-                            (Action::RestartAudio, _) => t!(l, "button-restart-audio"),
-                            (Action::UnprotectAudio, _) => t!(l, "button-unprotect-audio"),
-                            (Action::Repair, Health::Overridden) => t!(l, "button-reenable"),
-                            (other, _) => l.action(other),
-                        };
-                        let primary = i == 0 && action != Action::Disable;
-                        if admin_button(ui, l, &label, primary, enabled).clicked() {
-                            request(action, Some(endpoint.id), state, out);
-                        }
-                    }
-                });
-            }
-            let blocked_by_protection = matches!(
-                health,
-                Health::NotEnabled {
-                    deployment: Deployment::Unsupported { reasons },
-                } if reasons.iter().any(|r| matches!(r, Reason::SignatureRejected { .. }))
-            );
-            if blocked_by_protection && button(ui, &t!(l, "go-to-recovery"), true, true).clicked() {
-                state.page = Page::Recovery;
-            }
+impl Workspace {
+    pub(super) fn health(self, id: EndpointId) -> View {
+        let health = computed(move || {
+            self.state
+                .with(|s| s.endpoint(id).map(|e| e.health.clone()))
         });
-    let rect = response.response.rect;
-    let corners = CornerRadius {
-        nw: CARD_RADIUS,
-        sw: CARD_RADIUS,
-        ..CornerRadius::ZERO
-    };
-    ui.painter()
-        .rect_filled(rect.with_max_x(rect.left() + 5.0), corners, tone);
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NodeKind {
-    Plain,
-    Ours,
-    Effect,
-}
-
-fn signal_path(ui: &mut Ui, endpoint: &Endpoint, l: &Locale) {
-    use NodeKind::{Effect, Ours, Plain};
-
-    let p = Palette::of(ui);
-    let active = endpoint.deployment.entry_present();
-    let mut nodes = vec![(t!(l, "node-apps"), Plain), ("WaveSprig".into(), Ours)];
-    let mut effects = endpoint
-        .chain
-        .pre_mix()
-        .iter()
-        .filter_map(|effect| match &effect.role {
-            EffectRole::Foreign => Some(effect),
-            EffectRole::Tap => None,
-            EffectRole::Host { hosted } => Some(hosted.as_ref()),
-        })
-        .peekable();
-    if effects.peek().is_none() {
-        nodes.push((t!(l, "node-no-effects"), Plain));
-    }
-    for effect in effects {
-        nodes.push((effect.display_name().into(), Effect));
-    }
-    nodes.push((t!(l, "node-mix"), Plain));
-    for effect in endpoint.chain.post_mix() {
-        nodes.push((effect.display_name().into(), Effect));
-    }
-    nodes.push((t!(l, "node-device"), Plain));
-
-    let font = FontId::proportional(13.0);
-    let height = 34.0;
-    let available = ui.available_width();
-    let natural: Vec<f32> = nodes
-        .iter()
-        .map(|(label, _)| {
-            ui.painter()
-                .layout_no_wrap(label.clone(), font.clone(), p.strong)
-                .size()
-                .x
-                + 20.0
-        })
-        .collect();
-    // 窄窗口里先截短最长的音效名称，仍放不下再收窄箭头；应用、WaveSprig、混音与设备总是完整显示。
-    let gaps = (nodes.len() - 1) as f32;
-    let mut lengths = Vec::new();
-    let mut fixed = 0.0;
-    for ((_, kind), &width) in nodes.iter().zip(&natural) {
-        if *kind == Effect {
-            lengths.push(width);
-        } else {
-            fixed += width;
-        }
-    }
-    let mut fit = |arrow: f32| -> Vec<f32> {
-        let cap = fill_level(&mut lengths, available - fixed - arrow * gaps);
-        nodes
-            .iter()
-            .zip(&natural)
-            .map(|((_, kind), &width)| {
-                if *kind == Effect {
-                    width.min(cap).max(MIN_EFFECT_WIDTH)
-                } else {
-                    width
-                }
+        let color = computed(move || {
+            health.with(|health| {
+                health
+                    .as_ref()
+                    .map_or(theme().muted_foreground, |health| tone(health.tone()))
             })
-            .collect()
-    };
-    let total = |widths: &[f32], arrow: f32| widths.iter().sum::<f32>() + arrow * gaps;
-    let (mut arrow, mut widths) = (22.0, fit(22.0));
-    if total(&widths, arrow) > available {
-        arrow = 14.0;
-        widths = fit(arrow);
-    }
-    let width = total(&widths, arrow);
-    let path = nodes
-        .iter()
-        .map(|(label, _)| label.as_str())
-        .collect::<Vec<_>>()
-        .join(" → ");
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(width.max(available), height + 58.0), Sense::hover());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Figure, true, &path));
-    if widths != natural {
-        response.on_hover_text(&path);
-    }
-    let painter = ui.painter();
-    let mut x = rect.left();
-    let top = rect.top();
-    let mut ours_center = None;
-    for (i, ((label, kind), w)) in nodes.iter().zip(&widths).enumerate() {
-        let r = Rect::from_min_size(pos2(x, top), vec2(*w, height));
-        let (fill, stroke, text) = match kind {
-            Ours if active => (p.accent, Stroke::NONE, p.on_accent),
-            Ours => (p.card, Stroke::new(1.0, p.neutral), p.weak),
-            Effect => (p.tint(p.neutral), Stroke::new(1.0, p.border), p.strong),
-            Plain => (p.card, Stroke::new(1.0, p.border), p.strong),
-        };
-        painter.rect(r, 6, fill, stroke, StrokeKind::Inside);
-        let galley = elided(painter, label, font.clone(), text, w - 12.0);
-        painter.galley(r.center() - galley.size() / 2.0, galley, text);
-        if *kind == Ours {
-            ours_center = Some(r.center_bottom());
-        }
-        x += w;
-        if i + 1 < nodes.len() {
-            arrow_right(painter, pos2(x + 3.0, r.center().y), arrow - 6.0, p.weak);
-            x += arrow;
-        }
-    }
-    if let Some(from) = ours_center {
-        let color = if active { p.accent } else { p.neutral };
-        let to = pos2(from.x, from.y + 22.0);
-        painter.line_segment([from, to], Stroke::new(1.5, color));
-        painter.add(egui::Shape::convex_polygon(
-            vec![
-                to + vec2(0.0, 4.0),
-                to + vec2(-4.0, -3.0),
-                to + vec2(4.0, -3.0),
-            ],
-            color,
-            Stroke::NONE,
-        ));
-        let label = if active {
-            t!(l, "path-active")
-        } else {
-            t!(l, "path-inactive")
-        };
-        painter.text(
-            pos2(from.x - 6.0, to.y + 8.0),
-            Align2::LEFT_TOP,
-            label,
-            FontId::proportional(12.0),
-            color,
-        );
-    }
-}
-
-const MIN_EFFECT_WIDTH: f32 = 56.0;
-
-// 等量分配剩余宽度，短项按原长扣除，长项共用截断上限。
-fn fill_level(lengths: &mut [f32], budget: f32) -> f32 {
-    lengths.sort_by(f32::total_cmp);
-    let mut remaining = budget;
-    for (i, &length) in lengths.iter().enumerate() {
-        let share = remaining / (lengths.len() - i) as f32;
-        if length > share {
-            return share.max(0.0);
-        }
-        remaining -= length;
-    }
-    f32::INFINITY
-}
-
-fn arrow_right(painter: &egui::Painter, start: Pos2, length: f32, color: Color32) {
-    let end = start + vec2(length, 0.0);
-    painter.line_segment([start, end - vec2(3.0, 0.0)], Stroke::new(1.5, color));
-    painter.add(egui::Shape::convex_polygon(
-        vec![end, end + vec2(-6.0, -4.0), end + vec2(-6.0, 4.0)],
-        color,
-        Stroke::NONE,
-    ));
-}
-
-fn details(ui: &mut Ui, endpoint: &Endpoint, l: &Locale) {
-    let p = Palette::of(ui);
-    section(ui, &t!(l, "chain-title"));
-    ui.add_space(4.0);
-    let chain = &endpoint.chain;
-    fields("chain").show(ui, |ui| {
-        let row = |ui: &mut Ui, title: &str, effects: &[Effect]| {
-            field_title(ui, title);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = FIELD_SPACING;
-                if effects.is_empty() {
-                    ui.weak(t!(l, "none"));
-                }
-                for (i, effect) in effects.iter().enumerate() {
-                    let color = if effect.is_ours() { p.accent } else { p.strong };
-                    ui.colored_label(color, format!("{}. {}", i + 1, l.effect_name(effect)))
-                        .on_hover_text(&effect.clsid);
-                }
-            });
-            ui.end_row();
-        };
-        // 有新式效果时系统忽略 LFX/GFX，包括备用注册项。
-        if chain.modern() {
-            row(ui, &t!(l, "chain-sfx"), &chain.stream);
-            if !chain.mode.is_empty() {
-                row(ui, &t!(l, "chain-mfx"), &chain.mode);
-            }
-            if !chain.endpoint.is_empty() {
-                row(ui, &t!(l, "chain-efx"), &chain.endpoint);
-            }
-        } else {
-            row(ui, &t!(l, "chain-lfx"), chain.lfx.as_slice());
-            if let Some(gfx) = &chain.gfx {
-                row(ui, &t!(l, "chain-gfx"), std::slice::from_ref(gfx));
-            }
-        }
-        field(
-            ui,
-            t!(l, "position"),
-            match chain.our_position() {
-                Some(0) => t!(l, "position-first"),
-                Some(i) => t!(l, "position-later", position = (i + 1)),
-                None => t!(l, "position-none"),
+        });
+        let actions = each(
+            move || {
+                self.state.with(|s| {
+                    s.endpoint(id).map_or_else(Vec::new, |endpoint| {
+                        endpoint
+                            .actions()
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, action)| {
+                                (
+                                    action,
+                                    index == 0 && !matches!(action, Action::Disable(_)),
+                                    matches!(endpoint.health, Health::Overridden),
+                                )
+                            })
+                            .collect()
+                    })
+                })
+            },
+            |entry| *entry,
+            move |entry, _| {
+                let (action, primary, reenable) = entry.get_untracked();
+                let l = self.locale();
+                let (id, label) = match action {
+                    Action::RestartAudio => ("overview-restart", t!(l, "button-restart-audio")),
+                    Action::UnprotectAudio => {
+                        ("overview-unprotect", t!(l, "button-unprotect-audio"))
+                    }
+                    Action::Repair(_) if reenable => {
+                        ("overview-reenable", t!(l, "button-reenable"))
+                    }
+                    Action::Repair(_) => ("overview-repair", l.action(action)),
+                    Action::Disable(_) => ("overview-disable", l.action(action)),
+                    _ => ("overview-action", l.action(action)),
+                };
+                self.admin(
+                    id,
+                    label,
+                    if primary { Kind::Primary } else { Kind::Normal },
+                    action,
+                )
             },
         );
+
+        notice(theme().muted_foreground)
+            .bg(move || color.get().opacity(0.1))
+            .border_color(color)
+            .w_full()
+            .min_w_0()
+            .whitespace_normal()
+            .child(dynamic(move || {
+                health.with(|health| {
+                    let Some(health) = health else {
+                        return Vec::new();
+                    };
+                    let l = self.locale();
+                    vec![
+                        heading(l.health_title(health))
+                            .text_color(tone(health.tone()))
+                            .into_element(),
+                        text(l.health_reason(health)).into_element(),
+                        hint(l.health_advice(health)).into_element(),
+                    ]
+                })
+            }))
+            .child(
+                wrap()
+                    .child(actions)
+                    .child(when(
+                        move || {
+                            health.with(|health| matches!(health, Some(Health::Unknown { .. })))
+                        },
+                        move || {
+                            self.command(
+                                "overview-refresh",
+                                t!(self.locale(), "refresh"),
+                                Kind::Normal,
+                                Command::Refresh,
+                            )
+                        },
+                    ))
+                    .child(
+                        button(
+                            "overview-recovery",
+                            t!(self.locale(), "go-to-recovery"),
+                            Kind::Quiet,
+                        )
+                        .on_press(move || {
+                            self.page.set(Page::Recovery);
+                            self.close_panel();
+                        }),
+                    ),
+            )
+    }
+
+    pub(super) fn details(self, id: EndpointId) -> View {
+        let chain = computed(move || {
+            self.state.with(|s| {
+                s.endpoint(id).map(|e| {
+                    (
+                        e.chain.clone(),
+                        e.deployment.clone(),
+                        matches!(e.health, Health::NotEnabled { .. }),
+                    )
+                })
+            })
+        });
+        let hub = computed(move || {
+            self.state
+                .with(|s| s.endpoint(id).and_then(|e| e.hub.clone()))
+        });
+        col()
+            .w_full()
+            .min_w_0()
+            .gap_4()
+            .whitespace_normal()
+            .child(self.health(id))
+            .child(dynamic(move || {
+                chain.with(|snapshot| {
+                    snapshot.as_ref().map(|(chain, deployment, _)| {
+                        self.overview_signal_path(chain, deployment.entry_present())
+                    })
+                })
+            }))
+            .child(dynamic(move || {
+                chain.with(|snapshot| {
+                    snapshot.as_ref().map(|(chain, deployment, not_enabled)| {
+                        self.overview_effect_chain(chain, deployment, *not_enabled)
+                    })
+                })
+            }))
+            .child(dynamic(move || {
+                hub.with(|hub| self.overview_hub(hub.as_ref()))
+            }))
+    }
+
+    fn overview_signal_path(self, chain: &EffectChain, entry_present: bool) -> View {
+        let l = self.locale();
+        let theme = theme();
+        let node = |label: String, tap: bool| {
+            let (bg, fg) = if tap {
+                (theme.primary, theme.primary_foreground)
+            } else {
+                (theme.secondary, theme.secondary_foreground)
+            };
+            view()
+                .rounded_md()
+                .px_2()
+                .py_1()
+                .max_w_full()
+                .text_color(fg)
+                .bg(bg)
+                .child(text(label))
+        };
+        let next = |path: View, label, tap| path.child(hint("→")).child(node(label, tap));
+        let effect = |path: View, effect: &Effect| {
+            let path = if effect.is_ours() {
+                next(path, "WaveSprig".to_owned(), true)
+            } else {
+                path
+            };
+            match &effect.role {
+                EffectRole::Tap => path,
+                EffectRole::Foreign => next(path, effect.display_name().to_owned(), false),
+                EffectRole::Host { hosted } => next(path, hosted.display_name().to_owned(), false),
+            }
+        };
+        let start = wrap().gap_1().child(node(t!(l, "node-apps"), false));
+        let input = chain.pre_mix().iter().fold(start, effect);
+        let mix = next(input, t!(l, "node-mix"), false);
+        let output = chain.post_mix().fold(mix, effect);
+        let path = next(output, t!(l, "node-device"), false);
+        let (branch, color) = if entry_present {
+            (t!(l, "path-active"), theme.primary)
+        } else {
+            (t!(l, "path-inactive"), theme.muted_foreground)
+        };
+
+        section(t!(l, "signal-path"))
+            .child(field(t!(l, "overview-main-path"), path).items_center())
+            .child(field(
+                t!(l, "overview-tap-branch"),
+                text(branch).min_w_0().text_color(color),
+            ))
+            .child(hint(t!(l, "overview-signal-note")))
+    }
+
+    fn overview_effect_chain(
+        self,
+        chain: &EffectChain,
+        deployment: &Deployment,
+        not_enabled: bool,
+    ) -> View {
+        let l = self.locale();
+        let mut section = section(t!(l, "chain-title"));
+        if chain.modern() {
+            section = section.child(self.overview_effects(t!(l, "chain-sfx"), &chain.stream));
+            if !chain.mode.is_empty() {
+                section = section.child(self.overview_effects(t!(l, "chain-mfx"), &chain.mode));
+            }
+            if !chain.endpoint.is_empty() {
+                section = section.child(self.overview_effects(t!(l, "chain-efx"), &chain.endpoint));
+            }
+        } else {
+            section =
+                section.child(self.overview_effects(t!(l, "chain-lfx"), chain.lfx.as_slice()));
+            if let Some(gfx) = &chain.gfx {
+                section = section
+                    .child(self.overview_effects(t!(l, "chain-gfx"), std::slice::from_ref(gfx)));
+            }
+        }
+        section = section.child(field(
+            t!(l, "position"),
+            text(match chain.our_position() {
+                Some(0) => t!(l, "position-first"),
+                Some(index) => t!(l, "position-later", position = (index + 1)),
+                None => t!(l, "position-none"),
+            }),
+        ));
         if !chain.store_present {
-            field(ui, t!(l, "effect-store"), t!(l, "effect-store-missing"));
+            section = section.child(field(
+                t!(l, "effect-store"),
+                text(t!(l, "effect-store-missing")),
+            ));
         }
         if chain.effects_disabled {
-            field(
-                ui,
+            section = section.child(field(
                 t!(l, "enhancements"),
-                RichText::new(t!(l, "enhancements-off")).color(p.warning),
-            );
+                text(t!(l, "enhancements-off")).text_color(WARNING),
+            ));
         }
-        field(ui, t!(l, "assessment"), l.assessment(&endpoint.deployment));
-    });
-    if let Deployment::Unsupported { reasons } = &endpoint.deployment {
-        for reason in reasons {
-            ui.weak(format!("· {}", l.messages.reason(reason)));
+        let mut assessment = col().gap_1().child(text(l.assessment(deployment)));
+        if let Deployment::Unsupported { reasons } = deployment
+            && !not_enabled
+        {
+            assessment =
+                assessment.children(reasons.iter().map(|reason| hint(l.messages.reason(reason))));
         }
+        section.child(field(t!(l, "assessment"), assessment))
     }
-    if let Some(hub) = &endpoint.hub {
-        ui.add_space(8.0);
-        section(ui, &t!(l, "hub-title"));
-        fields("hub").show(ui, |ui| {
-            field(
-                ui,
-                t!(l, "hub-host"),
-                hub.host_pid
-                    .map_or_else(|| t!(l, "hub-host-none"), |pid| format!("PID {pid}")),
+
+    fn overview_effects(self, title: String, effects: &[Effect]) -> View {
+        let l = self.locale();
+        let mut list = col().min_w_0().gap_1();
+        if effects.is_empty() {
+            list = list.child(hint(t!(l, "none")));
+        }
+        for (index, effect) in effects.iter().enumerate() {
+            let mut entry = wrap().min_w_0().child(
+                text(format!("{}. {}", index + 1, l.effect_name(effect)))
+                    .min_w_0()
+                    .max_w_full()
+                    .when(effect.is_ours(), |s| s.font_weight(FontWeight::SEMIBOLD)),
             );
-            field(
-                ui,
+            if effect.is_ours() || effect.display_name() != effect.clsid {
+                entry = entry.child(hint(effect.clsid.clone()).min_w_0().max_w_full());
+            }
+            list = list.child(entry);
+        }
+        field(title, list)
+    }
+
+    fn overview_hub(self, hub: Option<&HubView>) -> View {
+        let l = self.locale();
+        let section = section(t!(l, "hub-title"));
+        let Some(hub) = hub else {
+            return section.child(hint(t!(l, "overview-hub-absent")));
+        };
+        section
+            .child(field(
+                t!(l, "hub-host"),
+                text(
+                    hub.host_pid
+                        .map_or_else(|| t!(l, "hub-host-none"), |pid| format!("PID {pid}")),
+                ),
+            ))
+            .child(field(
                 t!(l, "hub-streams"),
-                t!(
+                text(t!(
                     l,
                     "hub-streams-value",
                     open = hub.streams,
                     receiving = hub.receiving,
                     opened = hub.streams_opened,
                     rejected = hub.streams_rejected
-                ),
-            );
-            field(
-                ui,
+                )),
+            ))
+            .child(field(
                 t!(l, "hub-failures"),
-                match hub.last_failure {
-                    Some(f) => t!(
+                text(match hub.last_failure {
+                    Some(failure) => t!(
                         l,
                         "hub-failures-last",
                         count = hub.failures,
-                        failure = l.messages.apo_failure(f.code, f.hresult)
+                        failure = l.messages.apo_failure(failure.code, failure.hresult)
                     ),
                     None => t!(l, "hub-failures-value", count = hub.failures),
-                },
-            );
-        });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::fill_level;
-
-    #[test]
-    fn fill_level_truncates_longest_first() {
-        assert_eq!(fill_level(&mut [10.0, 20.0], 40.0), f32::INFINITY);
-        assert_eq!(fill_level(&mut [200.0, 40.0, 120.0], 240.0), 100.0);
-        assert_eq!(fill_level(&mut [50.0, 50.0], 60.0), 30.0);
-        assert_eq!(fill_level(&mut [50.0], -10.0), 0.0);
+                }),
+            ))
     }
 }

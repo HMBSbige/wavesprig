@@ -31,9 +31,9 @@
     },
     {
       "matchSourceUrls": [
-        "https://github.com/emilk/egui"
+        "https://github.com/longbridge/nsh"
       ],
-      "groupName": "egui"
+      "groupName": "nsh"
     },
     {
       "matchPackageNames": [

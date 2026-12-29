@@ -12,7 +12,6 @@ mod effects;
 mod endpoints;
 mod error;
 mod http;
-mod icon;
 mod identity;
 mod mmcss;
 mod modules;
@@ -33,7 +32,6 @@ pub use endpoints::{
 };
 pub use error::{io_error, port_error};
 pub use http::http_get;
-pub use icon::{RgbaImage, shield_icon};
 pub use identity::{
     ElevatedExit, ReaderSidError, current_user_sid, run_elevated, validate_reader_sid,
 };
@@ -41,8 +39,8 @@ pub use mmcss::Mmcss;
 pub use modules::LoadedModules;
 pub use playback::{Player, PlayerError, PlayerFeed, raw_supported};
 pub use process::{
-    NamedMutex, activate_window, is_elevated, local_timestamp, music_folder, program_files,
-    system_folder, ui_languages,
+    NamedMutex, is_elevated, local_timestamp, music_folder, program_files, system_folder,
+    ui_languages,
 };
 pub use registry::{Hive, RegistryStore, RegistryView, read_registry_string};
 pub use services::AudioServiceControl;

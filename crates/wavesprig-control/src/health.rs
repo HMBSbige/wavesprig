@@ -2,16 +2,16 @@
 
 use std::time::{Duration, Instant};
 
-use wavesprig_core::EndpointState;
+use wavesprig_core::{EndpointId, EndpointState, Qpc, QpcFrequency};
 use wavesprig_deploy::ports::PortError;
 use wavesprig_identify::AUDIBLE_PEAK;
 use wavesprig_transport::FailureCode;
 
-use crate::model::{Action, ApoFailure, Deployment, HubView};
+use crate::model::{Action, Deployment, Endpoint, HubView};
 
 const BYPASS_AFTER: Duration = Duration::from_secs(3);
 const QUIET_RESET: Duration = Duration::from_secs(3);
-pub(crate) const FAILURE_RECENT: Duration = Duration::from_secs(60);
+const FAILURE_RECENT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Health {
@@ -55,19 +55,12 @@ pub enum Tone {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "音效开关、待处理事务、音频保护和旁路观测彼此独立，允许同时成立"
-)]
 pub(crate) struct Inputs<'a> {
     pub(crate) state: Option<EndpointState>,
     pub(crate) deployment: &'a Deployment,
     pub(crate) effects_disabled: bool,
     pub(crate) pending: bool,
     pub(crate) protected: bool,
-    pub(crate) hub: Option<&'a HubView>,
-    pub(crate) bypassing: bool,
-    pub(crate) recent_failure: Option<ApoFailure>,
 }
 
 pub(crate) fn classify(input: &Inputs<'_>) -> Health {
@@ -100,21 +93,6 @@ pub(crate) fn classify(input: &Inputs<'_>) -> Health {
     }
     if input.effects_disabled {
         return Health::EffectsDisabled;
-    }
-    let streams = input.hub.map_or(0, |h| h.receiving);
-    if streams > 0 {
-        return Health::Receiving { streams };
-    }
-    if let Some(failure) = input.recent_failure {
-        return Health::ApoFailure {
-            code: failure.code,
-            hresult: failure.hresult,
-        };
-    }
-    if input.bypassing {
-        return Health::Bypassed {
-            hub_present: input.hub.is_some(),
-        };
     }
     Health::Waiting
 }
@@ -154,6 +132,41 @@ impl BypassTracker {
 }
 
 impl Health {
+    /// 只有已部署且可用的端点参与实时判定，其他结论等清单刷新。
+    pub(crate) fn observe(
+        &self,
+        hub: Option<&HubView>,
+        bypassing: bool,
+        now: Qpc,
+        frequency: QpcFrequency,
+    ) -> Self {
+        match self {
+            Self::Waiting
+            | Self::Receiving { .. }
+            | Self::ApoFailure { .. }
+            | Self::Bypassed { .. } => {}
+            _ => return self.clone(),
+        }
+        let streams = hub.map_or(0, |h| h.receiving);
+        if streams > 0 {
+            return Self::Receiving { streams };
+        }
+        if let Some(failure) = hub.and_then(|h| h.last_failure)
+            && now.saturating_sub(failure.qpc).as_duration(frequency) < FAILURE_RECENT
+        {
+            return Self::ApoFailure {
+                code: failure.code,
+                hresult: failure.hresult,
+            };
+        }
+        if bypassing {
+            return Self::Bypassed {
+                hub_present: hub.is_some(),
+            };
+        }
+        Self::Waiting
+    }
+
     pub fn tone(&self) -> Tone {
         match self {
             Self::Receiving { .. } => Tone::Good,
@@ -172,37 +185,43 @@ impl Health {
         }
     }
 
-    pub fn actions(&self, deployment: &Deployment) -> &'static [Action] {
+    fn actions(&self, id: EndpointId, deployment: &Deployment) -> Vec<Action> {
         use Action::{Disable, Enable, Recover, Repair, RestartAudio, UnprotectAudio};
         match self {
-            Self::Pending => &[Recover],
-            Self::Unavailable { deployed: true, .. } | Self::EffectsDisabled => &[Disable],
+            Self::Pending => vec![Recover],
+            Self::Unavailable { deployed: true, .. } | Self::EffectsDisabled => vec![Disable(id)],
             Self::Unavailable {
                 deployed: false, ..
             }
             | Self::Unknown { .. }
             | Self::NotEnabled {
                 deployment: Deployment::Unsupported { .. },
-            } => &[],
-            Self::NotEnabled { .. } => &[Enable],
-            Self::Unrecorded => &[Enable, Disable],
-            Self::ProtectionRestored => &[UnprotectAudio, Disable],
-            Self::Overridden | Self::ApoFailure { .. } => &[Repair, Disable],
-            Self::Bypassed { hub_present: false } => &[RestartAudio, Repair, Disable],
+            } => vec![],
+            Self::NotEnabled { .. } => vec![Enable(id)],
+            Self::Unrecorded => vec![Enable(id), Disable(id)],
+            Self::ProtectionRestored => vec![UnprotectAudio, Disable(id)],
+            Self::Overridden | Self::ApoFailure { .. } => vec![Repair(id), Disable(id)],
+            Self::Bypassed { hub_present: false } => vec![RestartAudio, Repair(id), Disable(id)],
             Self::Waiting | Self::Receiving { .. } | Self::Bypassed { hub_present: true } => {
                 if matches!(deployment, Deployment::Modified { .. }) {
-                    &[Repair, Disable]
+                    vec![Repair(id), Disable(id)]
                 } else {
-                    &[Disable]
+                    vec![Disable(id)]
                 }
             }
         }
     }
 }
 
+impl Endpoint {
+    pub fn actions(&self) -> Vec<Action> {
+        self.health.actions(self.id, &self.deployment)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use wavesprig_core::Qpc;
+    use crate::model::ApoFailure;
 
     use super::*;
 
@@ -226,94 +245,38 @@ mod tests {
 
     #[test]
     fn classification_table() {
-        let enabled = Deployment::Enabled;
-        let ready = Deployment::Ready;
-        let active = Some(EndpointState::Active);
-        let unknown = Deployment::Unknown {
-            error: PortError::other("read FxProperties"),
-        };
-        let idle = hub(0, 0);
-        let paused = hub(1, 0);
-        let busy = hub(3, 2);
         let base = Inputs {
-            state: active,
-            deployment: &enabled,
+            state: Some(EndpointState::Active),
+            deployment: &Deployment::Enabled,
             effects_disabled: false,
             pending: false,
             protected: false,
-            hub: None,
-            bypassing: false,
-            recent_failure: None,
-        };
-        let bypass = Inputs {
-            bypassing: true,
-            ..base
-        };
-        let failed = Inputs {
-            hub: Some(&paused),
-            recent_failure: Some(FAILURE),
-            ..bypass
-        };
-        let receiving = Inputs {
-            hub: Some(&busy),
-            ..failed
         };
         let disabled = Inputs {
             effects_disabled: true,
-            ..receiving
+            ..base
         };
         let protected = Inputs {
             protected: true,
             ..disabled
         };
+        let error = PortError::other("read FxProperties");
+        let unknown = Deployment::Unknown {
+            error: error.clone(),
+        };
+        let unplugged = Some(EndpointState::Unplugged);
+        let busy = hub(3, 2);
+        let frequency = QpcFrequency::new(1000).unwrap();
         for (input, expected) in [
-            (base, Health::Waiting),
-            (
-                Inputs {
-                    hub: Some(&paused),
-                    ..base
-                },
-                Health::Waiting,
-            ),
-            (bypass, Health::Bypassed { hub_present: false }),
-            (
-                Inputs {
-                    hub: Some(&idle),
-                    ..bypass
-                },
-                Health::Bypassed { hub_present: true },
-            ),
-            (
-                failed,
-                Health::ApoFailure {
-                    code: FAILURE.code,
-                    hresult: FAILURE.hresult,
-                },
-            ),
-            (receiving, Health::Receiving { streams: 2 }),
-            (
-                Inputs {
-                    deployment: &Deployment::Modified { changes: 1 },
-                    ..receiving
-                },
-                Health::Receiving { streams: 2 },
-            ),
             (disabled, Health::EffectsDisabled),
             (protected, Health::ProtectionRestored),
             (
                 Inputs {
-                    deployment: &Deployment::Modified { changes: 1 },
-                    ..protected
-                },
-                Health::ProtectionRestored,
-            ),
-            (
-                Inputs {
-                    deployment: &ready,
+                    deployment: &Deployment::Ready,
                     ..protected
                 },
                 Health::NotEnabled {
-                    deployment: ready.clone(),
+                    deployment: Deployment::Ready,
                 },
             ),
             (
@@ -335,18 +298,15 @@ mod tests {
                     deployment: &unknown,
                     ..protected
                 },
-                Health::Unknown {
-                    error: PortError::other("read FxProperties"),
-                },
+                Health::Unknown { error },
             ),
             (
                 Inputs {
-                    state: Some(EndpointState::Unplugged),
-                    deployment: &Deployment::Overridden,
+                    state: unplugged,
                     ..protected
                 },
                 Health::Unavailable {
-                    state: Some(EndpointState::Unplugged),
+                    state: unplugged,
                     deployed: true,
                 },
             ),
@@ -369,8 +329,55 @@ mod tests {
                 Health::Pending,
             ),
         ] {
-            assert_eq!(classify(&input), expected, "{input:?}");
+            let health = classify(&input);
+            assert_eq!(health, expected, "{input:?}");
+            assert_eq!(
+                health.observe(Some(&busy), false, FAILURE.qpc, frequency),
+                expected
+            );
         }
+
+        for deployment in [Deployment::Enabled, Deployment::Modified { changes: 1 }] {
+            let health = classify(&Inputs {
+                deployment: &deployment,
+                ..base
+            });
+            assert_eq!(health, Health::Waiting);
+            assert_eq!(
+                health.observe(Some(&busy), false, FAILURE.qpc, frequency),
+                Health::Receiving { streams: 2 }
+            );
+        }
+    }
+
+    #[test]
+    fn live_health_recovers_after_failure_and_bypass() {
+        let frequency = QpcFrequency::new(1000).unwrap();
+        let mut view = hub(1, 1);
+        view.last_failure = Some(FAILURE);
+        let now = FAILURE.qpc;
+        let receiving = Health::Waiting.observe(Some(&view), true, now, frequency);
+        assert_eq!(receiving, Health::Receiving { streams: 1 });
+        view.receiving = 0;
+        let failed = receiving.observe(Some(&view), true, now, frequency);
+        assert_eq!(
+            failed,
+            Health::ApoFailure {
+                code: FAILURE.code,
+                hresult: 0
+            }
+        );
+        let later = Qpc::from_ticks(60_001);
+        let bypassed = failed.observe(Some(&view), true, later, frequency);
+        assert_eq!(bypassed, Health::Bypassed { hub_present: true });
+        assert_eq!(
+            bypassed.observe(None, true, later, frequency),
+            Health::Bypassed { hub_present: false }
+        );
+        assert_eq!(
+            bypassed.observe(None, false, later, frequency),
+            Health::Waiting
+        );
     }
 
     #[test]
@@ -405,15 +412,16 @@ mod tests {
     #[test]
     fn working_endpoints_offer_repair_only_after_drift() {
         use Action::{Disable, Repair};
+        let id = EndpointId::from_u128(42);
         let drifted = Deployment::Modified { changes: 1 };
         for health in [
             Health::Waiting,
             Health::Receiving { streams: 1 },
             Health::Bypassed { hub_present: true },
         ] {
-            assert_eq!(health.actions(&Deployment::Enabled), [Disable]);
-            assert_eq!(health.actions(&drifted), [Repair, Disable]);
+            assert_eq!(health.actions(id, &Deployment::Enabled), [Disable(id)]);
+            assert_eq!(health.actions(id, &drifted), [Repair(id), Disable(id)]);
         }
-        assert_eq!(Health::EffectsDisabled.actions(&drifted), [Disable]);
+        assert_eq!(Health::EffectsDisabled.actions(id, &drifted), [Disable(id)]);
     }
 }

@@ -148,6 +148,13 @@ impl Monitor {
         self.observation.host.is_some() && self.observation.stream(key).is_none_or(|s| !s.open)
     }
 
+    pub(crate) fn stopped(&self) -> Option<SessionError> {
+        match self.session.status().phase() {
+            Phase::Error(error @ SessionError::Stopped(_)) => Some(error),
+            _ => None,
+        }
+    }
+
     pub(crate) fn live(&mut self, rule: &CaptureRule) -> (Live, Option<SessionError>) {
         let status = self.session.status();
         self.observation = self.observer.snapshot();

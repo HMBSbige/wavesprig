@@ -1,225 +1,230 @@
-use eframe::egui::{RichText, Ui};
-use wavesprig_control::{Action, Command, SettingsProblem, Snapshot, SystemStatus};
+use nsh_base::theme;
+use nsh_core::prelude::*;
+use wavesprig_control::{Action, CloseState, Command};
 
-use super::theme::Palette;
-use super::widgets::{admin_button, button, field, fields, section_card};
-use super::{UiState, request};
-use crate::locale::{Locale, t};
+use super::{
+    Workspace,
+    theme::WARNING,
+    widgets::{Kind, button, col, field, hint, path_label, row, section, wrap},
+};
+use crate::locale::t;
 
-pub(super) fn show(
-    ui: &mut Ui,
-    snapshot: &Snapshot,
-    state: &mut UiState,
-    l: &Locale,
-    out: &mut Vec<Command>,
-) {
-    let p = Palette::of(ui);
-    let system = &snapshot.system;
-    let enabled = snapshot.can_run_task();
-    ui.label(RichText::new(t!(l, "nav-recovery")).heading().strong());
-    ui.add_space(8.0);
+impl Workspace {
+    pub(super) fn recovery(self) -> View {
+        let l = self.locale();
+        let system = computed(move || self.state.with(|s| s.system.clone()));
+        let environment = section(t!(l, "environment")).child(dynamic(move || {
+            let l = self.locale();
+            system.with(|system| {
+                let signature = match system.apo_signature {
+                    Some(signature) => l.messages.signature(signature),
+                    None => t!(l, "apo-unknown-signature"),
+                };
+                let component = col()
+                    .gap(px(4.))
+                    .children(system.registered.iter().map(|path| {
+                        path_label(path.as_ref())
+                            .test_id(&format!("component-path-{path}"))
+                            .text_size(px(13.))
+                            .text_color(theme().muted_foreground)
+                    }))
+                    .child(text(l.component(system.component)).text_color(
+                        if system.component.needs_update() {
+                            WARNING
+                        } else {
+                            theme().foreground
+                        },
+                    ));
+                let pending = match system.pending {
+                    Some(operation) => text(t!(
+                        l,
+                        "pending-yes",
+                        operation = l.messages.operation(operation)
+                    ))
+                    .text_color(theme().destructive),
+                    None => text(t!(l, "none")),
+                };
+                vec![
+                    field(t!(l, "embedded-apo"), text(signature)),
+                    field(t!(l, "component"), component),
+                    field(t!(l, "pending-operation"), pending),
+                ]
+            })
+        }));
 
-    section_card(ui, &t!(l, "environment"), |ui| {
-        fields("system").show(ui, |ui| {
-            let signature = match system.apo_signature {
-                Some(signature) => l.messages.signature(signature),
-                None => t!(l, "apo-unknown-signature"),
-            };
-            field(ui, t!(l, "embedded-apo"), signature);
-            let status = l.component(system.component);
-            let component = RichText::new(match system.registered.as_slice() {
-                [] => status,
-                paths => format!("{}\n{status}", paths.join("\n")),
-            });
-            field(
-                ui,
-                t!(l, "component"),
-                if system.component.needs_update() {
-                    component.color(p.warning)
+        col()
+            .gap(px(20.))
+            .child(environment)
+            .child(self.recovery_actions())
+            .child(self.recovery_report())
+            .child(self.recovery_settings())
+    }
+
+    fn recovery_actions(self) -> View {
+        let l = self.locale();
+        let protected = computed(move || self.state.with(|s| s.system.audio_process_protected));
+        let blocks = computed(move || self.state.with(|s| s.system.protection_blocks.clone()));
+        section(t!(l, "recovery-actions"))
+            .child(dynamic(move || {
+                let l = self.locale();
+                let Some(protected) = protected.get() else {
+                    return view().child(hint(t!(l, "protection-unknown")));
+                };
+                let (action, label, status, explanation) = if protected {
+                    (
+                        Action::UnprotectAudio,
+                        t!(l, "button-unprotect-audio"),
+                        t!(l, "protection-on"),
+                        t!(l, "protection-on-text"),
+                    )
                 } else {
-                    component
-                },
-            );
-            field(
-                ui,
-                t!(l, "pending-operation"),
-                match system.pending {
-                    Some(op) => {
-                        RichText::new(t!(l, "pending-yes", operation = l.messages.operation(op)))
-                            .color(p.error)
-                    }
-                    None => RichText::new(t!(l, "none")),
-                },
-            );
-        });
-    });
-    ui.add_space(12.0);
+                    (
+                        Action::ProtectAudio,
+                        l.action(Action::ProtectAudio),
+                        t!(l, "protection-off"),
+                        t!(l, "protection-off-text"),
+                    )
+                };
+                let details = col()
+                    .gap(px(4.))
+                    .child(text(status))
+                    .child(hint(explanation))
+                    .child(dynamic(move || {
+                        let l = self.locale();
+                        blocks.with(|blocks| {
+                            blocks
+                                .iter()
+                                .map(|block| {
+                                    hint(t!(
+                                        l,
+                                        "protection-blocked",
+                                        reason = l.messages.protection_block(block)
+                                    ))
+                                    .text_color(WARNING)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    }));
+                self.recovery_action("recovery-protection", label, action, details)
+            }))
+            .child(self.recovery_action(
+                "recovery-restart-audio",
+                t!(l, "button-restart-audio"),
+                Action::RestartAudio,
+                hint(t!(l, "restart-text")),
+            ))
+            .child(self.recovery_action(
+                "recovery-uninstall",
+                t!(l, "button-uninstall"),
+                Action::Uninstall,
+                hint(t!(l, "uninstall-text")),
+            ))
+    }
 
-    section_card(ui, &t!(l, "recovery-actions"), |ui| {
-        fields("recovery").show(ui, |ui| {
-            protection(
-                ui,
-                system,
-                enabled
-                    && (system.audio_process_protected == Some(true)
-                        || snapshot.inventory_errors.is_empty()),
-                state,
-                l,
-                out,
-            );
-            for (action, label, text, allowed) in [
-                (
-                    Action::Recover,
-                    l.action(Action::Recover),
-                    t!(l, "recover-text"),
-                    enabled && system.pending.is_some(),
-                ),
-                (
-                    Action::UpdateComponent,
-                    l.action(Action::UpdateComponent),
-                    t!(l, "update-text"),
-                    snapshot.can_update_component(),
-                ),
-                (
-                    Action::RestartAudio,
-                    t!(l, "button-restart-audio"),
-                    t!(l, "restart-text"),
-                    enabled,
-                ),
-                (
-                    Action::Uninstall,
-                    t!(l, "button-uninstall"),
-                    t!(l, "uninstall-text"),
-                    enabled,
-                ),
-            ] {
-                action_button(ui, l, &label, allowed, action, state, out);
-                ui.weak(text);
-                ui.end_row();
-            }
-        });
-    });
-    ui.add_space(12.0);
+    fn recovery_action(
+        self,
+        id: &str,
+        label: String,
+        action: Action,
+        details: impl IntoElement,
+    ) -> View {
+        let kind = if action == Action::Uninstall {
+            Kind::Danger
+        } else {
+            Kind::Normal
+        };
+        row()
+            .items_start()
+            .gap(px(12.))
+            .child(self.admin(id, label, kind, action).w(px(248.)).flex_none())
+            .child(view().flex_1().min_w(px(0.)).child(details))
+    }
 
-    section_card(ui, &t!(l, "report"), |ui| {
-        ui.weak(t!(l, "report-note"));
-        ui.horizontal(|ui| {
-            if button(ui, &t!(l, "export-report"), true, true).clicked() {
-                out.push(Command::ExportDiagnostics);
-            }
-            if let Some(Ok(report)) = &snapshot.report {
-                if ui.button(t!(l, "copy-text")).clicked() {
-                    ui.ctx().copy_text(report.text.clone());
-                }
-                if ui.button(t!(l, "show-in-explorer")).clicked() {
-                    out.push(Command::Reveal(report.text_path.clone()));
-                }
-            }
-        });
-        match &snapshot.report {
-            Some(Ok(report)) => {
-                ui.label(
-                    RichText::new(t!(
+    fn recovery_report(self) -> View {
+        let l = self.locale();
+        let report = computed(move || self.state.with(|s| s.report.clone()));
+        let buttons = wrap()
+            .child(self.command(
+                "recovery-export-report",
+                t!(l, "export-report"),
+                Kind::Primary,
+                Command::ExportDiagnostics,
+            ))
+            .child(when(
+                move || report.with(|report| matches!(report.as_deref(), Some(Ok(_)))),
+                move || {
+                    let l = self.locale();
+                    vec![
+                        button("recovery-copy-report", t!(l, "copy-text"), Kind::Normal).on_press(
+                            move || {
+                                if let Some(Ok(report)) =
+                                    self.state.get_untracked().report.as_deref()
+                                {
+                                    self.copy_text(report.text.clone());
+                                }
+                            },
+                        ),
+                        button(
+                            "recovery-reveal-report",
+                            t!(l, "show-in-explorer"),
+                            Kind::Normal,
+                        )
+                        .disabled(move || self.state.with(|s| s.close != CloseState::Open))
+                        .on_press(move || {
+                            if let Some(Ok(report)) = self.state.get_untracked().report.as_deref() {
+                                self.browse(report.text_path.clone(), reveal_path);
+                            }
+                        }),
+                    ]
+                },
+            ));
+        section(t!(l, "report"))
+            .child(hint(t!(l, "report-note")))
+            .child(buttons)
+            .child(dynamic(move || {
+                let l = self.locale();
+                report.with(|report| match report.as_deref() {
+                    Some(Ok(saved)) => Some(hint(t!(
                         l,
                         "report-saved",
-                        text = report.text_path.display().to_string(),
-                        json = report.json_path.display().to_string()
-                    ))
-                    .small()
-                    .weak(),
-                );
-            }
-            Some(Err(error)) => {
-                let error = l.messages.port_error(error);
-                ui.colored_label(p.error, t!(l, "report-failed", error = error));
-            }
-            None => {}
-        }
-    });
-    ui.add_space(12.0);
+                        text = saved.text_path.display().to_string(),
+                        json = saved.json_path.display().to_string()
+                    ))),
+                    Some(Err(error)) => Some(
+                        text(t!(l, "report-failed", error = l.messages.port_error(error)))
+                            .text_color(theme().destructive),
+                    ),
+                    None => None,
+                })
+            }))
+    }
 
-    section_card(ui, &t!(l, "settings-file"), |ui| {
-        let settings = &snapshot.settings;
-        ui.label(
-            RichText::new(settings.path.display().to_string())
-                .small()
-                .weak(),
-        );
-        match &settings.problem {
-            Some(SettingsProblem::Corrupt(e) | SettingsProblem::Unreadable(e)) => {
-                ui.colored_label(p.error, t!(l, "settings-unreadable", error = e.as_str()));
-                if button(ui, &t!(l, "settings-reset"), false, true).clicked() {
-                    out.push(Command::ResetSettings);
-                }
-            }
-            Some(SettingsProblem::SaveFailed(e)) => {
-                ui.colored_label(
-                    p.error,
-                    t!(l, "settings-last-save-failed", error = e.as_str()),
-                );
-            }
-            None => {
-                ui.label(t!(l, "settings-ok"));
-            }
-        }
-    });
-}
-
-fn protection(
-    ui: &mut Ui,
-    system: &SystemStatus,
-    enabled: bool,
-    state: &mut UiState,
-    l: &Locale,
-    out: &mut Vec<Command>,
-) {
-    let p = Palette::of(ui);
-    let Some(protected) = system.audio_process_protected else {
-        ui.label(t!(l, "protection-unknown"));
-        ui.end_row();
-        return;
-    };
-    let (action, label, status, text) = if protected {
-        (
-            Action::UnprotectAudio,
-            t!(l, "button-unprotect-audio"),
-            t!(l, "protection-on"),
-            t!(l, "protection-on-text"),
-        )
-    } else {
-        (
-            Action::ProtectAudio,
-            l.action(Action::ProtectAudio),
-            t!(l, "protection-off"),
-            t!(l, "protection-off-text"),
-        )
-    };
-    let allowed = enabled && system.protection_blocks.is_empty();
-    action_button(ui, l, &label, allowed, action, state, out);
-    ui.vertical(|ui| {
-        ui.strong(status);
-        ui.weak(text);
-        for block in &system.protection_blocks {
-            let reason = l.messages.protection_block(block);
-            let text = t!(l, "protection-blocked", reason = reason);
-            ui.colored_label(p.warning, format!("· {text}"));
-        }
-    });
-    ui.end_row();
-}
-
-fn action_button(
-    ui: &mut Ui,
-    l: &Locale,
-    label: &str,
-    allowed: bool,
-    action: Action,
-    state: &mut UiState,
-    out: &mut Vec<Command>,
-) {
-    ui.vertical(|ui| {
-        if admin_button(ui, l, label, false, allowed).clicked() {
-            request(action, None, state, out);
-        }
-    });
+    fn recovery_settings(self) -> View {
+        let l = self.locale();
+        let path = computed(move || self.state.with(|s| s.settings.path.clone()));
+        let alert = computed(move || {
+            self.state.with(|s| {
+                let settings = &s.settings;
+                (
+                    settings.problem.clone(),
+                    settings.changed_on_disk,
+                    settings.disk_revision,
+                )
+            })
+        });
+        section(t!(l, "settings-file"))
+            .child(dynamic(move || {
+                path.with(|path| {
+                    path_label(path)
+                        .test_id("settings-path")
+                        .text_size(px(13.))
+                        .text_color(theme().muted_foreground)
+                })
+            }))
+            .child(dynamic(move || {
+                alert
+                    .with(|_| untracked(|| self.settings_alert()))
+                    .unwrap_or_else(|| view().child(text(t!(self.locale(), "settings-ok"))))
+            }))
+    }
 }

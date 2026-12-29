@@ -7,9 +7,9 @@ use wavesprig_core::{ChannelMask, EndpointId, StreamFormat};
 use wavesprig_shm::{is_process_alive, open_writer, qpc_now};
 use wavesprig_transport::{BlockInfo, Samples};
 
-use super::{fake_endpoint, test_config};
+use super::{fake_endpoint, start_controller, wait_for};
 use crate::testing::read_wav;
-use crate::{Command, Controller, LinkState, RecordingState};
+use crate::{Command, LinkState, RecordingError, RecordingState};
 
 const RATE: u32 = 48_000;
 const BLOCK: usize = 480;
@@ -55,17 +55,6 @@ fn fake_host(endpoint: EndpointId, stop: Arc<AtomicBool>) -> thread::JoinHandle<
     })
 }
 
-fn wait_for(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if done() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    false
-}
-
 #[test]
 fn monitor_levels_and_both_recordings_from_a_fake_host() {
     let temp = tempfile::tempdir().unwrap();
@@ -73,52 +62,52 @@ fn monitor_levels_and_both_recordings_from_a_fake_host() {
     let stop = Arc::new(AtomicBool::new(false));
     let host = fake_host(endpoint, Arc::clone(&stop));
 
-    let controller = Controller::start(test_config(&temp), || {}).unwrap();
-    controller.send(Command::StartMonitor(endpoint));
-    assert!(
-        wait_for(Duration::from_secs(10), || {
-            let live = controller.live();
-            live.link == LinkState::Receiving
-                && live.streams.len() == 1
-                && live.levels.iter().any(|l| l.peak > 0.2)
-        }),
-        "监测没有收到数据：{:?}",
-        controller.live()
-    );
-    let live = controller.live();
-    assert_eq!(live.streams[0].format.channels(), 2);
+    let (mut controller, updates) = start_controller(&temp);
+    let send = controller.sender();
+    send(0, Command::StartMonitor(endpoint));
+    let snapshot = wait_for(&updates, |snapshot| {
+        let live = &snapshot.live;
+        live.link == LinkState::Receiving
+            && live.streams.len() == 1
+            && live.levels.iter().any(|l| l.peak > 0.2)
+    });
+    let live = &snapshot.live;
+    assert_eq!(live.streams.first().map(|s| s.format.channels()), Some(2));
     assert_eq!(live.levels.len(), 2);
 
-    controller.send(Command::StartRecording {
-        endpoint,
-        mix: true,
-        raw: true,
-    });
-    assert!(wait_for(Duration::from_secs(5), || {
-        controller
-            .live()
+    send(
+        0,
+        Command::StartRecording {
+            endpoint,
+            mix: true,
+            raw: true,
+        },
+    );
+    wait_for(&updates, |s| {
+        s.live
             .recording
             .as_ref()
-            .is_some_and(|r| r.bytes > 100_000)
-    }));
-    thread::sleep(Duration::from_millis(500));
-    controller.send(Command::StopRecording);
-    assert!(wait_for(Duration::from_secs(5), || matches!(
-        controller.snapshot().recording.as_ref().map(|r| &r.state),
-        Some(RecordingState::Stopped { .. })
-    )));
-    let snapshot = controller.snapshot();
+            .is_some_and(|r| r.duration >= Duration::from_millis(700) && r.bytes > 100_000)
+    });
+    send(0, Command::StopRecording);
+    let snapshot = wait_for(&updates, |s| {
+        matches!(
+            s.state.recording.as_ref().map(|r| &r.state),
+            Some(RecordingState::Stopped { .. })
+        )
+    });
     let Some(RecordingState::Stopped {
         files,
         error,
         progress,
-    }) = snapshot.recording.as_ref().map(|r| &r.state)
+    }) = snapshot.state.recording.as_ref().map(|r| &r.state)
     else {
         unreachable!()
     };
     assert_eq!(*error, None);
     assert_eq!(files.len(), 2);
     assert!(progress.duration > Duration::from_millis(500));
+    assert!(snapshot.live.recording.is_none());
 
     let raw = files
         .iter()
@@ -140,8 +129,20 @@ fn monitor_levels_and_both_recordings_from_a_fake_host() {
     let peak = samples.iter().fold(0.0f32, |m, x| m.max(x.abs()));
     assert!(peak > 0.3 && peak <= 0.9, "{peak}");
 
-    controller.send(Command::StopMonitor);
-    drop(controller);
+    // 让最后一次录音尝试失败；即使界面已停止接收通知，退出时也必须拿到错误。
+    send(0, Command::SetRecordingsDir(raw.clone()));
+    send(
+        0,
+        Command::StartRecording {
+            endpoint,
+            mix: true,
+            raw: false,
+        },
+    );
+    controller.shutdown().unwrap();
+    let last = updates.into_iter().last().unwrap();
+    let recording = last.state.recording.as_ref().unwrap();
     stop.store(true, Ordering::Release);
     assert!(host.join().unwrap() > 0);
+    assert!(matches!(recording.error(), Some(RecordingError::Failed(_))));
 }

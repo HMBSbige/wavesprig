@@ -10,6 +10,11 @@ pub struct AppName(Box<str>);
 
 impl AppName {
     pub fn new(name: &str) -> Result<Self, AppNameError> {
+        Self::validate(name)?;
+        Ok(Self(name.into()))
+    }
+
+    pub fn validate(name: &str) -> Result<(), AppNameError> {
         if name.is_empty() {
             return Err(AppNameError::Empty);
         }
@@ -18,7 +23,7 @@ impl AppName {
             .find(|c| c.is_control() || r#"<>:"/\|?*"#.contains(*c))
         {
             Some(c) => Err(AppNameError::Character(c)),
-            None => Ok(Self(name.into())),
+            None => Ok(()),
         }
     }
 

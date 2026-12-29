@@ -1,212 +1,179 @@
-use eframe::egui::{
-    self, Align2, ComboBox, FontId, Image, RichText, ScrollArea, Stroke, Ui, Vec2, pos2, vec2,
+use nsh_base::{ButtonElement, button, theme};
+use nsh_core::{platform::clipboard::data_uri, prelude::*};
+use wavesprig_control::{Command, EndpointId};
+
+use super::{
+    Page, Workspace,
+    theme::tone,
+    widgets::{clipped, col, glyph, hint, icon_button, row, tooltip},
 };
-use wavesprig_control::{Command, EndpointState, Snapshot};
+use crate::locale::{Locale, t};
 
-use super::theme::Palette;
-use super::widgets::{elided, nav_row};
-use super::{Page, Tab, UiState};
-use crate::locale::{Language, Locale, t};
-use crate::logo;
+const LOGO: &[u8] = include_bytes!("../../../../assets/icon.png");
 
-pub(super) fn show(
-    ui: &mut Ui,
-    snapshot: &Snapshot,
-    state: &mut UiState,
-    locale: &mut Locale,
-    out: &mut Vec<Command>,
-) {
-    let p = Palette::of(ui);
-    let l = &*locale;
-    ui.horizontal(|ui| {
-        ui.add(Image::from_texture(&logo::texture(ui.ctx())).fit_to_exact_size(Vec2::splat(30.0)));
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.label(RichText::new("WaveSprig").strong().size(17.0));
-            ui.label(RichText::new(t!(l, "tagline")).small().weak());
-        });
-    });
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(t!(l, "playback-devices")).small().weak());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .small_button(t!(l, "refresh"))
-                .on_hover_text(t!(l, "refresh-hint"))
-                .clicked()
-            {
-                out.push(Command::Refresh);
-            }
-        });
-    });
+impl Workspace {
+    pub(super) fn sidebar(self, l: &Locale) -> View {
+        let brand = row()
+            .px_2()
+            .py_3()
+            .gap_3()
+            .child(image(data_uri("image/png", LOGO)).size(px(34.)))
+            .child(
+                text("WaveSprig")
+                    .text_size(px(20.))
+                    .line_height(px(28.))
+                    .font_weight(FontWeight::SEMIBOLD),
+            );
+        let header = row()
+            .justify_between()
+            .pl_2()
+            .child(hint(t!(l, "playback-devices")))
+            .child(
+                icon_button("refresh", t!(l, "refresh-hint"), "\u{e72c}")
+                    .accessibility_label(t!(l, "refresh"))
+                    .text_color(theme().muted_foreground)
+                    .on_press(move || self.send(Command::Refresh)),
+            );
+        let devices = each(
+            move || {
+                self.state
+                    .with(|s| s.endpoints.iter().map(|e| e.id).collect::<Vec<_>>())
+            },
+            |id| *id,
+            move |id, _| self.device_link(id.get_untracked()),
+        );
+        let list = col().gap_1().child(devices).child(when(
+            move || self.state.with(|s| !s.loading && s.endpoints.is_empty()),
+            move || hint(t!(self.locale(), "no-endpoints")).p_2(),
+        ));
+        let pages = [
+            (Page::Obs, "nav-obs", "\u{e714}", t!(l, "nav-obs")),
+            (
+                Page::Recovery,
+                "nav-recovery",
+                "\u{e9d9}",
+                t!(l, "nav-recovery"),
+            ),
+            (
+                Page::Settings,
+                "nav-settings",
+                "\u{e713}",
+                t!(l, "nav-settings"),
+            ),
+        ];
+        let footer = col()
+            .gap_1()
+            .pt_3()
+            .border_t_1()
+            .border_color(theme().sidebar_border)
+            .children(pages.into_iter().map(|(page, id, icon, label)| {
+                nav_item(id, move || self.page.get() == page)
+                    .accessibility_label(label.clone())
+                    .child(glyph(icon))
+                    .child(text(label).flex_1())
+                    .when(page == Page::Settings, |b| {
+                        b.child(when(
+                            move || self.state.with(|s| s.update.state.release().is_some()),
+                            || view().size(px(8.)).rounded_full().bg(theme().primary),
+                        ))
+                    })
+                    .on_press(move || self.navigate(page))
+            }));
+        col()
+            .flex_none()
+            .w(px(236.))
+            .p_3()
+            .bg(theme().sidebar)
+            .text_color(theme().sidebar_foreground)
+            .border_r_1()
+            .border_color(theme().sidebar_border)
+            .child(brand)
+            .child(header)
+            .child(scroll().flex_1().min_h_0().child(list))
+            .child(footer)
+    }
 
-    let footer = 172.0;
-    ScrollArea::vertical()
-        .max_height((ui.available_height() - footer).max(80.0))
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            if snapshot.loading {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.weak(t!(l, "loading-short"));
-                });
-            }
-            for endpoint in snapshot.endpoints.iter() {
-                let selected =
-                    state.selected == Some(endpoint.id) && matches!(state.page, Page::Endpoint(_));
-                let health = &endpoint.health;
-                let tone = p.tone(health.tone());
-                let available = endpoint.state == Some(EndpointState::Active);
-                let name = l.endpoint_name(endpoint);
-                let title = l.health_title(health);
-                let response = nav_row(ui, selected, 62.0, &name, |painter, rect, p| {
-                    let name_color = if available { p.strong } else { p.weak };
-                    let mut width = rect.width();
-                    if endpoint.is_default {
-                        let tag = painter.layout_no_wrap(
-                            t!(l, "default"),
-                            FontId::proportional(11.0),
-                            p.accent,
-                        );
-                        let pos = pos2(rect.right() - tag.size().x, rect.top() + 2.0);
-                        width -= tag.size().x + 6.0;
-                        painter.galley(pos, tag, p.accent);
-                    }
-                    let galley = elided(
-                        painter,
-                        &name,
-                        FontId::proportional(14.0),
-                        name_color,
-                        width,
-                    );
-                    painter.galley(rect.left_top(), galley, name_color);
-                    let device = if endpoint.device.is_empty() {
-                        "—"
-                    } else {
-                        &endpoint.device
-                    };
-                    let line = elided(
-                        painter,
-                        device,
-                        FontId::proportional(12.0),
-                        p.weak,
-                        rect.width(),
-                    );
-                    painter.galley(pos2(rect.left(), rect.top() + 18.0), line, p.weak);
-                    let y = rect.top() + 39.0;
-                    painter.circle_filled(pos2(rect.left() + 4.0, y), 4.0, tone);
-                    let status = elided(
-                        painter,
-                        &title,
-                        FontId::proportional(12.0),
-                        tone,
-                        rect.width() - 14.0,
-                    );
-                    painter.galley(pos2(rect.left() + 13.0, y - 8.0), status, tone);
-                });
-                let response = response.on_hover_text(t!(
+    fn device_link(self, id: EndpointId) -> ButtonElement {
+        let labels = computed(move || {
+            self.state.with(|s| {
+                let l = self.locale();
+                let e = s.endpoint(id)?;
+                let name = l.endpoint_name(e);
+                let mut status = l.health_title(&e.health);
+                if e.is_default {
+                    status = format!("{} · {status}", t!(l, "default"));
+                }
+                let reason = l.health_reason(&e.health);
+                let detail = t!(
                     l,
                     "endpoint-tooltip",
                     name = name.as_str(),
-                    title = title.as_str(),
-                    reason = l.health_reason(health)
-                ));
-                if response.clicked() {
-                    state.selected = Some(endpoint.id);
-                    if !matches!(state.page, Page::Endpoint(_)) {
-                        state.page = Page::Endpoint(Tab::Overview);
-                    }
-                }
-            }
-            if !snapshot.loading && snapshot.endpoints.is_empty() {
-                ui.weak(t!(l, "no-endpoints"));
-            }
+                    title = status.as_str(),
+                    reason = reason
+                );
+                Some((name, status, detail, tone(e.health.tone())))
+            })
         });
-
-    let language = ui
-        .with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            let language = language_picker(ui, l);
-            ui.add_space(4.0);
-            let (update, update_text) = match snapshot.update.state.release() {
-                Some(release) => (
-                    t!(
-                        l,
-                        "nav-update-available",
-                        version = release.version.to_string()
-                    ),
-                    p.accent,
-                ),
-                None => (t!(l, "nav-update"), p.strong),
-            };
-            for (page, label, text) in [
-                (Page::Update, update, update_text),
-                (Page::Recovery, t!(l, "nav-recovery"), p.strong),
-                (Page::Obs, t!(l, "nav-obs"), p.strong),
-            ] {
-                let selected = state.page == page;
-                let response = nav_row(ui, selected, 38.0, &label, |painter, rect, p| {
-                    let color = if selected { p.accent } else { p.weak };
-                    let c = pos2(rect.left() + 6.0, rect.center().y);
-                    let stroke = Stroke::new(1.6, color);
-                    painter.circle_stroke(c, 5.5, stroke);
-                    match page {
-                        Page::Recovery => {
-                            for delta in [vec2(3.0, 0.0), vec2(0.0, 3.0)] {
-                                painter.line_segment([c - delta, c + delta], stroke);
-                            }
-                        }
-                        Page::Update => {
-                            let tip = c + vec2(0.0, 3.0);
-                            for delta in [vec2(0.0, -6.0), vec2(-2.5, -2.5), vec2(2.5, -2.5)] {
-                                painter.line_segment([tip, tip + delta], stroke);
-                            }
-                        }
-                        _ => {
-                            painter.circle_filled(c, 2.8, color);
-                        }
-                    }
-                    painter.text(
-                        pos2(rect.left() + 22.0, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        &label,
-                        FontId::proportional(14.0),
-                        text,
-                    );
-                });
-                if response.clicked() {
-                    state.page = page;
-                }
-            }
-            ui.separator();
-            language
+        nav_item(&id.to_string(), move || {
+            self.page.get() == Page::Device && self.selected.get() == Some(id)
         })
-        .inner;
-    if language != l.choice() {
-        locale.set_choice(language);
-        out.push(Command::SetLanguage(language.map(|l| l.tag().to_owned())));
+        .accessibility_label(move || {
+            labels.with(|row| {
+                row.as_ref()
+                    .map(|(name, status, ..)| format!("{name} · {status}").into())
+            })
+        })
+        .child(glyph("\u{e767}"))
+        .child(dynamic(move || {
+            labels.get().map(|(name, status, detail, color)| {
+                col()
+                    .gap_1()
+                    .flex_1()
+                    .min_w_0()
+                    .tooltip(tooltip(detail))
+                    .child(clipped(name).font_weight(FontWeight::MEDIUM))
+                    .child(
+                        row()
+                            .gap_1()
+                            .child(view().size(px(6.)).rounded_full().bg(color))
+                            .child(
+                                text(status)
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .line_height(px(17.))
+                                    .text_color(theme().muted_foreground),
+                            ),
+                    )
+            })
+        }))
+        .child(when(
+            move || self.state.with(|s| s.recording_endpoint() == Some(id)),
+            || view().size(px(9.)).rounded_full().bg(theme().destructive),
+        ))
+        .on_press(move || {
+            self.selected.set(Some(id));
+            self.navigate(Page::Device);
+        })
     }
 }
 
-fn language_picker(ui: &mut Ui, l: &Locale) -> Option<Language> {
-    let name = |choice: Option<Language>| match choice {
-        Some(language) => language.native_name().to_owned(),
-        None => t!(l, "language-system"),
-    };
-    let mut choice = l.choice();
-    ui.horizontal(|ui| {
-        let label = ui.label(RichText::new(t!(l, "language")).small().weak());
-        ComboBox::from_id_salt("language")
-            .selected_text(name(choice))
-            .width(ui.available_width())
-            .show_ui(ui, |ui| {
-                for option in std::iter::once(None).chain(Language::ALL.map(Some)) {
-                    ui.selectable_value(&mut choice, option, name(option));
-                }
-            })
-            .response
-            .labelled_by(label.id);
-    });
-    choice
+fn nav_item(id: &str, selected: impl IntoReactive<bool>) -> ButtonElement {
+    let theme = theme();
+    button()
+        .test_id(id)
+        .flex_row()
+        .items_center()
+        .w_full()
+        .gap_3()
+        .p(px(10.))
+        .rounded(px(8.))
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.sidebar_accent.opacity(0.6)))
+        .focus_visible(|s| s.ring_inset().ring(px(2.)).ring_color(theme.sidebar_ring))
+        .selected(selected.into_reactive())
+        .selected_style(|s| {
+            s.bg(theme.sidebar_accent)
+                .text_color(theme.sidebar_accent_foreground)
+        })
 }

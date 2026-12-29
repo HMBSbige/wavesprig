@@ -10,19 +10,35 @@ use wavesprig_deploy::helper::{Exit, Output};
 use wavesprig_deploy::ports::PortError;
 use wavesprig_deploy::{Operation, ProtectionBlock, Reason, SignatureStatus};
 pub use wavesprig_dsp::ChannelLevel as Level;
-use wavesprig_identify::CaptureRule;
+use wavesprig_identify::CaptureMode;
 pub use wavesprig_session::CaptureScope as CaptureView;
 use wavesprig_session::{
-    AttributionStatus, ConfirmedBy, IdentifyError, RunningApp, SessionError, SourceError,
-    StreamState,
+    AttributionStatus, ConfirmError, ConfirmedBy, IdentifyError, RunningApp, SessionError,
+    SourceError, StreamState,
 };
-use wavesprig_settings::{RouteSettings, Settings};
+use wavesprig_settings::{RouteSettings, Settings, VolumeFollow};
 pub use wavesprig_transport::Failure as ApoFailure;
 
 use crate::health::Health;
 
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    pub state: Arc<ControlState>,
+    pub live: Arc<Live>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CloseState {
+    #[default]
+    Open,
+    Confirm,
+    Quit,
+    Restart,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ControlState {
+    pub close: CloseState,
     pub endpoints: Arc<[Endpoint]>,
     pub loading: bool,
     pub inventory_errors: Vec<PortError>,
@@ -32,8 +48,10 @@ pub struct Snapshot {
     pub recording: Option<Recording>,
     pub recordings_dir: PathBuf,
     pub settings: Arc<SettingsView>,
-    pub obs: Arc<ObsView>,
-    pub report: Option<Result<ReportView, PortError>>,
+    /// 最后处理的界面命令序号。快照允许合并，不能用收到快照的次数推断。
+    pub applied_command: u64,
+    pub obs: Option<Arc<ObsView>>,
+    pub report: Option<Arc<Result<ReportView, PortError>>>,
     pub language: Option<String>,
     /// 勾选的流只对当前这一代流有效，不保存，流结束即移除。
     pub capture: CaptureView,
@@ -42,7 +60,7 @@ pub struct Snapshot {
     pub preferences_error: Option<PortError>,
 }
 
-impl Snapshot {
+impl ControlState {
     pub fn endpoint(&self, id: EndpointId) -> Option<&Endpoint> {
         self.endpoints.iter().find(|e| e.id == id)
     }
@@ -53,30 +71,60 @@ impl Snapshot {
             .is_some_and(|t| matches!(t.state, TaskState::Running { .. }))
     }
 
-    pub fn is_recording(&self) -> bool {
+    pub fn recording_endpoint(&self) -> Option<EndpointId> {
         self.recording
             .as_ref()
-            .is_some_and(|r| r.state == RecordingState::Recording)
+            .filter(|r| r.state == RecordingState::Recording)
+            .map(|r| r.endpoint)
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recording_endpoint().is_some()
     }
 
     /// 更新会替换并重启程序，与提权任务和录音互斥。
-    pub fn can_run_task(&self) -> bool {
-        !self.busy() && !self.update.state.installing()
+    pub fn can_run(&self, action: Action) -> bool {
+        if self.busy() || self.update.state.installing() {
+            return false;
+        }
+        let system = &self.system;
+        match action {
+            Action::ProtectAudio => {
+                system.audio_process_protected == Some(false)
+                    && self.inventory_errors.is_empty()
+                    && system.protection_blocks.is_empty()
+            }
+            Action::UnprotectAudio => system.audio_process_protected == Some(true),
+            Action::UpdateComponent => {
+                system.component.needs_update()
+                    && system.audio_process_protected.is_some()
+                    && system.install_refused.is_empty()
+            }
+            _ => true,
+        }
     }
 
-    pub fn can_record(&self) -> bool {
-        !self.is_recording() && !self.update.state.installing()
+    pub fn can_record(&self, id: EndpointId) -> bool {
+        !self.is_recording()
+            && !self.update.state.installing()
+            && !self
+                .monitor
+                .as_ref()
+                .is_some_and(|m| m.endpoint == id && m.stopped())
     }
 
     pub fn can_install_update(&self) -> bool {
-        self.can_run_task() && self.can_record() && self.update.state.release().is_some()
+        !self.busy()
+            && !self.is_recording()
+            && !self.update.state.installing()
+            && self.update.state.release().is_some()
     }
 
-    pub fn can_update_component(&self) -> bool {
-        self.can_run_task()
-            && self.system.audio_process_protected.is_some()
-            && self.system.component.needs_update()
-            && self.system.install_refused.is_empty()
+    pub fn ready_to_restart(&self) -> bool {
+        self.close == CloseState::Open
+            && self.update.state == UpdateState::Installed
+            && !self.settings.dirty
+            && !self.is_recording()
     }
 }
 
@@ -112,7 +160,7 @@ impl ComponentStatus {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoint {
     pub id: EndpointId,
     pub name: String,
@@ -152,12 +200,13 @@ impl EffectChain {
         }
     }
 
-    pub fn post_mix(&self) -> Vec<&Effect> {
-        if self.modern() {
-            self.mode.iter().chain(&self.endpoint).collect()
+    pub fn post_mix(&self) -> impl Iterator<Item = &Effect> {
+        let chains: [&[Effect]; 2] = if self.modern() {
+            [&self.mode, &self.endpoint]
         } else {
-            self.gfx.iter().collect()
-        }
+            [self.gfx.as_slice(), &[]]
+        };
+        chains.into_iter().flatten()
     }
 
     pub fn our_position(&self) -> Option<usize> {
@@ -235,11 +284,11 @@ pub struct HubView {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "action", content = "endpoint", rename_all = "snake_case")]
 pub enum Action {
-    Enable,
-    Repair,
-    Disable,
+    Enable(EndpointId),
+    Repair(EndpointId),
+    Disable(EndpointId),
     Recover,
     RestartAudio,
     Uninstall,
@@ -250,8 +299,11 @@ pub enum Action {
 }
 
 impl Action {
-    pub fn targets_endpoint(self) -> bool {
-        matches!(self, Self::Enable | Self::Repair | Self::Disable)
+    pub fn endpoint(self) -> Option<EndpointId> {
+        match self {
+            Self::Enable(id) | Self::Repair(id) | Self::Disable(id) => Some(id),
+            _ => None,
+        }
     }
 
     /// 执行前须在界面中说明影响并二次确认。
@@ -265,8 +317,8 @@ impl Action {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Task {
+    #[serde(flatten)]
     pub action: Action,
-    pub endpoint: Option<EndpointId>,
     pub state: TaskState,
 }
 
@@ -307,7 +359,6 @@ pub enum TaskOutcome {
     NoUserSid {
         error: PortError,
     },
-    NoEndpoint,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -316,7 +367,22 @@ pub struct Monitor {
     pub error: Option<MonitorError>,
     pub preview_support: PreviewSupport,
     pub preview: Option<Preview>,
-    pub confirm_error: Option<ConfirmFailure>,
+    pub confirm_error: Option<ConfirmError>,
+}
+
+impl Monitor {
+    pub fn playing(&self, key: StreamKey) -> bool {
+        self.preview
+            .as_ref()
+            .is_some_and(|p| p.stream == key && p.state == PreviewState::Playing)
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        matches!(
+            self.error,
+            Some(MonitorError::Session(SessionError::Stopped(_)))
+        )
+    }
 }
 
 /// 只允许 RAW 播放，避免试听信号再次进入分流点。
@@ -343,13 +409,6 @@ pub enum PreviewState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ConfirmFailure {
-    Ended,
-    /// 已在本程序生效，但没能写入共用的确认文件，OBS 暂时看不到；内容是英文细节。
-    NotSaved(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MonitorError {
     Start(PortError),
     Session(SessionError),
@@ -359,6 +418,15 @@ pub enum MonitorError {
 pub struct Recording {
     pub endpoint: EndpointId,
     pub state: RecordingState,
+}
+
+impl Recording {
+    pub fn error(&self) -> Option<&RecordingError> {
+        match &self.state {
+            RecordingState::Stopped { error, .. } => error.as_ref(),
+            RecordingState::Recording => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -375,11 +443,12 @@ pub enum RecordingState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecordingError {
     NoMonitor,
+    Session(SessionError),
     DiskFull { path: PathBuf },
     Failed(PortError),
 }
 
-/// 高频变化的实时数据：只在界面需要时读取，不触发重绘通知。
+/// 与监测及录音状态一起发布的实时数据；内容变化时通知界面。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Live {
     pub link: LinkState,
@@ -464,7 +533,7 @@ pub enum StreamCapture {
     Silent,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StreamStats {
     pub state: StreamState,
     pub drift_ppm: f64,
@@ -482,6 +551,8 @@ pub struct RecordingProgress {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SettingsView {
+    /// 重新载入或写入磁盘时更新；连续编辑不使保存请求失效。
+    pub disk_revision: u64,
     pub path: PathBuf,
     pub current: Settings,
     pub dirty: bool,
@@ -493,6 +564,14 @@ impl SettingsView {
     pub fn route(&self, endpoint: EndpointId) -> RouteSettings {
         self.current.route(endpoint)
     }
+
+    pub fn can_save(&self) -> bool {
+        self.dirty
+            && !self
+                .problem
+                .as_ref()
+                .is_some_and(SettingsProblem::requires_reset)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -503,13 +582,26 @@ pub enum SettingsProblem {
     SaveFailed(String),
 }
 
+impl SettingsProblem {
+    pub fn requires_reset(&self) -> bool {
+        matches!(self, Self::Corrupt(_) | Self::Unreadable(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObsAction {
+    Refresh,
+    Install,
+    Remove,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ObsView {
     pub installs: Vec<ObsInstall>,
     pub detection_errors: Vec<PortError>,
     pub plugin_dir: PathBuf,
     pub plugin: PluginState,
-    pub last_result: Option<ObsResult>,
+    pub last_result: Option<Arc<ObsResult>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -539,7 +631,6 @@ pub struct ObsInstall {
     pub source: ObsSource,
     pub path: PathBuf,
     pub version: Option<[u16; 4]>,
-    pub running: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -621,17 +712,21 @@ impl UpdateState {
         )
     }
 
-    /// 旧程序没能改回原名时也不检查，否则结果会盖掉它的位置。
     pub fn can_check(&self) -> bool {
         !self.installing()
-            && !matches!(
-                self,
-                Self::Checking { manual: true, .. }
-                    | Self::InstallFailed {
-                        error: UpdateError::NotRestored { .. },
-                        ..
-                    }
-            )
+            && !matches!(self, Self::Checking { manual: true, .. })
+            && self.recovery_error().is_none()
+    }
+
+    /// 不能让下一次检查或退出时的快照合并覆盖旧程序的位置。
+    pub fn recovery_error(&self) -> Option<&UpdateError> {
+        match self {
+            Self::InstallFailed {
+                error: error @ UpdateError::NotRestored { .. },
+                ..
+            } => Some(error),
+            _ => None,
+        }
     }
 }
 
@@ -667,13 +762,28 @@ impl fmt::Display for Version {
     }
 }
 
+/// 连续编辑可能早于上一次快照回传，只向控制器提交本次改变的参数。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RouteEdit {
+    Layout(OutputLayout),
+    Center(f32),
+    Surround(f32),
+    Lfe(Option<f32>),
+    Output(f32),
+    Limiter(bool),
+    Ceiling(f32),
+    Latency(u32),
+    Follow(VolumeFollow),
+    Reset,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    RequestClose,
+    AnswerClose(bool),
+    RestartAfterUpdate,
     Refresh,
-    Run {
-        action: Action,
-        endpoint: Option<EndpointId>,
-    },
+    Run(Action),
     DismissTask,
     StartMonitor(EndpointId),
     StopMonitor,
@@ -686,19 +796,21 @@ pub enum Command {
     SetRecordingsDir(PathBuf),
     EditRoute {
         endpoint: EndpointId,
-        route: RouteSettings,
+        edit: RouteEdit,
     },
-    SaveSettings,
+    SaveSettings(u64),
     RevertSettings,
     /// 备份损坏的设置文件后以默认值重建。
-    ResetSettings,
-    RefreshObs,
-    InstallObsPlugin,
-    RemoveObsPlugin,
+    ResetSettings(u64),
+    Obs(ObsAction),
     ExportDiagnostics,
-    Reveal(PathBuf),
     SetLanguage(Option<String>),
-    SetCaptureRule(CaptureRule),
+    SetCaptureMode(CaptureMode),
+    SelectApp {
+        app: App,
+        selected: bool,
+    },
+    SetAcceptGuesses(bool),
     SelectStream {
         stream: StreamKey,
         selected: bool,
@@ -707,10 +819,9 @@ pub enum Command {
         stream: StreamKey,
         app: Option<App>,
     },
-    Preview(Option<StreamKey>),
+    TogglePreview(StreamKey),
     SetAutoUpdateCheck(bool),
     CheckForUpdates,
     InstallUpdate,
     CancelUpdate,
-    OpenReleasePage,
 }

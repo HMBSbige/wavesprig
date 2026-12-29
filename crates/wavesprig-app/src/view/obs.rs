@@ -1,89 +1,185 @@
-use eframe::egui::{RichText, Ui};
-use wavesprig_control::{Command, PluginState, Snapshot};
+use std::sync::Arc;
 
-use super::theme::Palette;
-use super::widgets::{badge, button, field, fields, section_card};
-use crate::locale::{Locale, t};
+use nsh_base::theme;
+use nsh_core::prelude::*;
+use wavesprig_control::{Command, ObsAction, ObsView, PluginState};
 
-pub(super) fn show(ui: &mut Ui, snapshot: &Snapshot, l: &Locale, out: &mut Vec<Command>) {
-    let p = Palette::of(ui);
-    let obs = &snapshot.obs;
-    ui.label(RichText::new(t!(l, "nav-obs")).heading().strong());
-    ui.weak(t!(l, "obs-intro"));
-    ui.weak(t!(l, "obs-sources"));
-    ui.add_space(8.0);
+use super::{
+    Workspace,
+    theme::{GOOD, WARNING},
+    widgets::{Kind, badge, col, field, hint, notice, path_label, section, wrap},
+};
+use crate::locale::t;
 
-    section_card(ui, &t!(l, "obs-installs"), |ui| {
-        if obs.installs.is_empty() {
-            ui.weak(t!(l, "obs-none"));
-        }
-        for install in &obs.installs {
-            ui.horizontal_wrapped(|ui| {
-                let name = match install.version {
-                    Some([a, b, c, _]) => t!(l, "obs-version", version = format!("{a}.{b}.{c}")),
-                    None => t!(l, "obs-version-unknown"),
-                };
-                ui.strong(name);
-                badge(ui, &l.obs_source(install.source), p.neutral);
-                if install.running {
-                    badge(ui, &t!(l, "obs-running"), p.warning);
-                }
-            });
-            ui.label(
-                RichText::new(install.path.display().to_string())
-                    .small()
-                    .weak(),
-            );
-        }
-        for error in &obs.detection_errors {
-            ui.label(
-                RichText::new(l.messages.port_error(error))
-                    .small()
-                    .color(p.warning),
-            );
-        }
-        if ui.button(t!(l, "obs-detect")).clicked() {
-            out.push(Command::RefreshObs);
-        }
-    });
-    ui.add_space(12.0);
+impl Workspace {
+    pub(super) fn obs(self) -> View {
+        let obs = computed(move || self.state.with(|s| s.obs.clone()));
+        view().w_full().min_w(px(0.)).child(
+            when(
+                move || obs.with(Option::is_some),
+                move || {
+                    let l = self.locale();
+                    col()
+                        .gap(px(16.))
+                        .child(
+                            col()
+                                .child(hint(t!(l, "obs-intro")))
+                                .child(hint(t!(l, "obs-sources"))),
+                        )
+                        .child(self.obs_installs(obs))
+                        .child(self.obs_plugin(obs))
+                },
+            )
+            .otherwise(move || hint(t!(self.locale(), "obs-checking"))),
+        )
+    }
 
-    section_card(ui, &t!(l, "obs-plugin"), |ui| {
-        fields("plugin").show(ui, |ui| {
-            let (text, color) = match obs.plugin {
-                PluginState::NotInstalled => (t!(l, "plugin-not-installed"), p.neutral),
-                PluginState::Outdated => (t!(l, "plugin-outdated"), p.warning),
-                PluginState::Current => (t!(l, "plugin-current"), p.good),
-            };
-            field(ui, t!(l, "status"), RichText::new(text).color(color));
-            field(
-                ui,
+    fn obs_installs(self, obs: Memo<Option<Arc<ObsView>>>) -> View {
+        let l = self.locale();
+        let installs = computed(move || obs.with(|obs| obs.as_ref().map(|o| o.installs.clone())));
+        let errors =
+            computed(move || obs.with(|obs| obs.as_ref().map(|o| o.detection_errors.clone())));
+        section(t!(l, "obs-installs"))
+            .child(dynamic(move || {
+                let l = self.locale();
+                installs.with(|installs| {
+                    let Some(installs) = installs else {
+                        return Vec::new();
+                    };
+                    if installs.is_empty() {
+                        return vec![view().child(hint(t!(l, "obs-none")))];
+                    }
+                    installs
+                        .iter()
+                        .map(|install| {
+                            let name = match install.version {
+                                Some([a, b, c, _]) => {
+                                    t!(l, "obs-version", version = format!("{a}.{b}.{c}"))
+                                }
+                                None => t!(l, "obs-version-unknown"),
+                            };
+                            let title = wrap()
+                                .child(text(name).font_weight(FontWeight::SEMIBOLD))
+                                .child(badge(
+                                    l.obs_source(install.source),
+                                    theme().muted_foreground,
+                                ));
+                            col().gap(px(4.)).child(title).child(
+                                path_label(&install.path)
+                                    .test_id(&format!("obs-path-{}", install.path.display()))
+                                    .text_size(px(13.))
+                                    .text_color(theme().muted_foreground),
+                            )
+                        })
+                        .collect()
+                })
+            }))
+            .child(dynamic(move || {
+                let l = self.locale();
+                errors.with(|errors| {
+                    errors
+                        .as_ref()
+                        .filter(|errors| !errors.is_empty())
+                        .map(|errors| {
+                            notice(WARNING).children(
+                                errors
+                                    .iter()
+                                    .map(|error| text(l.messages.port_error(error))),
+                            )
+                        })
+                })
+            }))
+            .child(wrap().child(self.command(
+                "obs-detect",
+                t!(l, "obs-detect"),
+                Kind::Normal,
+                Command::Obs(ObsAction::Refresh),
+            )))
+    }
+
+    fn obs_plugin(self, obs: Memo<Option<Arc<ObsView>>>) -> View {
+        let l = self.locale();
+        let plugin = computed(move || obs.with(|obs| obs.as_ref().map(|o| o.plugin)));
+        let installed = computed(move || {
+            plugin.with(|plugin| plugin.is_some_and(|p| p != PluginState::NotInstalled))
+        });
+        let path = computed(move || obs.with(|obs| obs.as_ref().map(|o| o.plugin_dir.clone())));
+        let result =
+            computed(move || obs.with(|obs| obs.as_ref().and_then(|o| o.last_result.clone())));
+        section(t!(l, "obs-plugin"))
+            .child(
+                field(
+                    t!(l, "status"),
+                    wrap().child(dynamic(move || {
+                        let l = self.locale();
+                        plugin.get().map(|plugin| {
+                            let (label, color) = match plugin {
+                                PluginState::NotInstalled => {
+                                    (t!(l, "plugin-not-installed"), theme().muted_foreground)
+                                }
+                                PluginState::Outdated => (t!(l, "plugin-outdated"), WARNING),
+                                PluginState::Current => (t!(l, "plugin-current"), GOOD),
+                            };
+                            badge(label, color)
+                        })
+                    })),
+                )
+                .items_center(),
+            )
+            .child(field(
                 t!(l, "plugin-location"),
-                obs.plugin_dir.display().to_string(),
-            );
-        });
-        if obs.installs.iter().any(|i| i.running) {
-            ui.colored_label(p.warning, t!(l, "obs-running-note"));
-        }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let installed = obs.plugin != PluginState::NotInstalled;
-            let label = if installed {
-                t!(l, "update-plugin")
-            } else {
-                t!(l, "install-plugin")
-            };
-            if button(ui, &label, true, obs.plugin != PluginState::Current).clicked() {
-                out.push(Command::InstallObsPlugin);
-            }
-            if button(ui, &t!(l, "remove-plugin"), false, installed).clicked() {
-                out.push(Command::RemoveObsPlugin);
-            }
-        });
-        if let Some(result) = &obs.last_result {
-            let color = if result.succeeded() { p.good } else { p.error };
-            ui.colored_label(color, l.obs_result(result));
-        }
-        ui.weak(t!(l, "obs-no-admin"));
-    });
+                dynamic(move || {
+                    path.with(|path| {
+                        path.as_ref()
+                            .map(|path| path_label(path).test_id("obs-plugin-path"))
+                    })
+                }),
+            ))
+            .child(when(installed, move || {
+                hint(t!(self.locale(), "obs-close-first"))
+            }))
+            .child(
+                wrap()
+                    .child(dynamic(move || {
+                        let l = self.locale();
+                        let label = if installed.get() {
+                            t!(l, "update-plugin")
+                        } else {
+                            t!(l, "install-plugin")
+                        };
+                        self.command(
+                            "obs-install-plugin",
+                            label,
+                            Kind::Primary,
+                            Command::Obs(ObsAction::Install),
+                        )
+                        .disabled(move || {
+                            plugin.with(|p| p.is_none_or(|p| p == PluginState::Current))
+                        })
+                    }))
+                    .child(
+                        self.command(
+                            "obs-remove-plugin",
+                            t!(l, "remove-plugin"),
+                            Kind::Danger,
+                            Command::Obs(ObsAction::Remove),
+                        )
+                        .disabled(move || !installed.get()),
+                    ),
+            )
+            .child(dynamic(move || {
+                let l = self.locale();
+                result.with(|result| {
+                    result.as_ref().map(|result| {
+                        notice(if result.succeeded() {
+                            GOOD
+                        } else {
+                            theme().destructive
+                        })
+                        .child(text(l.obs_result(result)))
+                    })
+                })
+            }))
+            .child(hint(t!(l, "obs-no-admin")))
+    }
 }

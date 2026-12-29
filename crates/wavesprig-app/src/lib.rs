@@ -4,8 +4,6 @@
 
 mod app;
 mod locale;
-pub mod logo;
-pub mod view;
+mod view;
 
-pub use app::App;
-pub use locale::{Language, Locale};
+pub use app::window;

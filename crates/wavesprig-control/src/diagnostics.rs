@@ -11,7 +11,9 @@ use wavesprig_transport::FailureCode;
 use wavesprig_win::io_error;
 
 use crate::health::Health;
-use crate::model::{Effect, EffectRole, Endpoint, ObsInstall, PluginState, ReportView, Snapshot};
+use crate::model::{
+    ControlState, Effect, EffectRole, Endpoint, ObsInstall, PluginState, ReportView,
+};
 
 /// 把可识别用户的内容替换为占位符：用户目录、用户名与账户 SID。
 struct Redactor {
@@ -222,9 +224,8 @@ fn endpoint_json(e: &Endpoint) -> Value {
     })
 }
 
-fn json_report(snapshot: &Snapshot, redactor: &Redactor) -> Value {
+fn json_report(snapshot: &ControlState, redactor: &Redactor) -> Value {
     let system = &snapshot.system;
-    let obs = &snapshot.obs;
     let mut value = json!({
         "app_version": env!("CARGO_PKG_VERSION"),
         "os": std::env::consts::OS,
@@ -246,22 +247,21 @@ fn json_report(snapshot: &Snapshot, redactor: &Redactor) -> Value {
             "problem": snapshot.settings.problem,
             "content": snapshot.settings.current,
         },
-        "obs": {
+        "obs": snapshot.obs.as_deref().map(|obs| json!({
             "installs": obs.installs.iter().map(|i| json!({
                 "source": i.source,
                 "path": i.path.to_string_lossy(),
                 "version": version(i),
-                "running": i.running,
             })).collect::<Vec<_>>(),
             "detection_errors": obs.detection_errors,
             "plugin": obs.plugin,
-        },
+        })),
     });
     redactor.redact(&mut value);
     value
 }
 
-fn text_report(snapshot: &Snapshot, redactor: &Redactor) -> serde_json::Result<String> {
+fn text_report(snapshot: &ControlState, redactor: &Redactor) -> serde_json::Result<String> {
     let mut t = String::new();
     let system = &snapshot.system;
     _ = writeln!(t, "WaveSprig {} diagnostics", env!("CARGO_PKG_VERSION"));
@@ -357,42 +357,41 @@ fn text_report(snapshot: &Snapshot, redactor: &Redactor) -> serde_json::Result<S
             }
         }
     }
-    let obs = &snapshot.obs;
-    _ = writeln!(t);
-    _ = writeln!(t, "OBS: {} installs detected", obs.installs.len());
-    for i in &obs.installs {
+    if let Some(obs) = &snapshot.obs {
+        _ = writeln!(t);
+        _ = writeln!(t, "OBS: {} installs detected", obs.installs.len());
+        for i in &obs.installs {
+            _ = writeln!(
+                t,
+                "  {} {} {}",
+                describe(i.source)?,
+                version(i).as_deref().unwrap_or("(unknown version)"),
+                i.path.display()
+            );
+        }
         _ = writeln!(
             t,
-            "  {} {} {}{}",
-            describe(i.source)?,
-            version(i).as_deref().unwrap_or("(unknown version)"),
-            i.path.display(),
-            if i.running { " (running)" } else { "" }
+            "  Plugin: {}",
+            match obs.plugin {
+                PluginState::NotInstalled => "not installed",
+                PluginState::Outdated => "update needed",
+                PluginState::Current => "up to date",
+            }
         );
     }
-    _ = writeln!(
-        t,
-        "  Plugin: {}",
-        match obs.plugin {
-            PluginState::NotInstalled => "not installed",
-            PluginState::Outdated => "update needed",
-            PluginState::Current => "up to date",
-        }
-    );
     Ok(redactor.apply(&t))
 }
 
-pub(crate) fn export(snapshot: &Snapshot, dir: &Path) -> Result<ReportView, PortError> {
+pub(crate) fn export(snapshot: &ControlState, dir: &Path) -> Result<ReportView, PortError> {
     let redactor = Redactor::from_env();
     let report_error = |e| PortError::other(format!("serialize diagnostics: {e}"));
     let text = text_report(snapshot, &redactor).map_err(report_error)?;
     let json =
         serde_json::to_string_pretty(&json_report(snapshot, &redactor)).map_err(report_error)?;
-    std::fs::create_dir_all(dir)
+    let dir = crate::create_output_dir(dir)
         .map_err(|e| io_error(format_args!("create {}", dir.display()), &e))?;
-    let stem = format!("wavesprig-diagnostics-{}", wavesprig_win::local_timestamp());
-    let text_path = dir.join(format!("{stem}.txt"));
-    let json_path = dir.join(format!("{stem}.json"));
+    let text_path = dir.join("wavesprig-diagnostics.txt");
+    let json_path = dir.join("wavesprig-diagnostics.json");
     for (path, content) in [(&text_path, &text), (&json_path, &json)] {
         std::fs::write(path, content)
             .map_err(|e| io_error(format_args!("write {}", path.display()), &e))?;
@@ -441,15 +440,30 @@ mod tests {
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
 
-        let snapshot = Snapshot {
+        let snapshot = ControlState {
             settings: Arc::new(SettingsView {
                 path: OsString::from_wide(&[0xd800]).into(),
                 ..SettingsView::default()
             }),
-            ..Snapshot::default()
+            ..ControlState::default()
         };
         let json = json_report(&snapshot, &Redactor::new(None, None));
         assert_eq!(json["settings"]["path"], "\u{fffd}");
+    }
+
+    #[test]
+    fn repeated_exports_preserve_both_files_of_the_previous_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let export = || export(&ControlState::default(), dir.path()).unwrap();
+        let first = export();
+        let second = export();
+        for (a, b) in [
+            (first.text_path, second.text_path),
+            (first.json_path, second.json_path),
+        ] {
+            assert_ne!(a, b);
+            assert!(a.is_file() && b.is_file());
+        }
     }
 
     #[test]
@@ -480,11 +494,10 @@ mod tests {
             health: Health::Waiting,
             hub: None,
         };
-        let snapshot = Snapshot {
+        let snapshot = ControlState {
             endpoints: Arc::from([endpoint]),
             task: Some(Task {
                 action: Action::Recover,
-                endpoint: None,
                 state: TaskState::Finished(TaskOutcome::LaunchFailed {
                     error: PortError::other(r"start C:\Users\Alice\wavesprig.exe"),
                 }),
@@ -497,11 +510,11 @@ mod tests {
                 protection_blocks: vec![ProtectionBlock::NotRestarted],
                 ..SystemStatus::default()
             },
-            obs: Arc::new(ObsView {
+            obs: Some(Arc::new(ObsView {
                 plugin: PluginState::Outdated,
                 ..ObsView::default()
-            }),
-            ..Snapshot::default()
+            })),
+            ..ControlState::default()
         };
         let r = Redactor::new(Some(r"C:\Users\Alice"), Some("Alice"));
         let text = text_report(&snapshot, &r).unwrap();

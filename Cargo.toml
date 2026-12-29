@@ -26,15 +26,17 @@ wavesprig-simhost = { path = "crates/wavesprig-simhost" }
 wavesprig-transport = { path = "crates/wavesprig-transport" }
 wavesprig-win = { path = "crates/wavesprig-win" }
 
+async-channel = "2"
 clap = { version = "4", features = ["derive"] }
-eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu"] }
-egui_kittest = { version = "0.38", features = ["eframe", "wgpu"] }
-egui_system_font_provider = "0.38"
 fluent-syntax = "0.12"
-fontique = "0.14"
 i18n-embed = { version = "0.16", features = ["fluent-system"] }
 i18n-embed-fl = "0.10"
 loom = "0.7"
+nsh-base = { version = "0.11", default-features = false }
+nsh-core = "0.11"
+nsh-engine = { version = "0.11", default-features = false }
+nsh-platform-windows = { version = "0.11", default-features = false }
+nsh-testing = { version = "0.11", default-features = false }
 object = { version = "0.41", default-features = false, features = ["read_core", "pe"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 rust-embed = { version = "8", features = ["debug-embed", "deterministic-timestamps"] }

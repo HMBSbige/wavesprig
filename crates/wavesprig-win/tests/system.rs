@@ -7,9 +7,7 @@ use std::path::{Path, PathBuf};
 use wavesprig_core::EndpointState;
 use wavesprig_deploy::SignatureStatus;
 use wavesprig_deploy::ports::{ModuleProbe, PortErrorKind};
-use wavesprig_win::{
-    Endpoints, LoadedModules, dll_signature, shield_icon, system_folder, ui_languages,
-};
+use wavesprig_win::{Endpoints, LoadedModules, dll_signature, system_folder, ui_languages};
 use windows::Win32::Media::Audio::Apo::{APO_FLAG_DEFAULT, APO_FLAG_INPLACE};
 use windows::Win32::Media::Audio::{IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
@@ -38,18 +36,6 @@ fn active_endpoints_report_consistent_info_volume_and_peak() {
         assert!(volume.db.is_finite() && volume.db <= volume.max_db);
         let peak = endpoints.meter(info.id).unwrap().peak().unwrap();
         assert!((0.0..=1.0).contains(&peak));
-    }
-}
-
-#[test]
-fn shield_icon_is_extracted_at_physical_size() {
-    for size in [16, 24] {
-        let icon = shield_icon(size).unwrap();
-        assert_eq!((icon.width, icon.height), (size.into(), size.into()));
-        let (pixels, rest) = icon.pixels.as_chunks::<4>();
-        assert!(rest.is_empty() && pixels.len() == usize::from(size * size));
-        assert!(pixels.iter().any(|p| p[3] == 0), "{size}: transparent");
-        assert!(pixels.iter().any(|p| p[3] == 255), "{size}: opaque");
     }
 }
 
