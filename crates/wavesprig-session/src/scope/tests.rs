@@ -328,8 +328,33 @@ fn include_mode_never_outputs_undecided_streams() {
         recorder.session.selection(),
         Selection::Streams([s0].into())
     );
-    let corrected = Instant::now();
-    observer.confirm(s0, Some(app("b.exe"))).unwrap();
+    let assert_saved = |stream, app| {
+        let saved = wavesprig_settings::Confirmations::load(&path).unwrap();
+        assert_eq!(
+            saved.streams,
+            [wavesprig_settings::Confirmation {
+                endpoint,
+                stream,
+                app
+            }]
+        );
+    };
+    let corrected = std::thread::scope(|scope| {
+        let held = std::fs::File::create(path.with_added_extension("lock")).unwrap();
+        held.try_lock().unwrap();
+        let confirm = scope.spawn(|| {
+            let corrected = Instant::now();
+            observer.confirm(s0, Some(app("b.exe"))).unwrap();
+            corrected
+        });
+        wait_until("写锁释放前本地移出流 0", SECOND / 2, || {
+            (recorder.session.selection() == Selection::Streams(BTreeSet::new())).then_some(())
+        });
+        assert!(!confirm.is_finished(), "同步确认应等待持久化");
+        drop(held);
+        confirm.join().unwrap()
+    });
+    assert_saved(s0, app("b.exe"));
     std::thread::sleep(SECOND / 2);
     let removal = recorder
         .last_of_channel(0, corrected)
@@ -346,15 +371,7 @@ fn include_mode_never_outputs_undecided_streams() {
     observer.confirm(s1, Some(app("a.exe"))).unwrap();
     let at = Instant::now();
     recorder.wait_for_channel_after(1, at, 2 * SECOND);
-    let saved = wavesprig_settings::Confirmations::load(&path).unwrap();
-    assert_eq!(
-        saved.streams,
-        [wavesprig_settings::Confirmation {
-            endpoint,
-            stream: s1,
-            app: app("a.exe")
-        }]
-    );
+    assert_saved(s1, app("a.exe"));
     assert!(matches!(
         observer.confirm(stream_key(9), Some(app("a.exe"))),
         Err(crate::ConfirmError::NoStream(_))

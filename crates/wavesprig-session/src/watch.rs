@@ -229,14 +229,24 @@ impl Observer {
         Arc::clone(&lock(&self.0.state.observation))
     }
 
-    /// 确认或撤销仅对当前代次有效。写入失败仍在本进程生效。
+    /// 仅对当前流代次生效。先通知本地采集，再同步保存；写入失败不撤销本地更正。
     pub fn confirm(&self, key: StreamKey, app: Option<App>) -> Result<(), ConfirmError> {
+        // 同一端点的写入与回执按序提交；观察线程不取这把锁。
+        let _writer = lock(&self.0.writer);
         let observation = self.snapshot();
         let host = observation
             .host
             .filter(|_| observation.stream(key).is_some_and(|s| s.open))
             .ok_or(ConfirmError::NoStream(key))?;
-        let saved = self.0.confirmations.as_deref().map(|path| {
+        let state = &self.0.state;
+        state.send(Confirm::Apply {
+            key,
+            app: app.clone(),
+        });
+        let Some(path) = &self.0.confirmations else {
+            return Ok(());
+        };
+        let saved = {
             let live: Vec<_> = observation
                 .streams
                 .iter()
@@ -249,22 +259,20 @@ impl Observer {
                 streams: &live,
                 observed: observation.at.saturating_sub(margin),
             };
-            Confirmations::update(path, self.endpoint(), &present, key, app.clone())
-        });
+            Confirmations::update(path, self.endpoint(), &present, key, app)
+        };
         let (local, result) = match saved {
-            None | Some(Ok(())) => (LocalConfirmation::UntilReadable, Ok(())),
-            Some(Err(ConfirmationError::Unavailable(e))) => (
+            Ok(()) => (LocalConfirmation::UntilReadable, Ok(())),
+            Err(ConfirmationError::Unavailable(e)) => (
                 LocalConfirmation::UntilReadable,
                 Err(ConfirmError::Save(e.to_string())),
             ),
-            Some(Err(ConfirmationError::NotSaved { previous, source })) => (
+            Err(ConfirmationError::NotSaved { previous, source }) => (
                 LocalConfirmation::Unsaved(previous),
                 Err(ConfirmError::Save(source.to_string())),
             ),
         };
-        let state = &self.0.state;
-        lock(&state.inbox).push(Confirm { key, app, local });
-        state.wake();
+        state.send(Confirm::Finished { key, local });
         result
     }
 
@@ -279,6 +287,7 @@ impl Observer {
 
 struct Inner {
     state: Arc<State>,
+    writer: Mutex<()>,
     confirmations: Option<PathBuf>,
     thread: Option<JoinHandle<()>>,
 }
@@ -308,6 +317,7 @@ impl Inner {
         let thread = spawned.map_err(|e| state.fail(e)).ok();
         Self {
             state,
+            writer: Mutex::new(()),
             confirmations,
             thread,
         }
@@ -326,15 +336,20 @@ impl Drop for Inner {
     }
 }
 
-// 保存成功后以文件为准，其他进程可能已写入更新的确认。
-struct Confirm {
-    key: StreamKey,
-    app: Option<App>,
-    local: LocalConfirmation,
+enum Confirm {
+    Apply {
+        key: StreamKey,
+        app: Option<App>,
+    },
+    Finished {
+        key: StreamKey,
+        local: LocalConfirmation,
+    },
 }
 
 // 已确认的值（含明确清除）只保存在 Identifier；这里只记何时恢复跟随文件。
 enum LocalConfirmation {
+    Pending,
     UntilReadable,
     Unsaved(Option<App>),
 }
@@ -350,6 +365,11 @@ struct State {
 }
 
 impl State {
+    fn send(&self, confirm: Confirm) {
+        lock(&self.inbox).push(confirm);
+        self.wake();
+    }
+
     fn wake(&self) {
         if let Some(wake) = &self.wake {
             wake.set();
@@ -497,14 +517,15 @@ impl<'a> Worker<'a> {
         if self.rescan {
             self.scan(now.ticks(), true);
         }
-        let changed = self.read_hub(now);
-        self.take_confirmations();
-        if now.ticks() >= self.next_file_poll {
-            self.next_file_poll = now.ticks() + self.ticks(FILE_POLL);
-            if let Some(loaded) = self.file.as_mut().and_then(Watcher::poll) {
-                self.apply_confirmations(loaded);
-            }
+        let mut changed = self.read_hub(now);
+        let (applied, reload) = self.take_confirmations();
+        // 即使保存回执已到达，也先发布本地选择，不能让读回文件拖延切流。
+        if applied {
+            changed |= self.collect(now);
+            self.publish(now, changed);
+            changed = false;
         }
+        self.sync_file(now, reload);
         let wanted = self.scan_wanted().is_some_and(|at| at <= now);
         self.scan(now.ticks(), wanted);
         self.read_levels();
@@ -625,19 +646,42 @@ impl<'a> Worker<'a> {
         changed
     }
 
-    fn take_confirmations(&mut self) {
+    fn take_confirmations(&mut self) -> (bool, bool) {
         let confirms = mem::take(&mut *lock(&self.state.inbox));
-        if confirms.is_empty() {
-            return;
-        }
-        for Confirm { key, app, local } in confirms {
-            if let Some(stream) = self.streams.get_mut(&key).filter(|s| s.closed.is_none()) {
-                stream.local = Some(local);
-                self.identifier.confirm(key, app);
+        let mut applied = false;
+        let mut reload = false;
+        for confirm in confirms {
+            match confirm {
+                Confirm::Apply { key, app } => {
+                    if let Some(stream) = self.streams.get_mut(&key).filter(|s| s.closed.is_none())
+                    {
+                        stream.local = self.file.as_ref().map(|_| LocalConfirmation::Pending);
+                        self.identifier.confirm(key, app);
+                        applied = true;
+                    }
+                }
+                Confirm::Finished { key, local } => {
+                    if let Some(stream) = self.streams.get_mut(&key) {
+                        stream.local = Some(local);
+                    }
+                    reload = true;
+                }
             }
         }
-        if let Some(watcher) = &mut self.file {
-            let loaded = watcher.reload();
+        (applied, reload)
+    }
+
+    fn sync_file(&mut self, now: Qpc, reload: bool) {
+        if !reload && now.ticks() < self.next_file_poll {
+            return;
+        }
+        self.next_file_poll = now.ticks() + self.ticks(FILE_POLL);
+        let Some(file) = &mut self.file else { return };
+        // 保存失败时内容可能没变，仍需按写入前的值判断能否恢复跟随文件。
+        if reload {
+            let loaded = file.reload();
+            self.apply_confirmations(loaded);
+        } else if let Some(loaded) = file.poll() {
             self.apply_confirmations(loaded);
         }
     }
@@ -665,6 +709,7 @@ impl<'a> Worker<'a> {
             let persisted = self.file_confirmations.get(&key);
             if let Some(local) = &stream.local {
                 if self.file_error.is_some()
+                    || matches!(local, LocalConfirmation::Pending)
                     || matches!(local, LocalConfirmation::Unsaved(base) if base.as_ref() == persisted)
                 {
                     continue;

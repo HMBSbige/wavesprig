@@ -125,14 +125,20 @@ fn confirmations_are_shared_through_the_file() {
         };
         drop(held);
         lock(&gui.0.state.inbox).extend([
-            Confirm {
+            Confirm::Apply {
                 key,
                 app: Some(app("a.exe")),
+            },
+            Confirm::Finished {
+                key,
                 local: LocalConfirmation::UntilReadable,
             },
-            Confirm {
+            Confirm::Apply {
                 key,
                 app: wanted.map(app),
+            },
+            Confirm::Finished {
+                key,
                 local: LocalConfirmation::Unsaved(previous),
             },
         ]);
