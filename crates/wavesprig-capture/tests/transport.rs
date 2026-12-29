@@ -8,12 +8,13 @@ use std::f64::consts::TAU;
 use std::sync::Arc;
 
 use wavesprig_capture::{
-    Engine, HubSource, HubState, MixConfig, RawCapture, RawEvent, Selection, Source, StreamState,
+    Engine, HubSource, HubState, MixConfig, RawCapture, RawEvent, Selection, Source, SourceError,
+    StreamState,
 };
 use wavesprig_core::{ChannelMask, ProcessIdentity, Qpc, QpcFrequency, StreamFormat};
 use wavesprig_transport::{
-    BlockInfo, HeapMemory, HubWriter, STREAM_SLOTS, Samples, SharedMemory, StreamWriter,
-    WritableMemory,
+    BLOCKS_PER_STREAM, BlockInfo, HeapMemory, HubWriter, PushError, STREAM_SLOTS, Samples,
+    SharedMemory, StreamWriter, WritableMemory,
 };
 
 /// 只统计打开了计数开关的线程上的分配。
@@ -82,6 +83,248 @@ fn push(writer: &mut StreamWriter, samples: &[f32], frames: u32, qpc: u64) {
     };
     // SAFETY: `samples` 含 `frames * channels` 个采样，调用期间不被写入。
     unsafe { writer.push(Samples::Interleaved(samples.as_ptr()), info) }.unwrap();
+}
+
+#[test]
+fn interrupted_registration_requires_a_unique_live_stream_owner() {
+    let (memory, first) = hub();
+    let format = StreamFormat::new(48_000, 2, ChannelMask::STEREO).unwrap();
+    let start = Qpc::from_ticks(FREQ);
+    let old = first.open_stream(format, start, |_, _| true).unwrap();
+    memory.interrupt_registration();
+    let next = ProcessIdentity {
+        pid: HOST.pid,
+        created: HOST.created + 1,
+    };
+    let second = HubWriter::new(memory.clone(), next, FREQUENCY).unwrap();
+    let new = second.open_stream(format, start, |_, _| true).unwrap();
+    let mut reader = HubSource::new(|| Ok(memory.clone() as Arc<dyn SharedMemory>), |_| true);
+    assert_eq!(reader.check(None), Err(SourceError::NotReady));
+    let mut only_first = source(&memory);
+    assert_eq!(only_first.check(None), Ok(HOST));
+    drop(old);
+    assert_eq!(reader.check(None), Ok(next));
+    assert_eq!(only_first.check(Some(HOST)), Err(SourceError::NotReady));
+    drop(new);
+    assert_eq!(reader.check(Some(next)), Err(SourceError::NotReady));
+}
+
+fn stereo_stream(writer: &HubWriter, now: u64) -> StreamWriter {
+    let format = StreamFormat::new(48_000, 2, ChannelMask::STEREO).unwrap();
+    writer
+        .open_stream(format, Qpc::from_ticks(now), |_, _| true)
+        .unwrap()
+}
+
+fn stereo_engine(source: impl Source) -> Engine<impl Source> {
+    Engine::new(
+        source,
+        FREQUENCY,
+        48_000,
+        MixConfig::default(),
+        Selection::All,
+    )
+}
+
+#[test]
+fn mixing_and_raw_capture_drain_exit_tail_unless_deselected() {
+    use std::collections::BTreeSet;
+
+    for selected in [true, false] {
+        let (memory, writer) = hub();
+        let mut stream = stereo_stream(&writer, FREQ);
+        let alive = Cell::new(true);
+        let source = || HubSource::new(|| Ok(memory.clone()), |_| alive.get());
+        let mut engine = stereo_engine(source());
+        let mut raw = RawCapture::new(source(), FREQUENCY, Selection::All);
+        let mut tail_peak = 0.0_f32;
+        let mut raw_tail = Vec::new();
+        for ms in (0..=560).step_by(10) {
+            let now = FREQ + ms * FREQ / 1000;
+            // 恰逢存活检查；最后一块刚发布，仍在混音延迟预算内。
+            if ms == 500 {
+                push(&mut stream, &[0.5; 960], 480, now);
+                alive.set(false);
+                if !selected {
+                    engine.set_selection(Selection::Streams(BTreeSet::new()));
+                    raw.set_selection(Selection::Streams(BTreeSet::new()));
+                }
+            }
+            raw.poll(Qpc::from_ticks(now), |event| {
+                if let RawEvent::Block { samples, .. } = event {
+                    raw_tail.extend_from_slice(samples);
+                }
+            });
+            if let Some(block) = engine.next_block(Qpc::from_ticks(now)) {
+                for sample in block.planar() {
+                    tail_peak = tail_peak.max(sample.abs());
+                }
+            }
+        }
+        if selected {
+            assert!(tail_peak > 0.1, "final block was lost: {tail_peak}");
+        } else {
+            assert_eq!(tail_peak, 0.0, "deselected stream drained its tail");
+        }
+        assert_eq!(raw_tail, vec![0.5; if selected { 960 } else { 0 }]);
+        assert_eq!(engine.status().host, None);
+        assert_eq!(raw.host(), None);
+    }
+}
+
+#[test]
+fn host_change_keeps_new_stream_separate_from_old_tail() {
+    for reuse_slot in [false, true] {
+        let (memory, first) = hub();
+        let mut old = stereo_stream(&first, FREQ);
+        let old_key = old.key();
+        let source = || HubSource::new(|| Ok(memory.clone()), |_| true);
+        let mut raw = RawCapture::new(source(), FREQUENCY, Selection::All);
+        let mut engine = stereo_engine(source());
+        raw.poll(Qpc::from_ticks(FREQ), |_| {});
+        let _ = engine.next_block(Qpc::from_ticks(FREQ));
+        push(&mut old, &[0.5; 960], 480, FREQ);
+        old.end(Qpc::from_ticks(FREQ));
+        // 只有过了复用宽限期，结束槽才会优先于空槽。
+        let now = FREQ + if reuse_slot { 3 * FREQ } else { FREQ / 100 };
+        let successor = ProcessIdentity {
+            created: HOST.created + 1,
+            ..HOST
+        };
+        let second = HubWriter::new(memory.clone(), successor, FREQUENCY).unwrap();
+        let mut new = stereo_stream(&second, now);
+        let new_key = new.key();
+        assert_eq!(new_key.slot == old_key.slot, reuse_slot);
+        let mut blocks = Vec::new();
+        // 第二块验证新宿主的流没有被旧宿主的结束事件一并关闭。
+        for tick in now..=now + 1 {
+            push(&mut new, &[0.75; 960], 480, tick);
+            raw.poll(Qpc::from_ticks(tick), |event| {
+                if let RawEvent::Block { key, samples, .. } = event {
+                    assert_eq!(samples, &[if key == old_key { 0.5 } else { 0.75 }; 960]);
+                    blocks.push(key);
+                }
+            });
+            let _ = engine.next_block(Qpc::from_ticks(tick));
+        }
+        let expected = if reuse_slot {
+            vec![new_key, new_key]
+        } else {
+            vec![old_key, new_key, new_key]
+        };
+        assert_eq!(blocks, expected);
+        let status = engine.status();
+        assert_eq!(status.host, Some(successor));
+        let new_stream = status.streams.iter().find(|s| s.key == new_key).unwrap();
+        assert_eq!(new_stream.state, StreamState::Receiving);
+    }
+}
+
+#[test]
+fn an_interrupted_host_check_does_not_replay_or_skip_the_surviving_stream() {
+    let (memory, writer) = hub();
+    let mut first = stereo_stream(&writer, FREQ);
+    let source = HubSource::new(|| Ok(memory.clone() as Arc<dyn SharedMemory>), |_| true);
+    let mut raw = RawCapture::new(source, FREQUENCY, Selection::All);
+    let mut opened = Vec::new();
+    let mut blocks = Vec::new();
+    let mut poll = |at| {
+        raw.poll(Qpc::from_ticks(at), |event| match event {
+            RawEvent::Started { key, .. } => opened.push(key),
+            RawEvent::Block { key, header, .. } => blocks.push((key, header.frame_position)),
+            _ => {}
+        });
+    };
+    poll(FREQ);
+    push(&mut first, &[0.25; 2], 1, FREQ);
+    poll(FREQ + 1);
+    memory.interrupt_registration();
+    let other = ProcessIdentity {
+        created: HOST.created + 1,
+        ..HOST
+    };
+    let second = HubWriter::new(memory.clone(), other, FREQUENCY).unwrap();
+    let competing = stereo_stream(&second, 2 * FREQ);
+    poll(2 * FREQ);
+    push(&mut first, &[0.5; 2], 1, 3 * FREQ);
+    drop(competing);
+    poll(4 * FREQ);
+
+    // 没有活动流时会释放映射；在旧槽宽限期内重连，不能重新交付已结束的流。
+    let key = first.key();
+    first.end(Qpc::from_ticks(4 * FREQ));
+    poll(4 * FREQ + FREQ / 10);
+    let mut next = stereo_stream(&writer, 4 * FREQ + FREQ / 5);
+    assert_ne!(next.key().slot, key.slot);
+    push(&mut next, &[0.75; 2], 1, 4 * FREQ + FREQ / 5);
+    poll(4 * FREQ + FREQ / 4);
+    assert_eq!(opened, [key, next.key()]);
+    assert_eq!(blocks, [(key, 0), (key, 1), (next.key(), 0)]);
+}
+
+#[test]
+fn raw_gaps_begin_at_attachment_and_are_not_counted_twice() {
+    let reject = |stream: &mut StreamWriter| {
+        let info = BlockInfo {
+            frames: 480,
+            qpc: Qpc::from_ticks(FREQ),
+            engine_time: None,
+            discontinuity: false,
+        };
+        // SAFETY: 空指针在读取前即被拒绝，非零帧数仍推进流内位置。
+        let rejected = unsafe { stream.push(Samples::Interleaved(std::ptr::null()), info) };
+        assert_eq!(rejected, Err(PushError::InvalidBuffer));
+    };
+    for (history, rejected, overrun) in [
+        (0, false, false),
+        (0, true, false),
+        (4, true, false),
+        (4, false, true),
+    ] {
+        let (memory, writer) = hub();
+        let mut stream = stereo_stream(&writer, FREQ);
+        if history != 0 {
+            push(&mut stream, &[0.25; 8], history, FREQ);
+        }
+        if rejected {
+            reject(&mut stream);
+        }
+        let history = stream.frame_position();
+        let mut raw = RawCapture::new(source(&memory), FREQUENCY, Selection::All);
+        let mut publish = || {
+            if overrun {
+                for _ in 0..BLOCKS_PER_STREAM {
+                    push(&mut stream, &[0.5; 2], 1, FREQ);
+                }
+            } else {
+                reject(&mut stream);
+            }
+            push(&mut stream, &[0.5; 2], 1, FREQ);
+        };
+        let mut gaps = Vec::new();
+        let mut positions = Vec::new();
+        // 首轮紧跟附着，下一轮已有成功交付的帧。两者都只报告附着后的缺口。
+        for round in 0..2 {
+            if round == 1 {
+                publish();
+            }
+            raw.poll(Qpc::from_ticks(FREQ + round), |event| match event {
+                RawEvent::Started { .. } => publish(),
+                RawEvent::Gap {
+                    position, frames, ..
+                } => gaps.push((position, frames)),
+                RawEvent::Block { header, .. } => positions.push(header.frame_position),
+                RawEvent::Ended { .. } => panic!("unexpected end"),
+            });
+        }
+        let lost = if overrun {
+            BLOCKS_PER_STREAM as u64
+        } else {
+            480
+        };
+        assert_eq!(gaps, [(history, lost), (history + lost + 1, lost)]);
+        assert_eq!(positions, [history + lost, history + 2 * lost + 1]);
+    }
 }
 
 #[test]

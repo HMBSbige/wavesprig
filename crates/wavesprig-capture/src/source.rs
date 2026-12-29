@@ -37,15 +37,11 @@ impl std::error::Error for SourceError {}
 pub trait Source {
     type Stream: StreamSource;
 
-    fn open(&mut self) -> Result<(), SourceError>;
-
-    fn close(&mut self);
-
     /// 每周期读取，不能做系统调用。登记信息正在改写时可返回 `None`。
     fn host(&self) -> Option<ProcessIdentity>;
 
-    /// 含宿主存活检查，失败时引擎关闭并重开 Hub。
-    fn check(&mut self) -> Result<Option<ProcessIdentity>, SourceError>;
+    /// 按需打开 Hub 并复核宿主身份和存活状态；失败时释放映射，下次重新打开。
+    fn check(&mut self, current: Option<ProcessIdentity>) -> Result<ProcessIdentity, SourceError>;
 
     fn stream(&self, slot: usize) -> Option<StreamInfo>;
 
@@ -57,6 +53,9 @@ pub trait StreamSource {
     fn read(&mut self, out: &mut [f32]) -> Read;
 
     fn max_block_samples(&self) -> usize;
+
+    /// 下一块预期的流内帧位置。附着时已有锚点；读取块或套圈重同步后随游标推进。
+    fn next_frame(&self) -> u64;
 }
 
 #[expect(
@@ -102,30 +101,21 @@ where
 {
     type Stream = StreamReader;
 
-    fn open(&mut self) -> Result<(), SourceError> {
-        let memory = (self.open)()?;
-        let reader = HubReader::new(memory).map_err(|e| match e {
-            LayoutError::NotReady => SourceError::NotReady,
-            other => SourceError::Failed(other.to_string()),
-        })?;
-        self.reader = Some(reader);
-        Ok(())
-    }
-
-    fn close(&mut self) {
-        self.reader = None;
-    }
-
     fn host(&self) -> Option<ProcessIdentity> {
         self.reader.as_ref()?.host()
     }
 
-    fn check(&mut self) -> Result<Option<ProcessIdentity>, SourceError> {
-        let reader = self.reader.as_ref().ok_or(SourceError::Missing)?;
-        match reader.host() {
-            Some(host) if !(self.alive)(host) => Err(SourceError::HostExited),
-            host => Ok(host),
-        }
+    fn check(&mut self, current: Option<ProcessIdentity>) -> Result<ProcessIdentity, SourceError> {
+        let reader = match self.reader.take() {
+            Some(reader) => reader,
+            None => HubReader::new((self.open)()?).map_err(|e| match e {
+                LayoutError::NotReady => SourceError::NotReady,
+                other => SourceError::Failed(other.to_string()),
+            })?,
+        };
+        let host = resolve_host(&reader, current, &mut self.alive)?;
+        self.reader = Some(reader);
+        Ok(host)
     }
 
     fn stream(&self, slot: usize) -> Option<StreamInfo> {
@@ -137,6 +127,37 @@ where
     }
 }
 
+/// 首次连接和端点诊断只认同一个存活宿主，身份包含进程创建时间。
+pub fn resolve_host(
+    reader: &HubReader,
+    current: Option<ProcessIdentity>,
+    mut alive: impl FnMut(ProcessIdentity) -> bool,
+) -> Result<ProcessIdentity, SourceError> {
+    if let Some(host) = reader.host() {
+        return alive(host).then_some(host).ok_or(SourceError::HostExited);
+    }
+
+    // 登记写入可能被中断。已附着的宿主仍存活且有活动流时保留读者游标，
+    // 避免因另一个宿主短暂出现而重播旧块；否则只接收唯一存活的所有者。
+    if let Some(host) = current
+        && reader.streams().any(|s| !s.ended && s.key.owner == host)
+        && alive(host)
+    {
+        return Ok(host);
+    }
+    let mut host = None;
+    for stream in reader.streams().filter(|s| !s.ended) {
+        let owner = stream.key.owner;
+        if host != Some(owner) && alive(owner) {
+            if host.is_some() {
+                return Err(SourceError::NotReady);
+            }
+            host = Some(owner);
+        }
+    }
+    host.ok_or(SourceError::NotReady)
+}
+
 impl StreamSource for StreamReader {
     fn read(&mut self, out: &mut [f32]) -> Read {
         StreamReader::read(self, out)
@@ -144,5 +165,9 @@ impl StreamSource for StreamReader {
 
     fn max_block_samples(&self) -> usize {
         StreamReader::max_block_samples(self)
+    }
+
+    fn next_frame(&self) -> u64 {
+        StreamReader::next_frame(self)
     }
 }

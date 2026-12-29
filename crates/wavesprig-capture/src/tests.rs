@@ -2,13 +2,16 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, VecDeque};
 use std::f64::consts::TAU;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use wavesprig_core::{
     ChannelMask, OutputLayout, ProcessIdentity, Qpc, QpcFrequency, StreamFormat, StreamKey,
 };
-use wavesprig_transport::STREAM_SLOTS;
+use wavesprig_dsp::{ChannelMatrix, SincKernel};
+use wavesprig_transport::{BLOCKS_PER_STREAM, STREAM_SLOTS};
 
+use crate::stream::{Stream, Timeline};
 use crate::*;
 
 const FREQ: u64 = 10_000_000;
@@ -21,11 +24,10 @@ const MS: f64 = FREQ as f64 / 1000.0;
 const US: f64 = FREQ as f64 / 1e6;
 const T0: f64 = 10.0 * FREQ as f64;
 
-#[derive(Default)]
 struct Hub {
     available: bool,
     incompatible: bool,
-    host: Option<ProcessIdentity>,
+    host: ProcessIdentity,
     host_alive: bool,
     slots: Vec<Option<Slot>>,
     opens: u64,
@@ -36,10 +38,12 @@ impl Hub {
     fn live() -> Self {
         Self {
             available: true,
-            host: Some(HOST),
+            host: HOST,
             host_alive: true,
             slots: (0..STREAM_SLOTS).map(|_| None).collect(),
-            ..Self::default()
+            incompatible: false,
+            opens: 0,
+            attached: Vec::new(),
         }
     }
 }
@@ -88,35 +92,27 @@ struct FakeReader {
     slot: usize,
     generation: u32,
     channels: usize,
+    next_frame: u64,
 }
 
 impl Source for FakeSource {
     type Stream = FakeReader;
 
-    fn open(&mut self) -> Result<(), SourceError> {
+    fn host(&self) -> Option<ProcessIdentity> {
+        let hub = self.0.borrow();
+        hub.available.then_some(hub.host)
+    }
+
+    fn check(&mut self, current: Option<ProcessIdentity>) -> Result<ProcessIdentity, SourceError> {
         let mut hub = self.0.borrow_mut();
-        hub.opens += 1;
+        if current.is_none() {
+            hub.opens += 1;
+        }
         if !hub.available {
             Err(SourceError::Missing)
         } else if hub.incompatible {
             Err(SourceError::Failed("incompatible layout".into()))
-        } else {
-            Ok(())
-        }
-    }
-
-    fn close(&mut self) {}
-
-    fn host(&self) -> Option<ProcessIdentity> {
-        let hub = self.0.borrow();
-        hub.host.filter(|_| hub.available)
-    }
-
-    fn check(&mut self) -> Result<Option<ProcessIdentity>, SourceError> {
-        let hub = self.0.borrow();
-        if !hub.available {
-            Err(SourceError::Missing)
-        } else if hub.host.is_some() && !hub.host_alive {
+        } else if !hub.host_alive {
             Err(SourceError::HostExited)
         } else {
             Ok(hub.host)
@@ -138,6 +134,16 @@ impl Source for FakeSource {
         if slot.info.key.generation != info.key.generation {
             return None;
         }
+        let mut blocks = slot.queue.iter().filter_map(|item| match item {
+            Item::Block(header, _) => Some(header),
+            Item::Overrun(_) => None,
+        });
+        let next_frame = match start {
+            Start::Latest => blocks
+                .next_back()
+                .map_or(0, |h| h.frame_position.wrapping_add(u64::from(h.frames))),
+            Start::Earliest => blocks.next().map_or(0, |h| h.frame_position),
+        };
         if start == Start::Latest {
             slot.queue.clear();
         }
@@ -147,6 +153,7 @@ impl Source for FakeSource {
             slot: info.key.slot,
             generation: info.key.generation,
             channels: info.format.channels(),
+            next_frame,
         })
     }
 }
@@ -164,9 +171,13 @@ impl StreamSource for FakeReader {
         match slot.queue.pop_front() {
             Some(Item::Block(header, data)) => {
                 out[..data.len()].copy_from_slice(&data);
+                self.next_frame = header.frame_position.wrapping_add(u64::from(header.frames));
                 Read::Block(header)
             }
-            Some(Item::Overrun(lost_frames)) => Read::Overrun { lost_frames },
+            Some(Item::Overrun(lost_frames)) => {
+                self.next_frame = self.next_frame.wrapping_add(lost_frames);
+                Read::Overrun { lost_frames }
+            }
             None if slot.info.ended => Read::Ended,
             None => Read::Pending,
         }
@@ -174,6 +185,10 @@ impl StreamSource for FakeReader {
 
     fn max_block_samples(&self) -> usize {
         8192 * self.channels
+    }
+
+    fn next_frame(&self) -> u64 {
+        self.next_frame
     }
 }
 
@@ -565,6 +580,115 @@ fn max_step(samples: &[f32]) -> f32 {
         .fold(0.0, f32::max)
 }
 
+fn ingest_mono(stream: &mut Stream<()>, pos: u64, samples: &[f32]) {
+    stream.ingest(
+        &BlockHeader {
+            frame_position: pos,
+            frames: samples.len() as u32,
+            qpc: Qpc::from_ticks(pos),
+            engine_time: None,
+            silent: false,
+            discontinuity: false,
+        },
+        samples,
+        pos as f64,
+    );
+}
+
+fn buffered_mono_stream(frames: usize, sample: f32) -> Stream<()> {
+    let format = StreamFormat::new(48_000, 1, ChannelMask::MONO).unwrap();
+    let matrix = ChannelMatrix::new(
+        format,
+        OutputLayout::Stereo,
+        &MixGains {
+            center: 1.0,
+            ..MixGains::default()
+        },
+    );
+    let mut stream = Stream::new(
+        Slot::new(0, 1, Qpc::from_ticks(0), format).info,
+        (),
+        Timeline {
+            rate: 48_000,
+            block: 480,
+            ticks: 48_000.0,
+            ticks_per_frame: 1.0,
+            origin: 0.0,
+        },
+        Arc::new(SincKernel::new(48_000, 48_000)),
+        matrix,
+        Duration::from_millis(50),
+        0.0,
+    );
+    for (block, samples) in vec![sample; frames].chunks(480).enumerate() {
+        ingest_mono(&mut stream, (block * 480) as u64, samples);
+    }
+    stream
+}
+
+#[test]
+fn overflowing_hole_history_never_replays_old_ring_samples() {
+    // 先用非零数据绕环，缺口对应的槽位仍含旧采样；渲染前积累超过洞表上限的缺口。
+    let mut stream = buffered_mono_stream(48_000, 1.0);
+    for gap in 0..17 {
+        ingest_mono(&mut stream, 48_000 + gap * 960 + 480, &[0.25; 480]);
+    }
+    assert_eq!(stream.counters.gaps, 17);
+    assert_eq!(stream.counters.lost_frames, 17 * 480);
+
+    for gap in 0..17 {
+        assert!(!stream.render(48_000 + gap * 960));
+        assert!(stream.out.iter().all(|&x| x == 0.0), "gap {gap}");
+        stream.render(48_000 + gap * 960 + 480);
+        // 最早两洞之间允许保守静音，其余有效区间必须仍输出新采样。
+        if gap > 0 {
+            assert_eq!(stream.out[240], 0.25, "gap {gap}");
+            assert_eq!(stream.out[480 + 240], 0.25, "gap {gap}");
+        }
+    }
+}
+
+#[test]
+fn retargeting_matrix_uses_the_current_interpolated_coefficients() {
+    let mut stream = buffered_mono_stream(4800, 0.5);
+    let format = stream.info.format;
+    let matrix = |center| {
+        ChannelMatrix::new(
+            format,
+            OutputLayout::Stereo,
+            &MixGains {
+                center,
+                ..MixGains::default()
+            },
+        )
+    };
+    let ramp = Duration::from_millis(20);
+    stream.render(0);
+    assert_eq!(stream.out[479], 0.5);
+
+    stream.set_matrix(matrix(0.0), ramp);
+    stream.render(480);
+    assert!((stream.out[479] - (0.5 - 0.5 * 479.0 / 960.0)).abs() < 1e-6);
+
+    // 960 帧渐变走到一半，连续改目标但尚未渲染，也不能推进实际系数。
+    for center in [1.0, 0.25, 1.0] {
+        stream.set_matrix(matrix(center), ramp);
+    }
+    stream.render(960);
+    for channel in stream.out.as_chunks::<480>().0 {
+        for (j, &sample) in channel.iter().enumerate() {
+            let expected = 0.25 + 0.25 * j as f32 / 960.0;
+            assert!(
+                (sample - expected).abs() < 1e-6,
+                "frame {j}: {sample} vs {expected}"
+            );
+        }
+    }
+    stream.render(1440);
+    stream.render(1920);
+    assert_eq!(&*stream.out, &[0.5; 960]);
+}
+
 #[test]
 fn drift_of_200_ppm_for_one_hour_does_not_accumulate_and_buffer_stays_bounded() {
     const BURST: f64 = 300.0;
@@ -758,6 +882,26 @@ fn open_stream_without_blocks_is_idle() {
 }
 
 #[test]
+fn continuous_overruns_cannot_starve_the_mixer() {
+    let mut sim = Sim::new(MixConfig::default());
+    sim.add(stereo_tone(0, 0., 440., 0.1));
+    let now = Qpc::from_ticks(sim.now);
+    let _ = sim.engine.next_block(now);
+    let reads = {
+        let mut hub = sim.hub.borrow_mut();
+        let slot = hub.slots[0].as_mut().unwrap();
+        slot.queue
+            .extend((0..=BLOCKS_PER_STREAM).map(|_| Item::Overrun(1)));
+        slot.reads
+    };
+    let _ = sim.engine.next_block(now);
+    let hub = sim.hub.borrow();
+    let slot = hub.slots[0].as_ref().unwrap();
+    assert_eq!(slot.reads - reads, BLOCKS_PER_STREAM as u64);
+    assert_eq!(slot.queue.len(), 1);
+}
+
+#[test]
 fn overrun_gap_has_exact_length_and_keeps_alignment() {
     let mut device = stereo_tone(0, 0.0, 1000.0, 0.5);
     device.overrun_at = Some((48_000 * 2, 4800));
@@ -837,7 +981,7 @@ fn hub_loss_and_host_restart_are_recovered() {
     {
         let mut hub = sim.hub.borrow_mut();
         hub.available = true;
-        hub.host = Some(RESTARTED);
+        hub.host = RESTARTED;
     }
     let mut device = stereo_tone(1, 0.0, 1000.0, 0.5);
     device.origin = T0 + 2.2 * FREQ as f64;
@@ -881,7 +1025,7 @@ fn first_sound(slot: usize, origin: f64) -> Device {
 
 fn with_hub_present(device: Device, host: ProcessIdentity, until: f64) -> Recording {
     let mut sim = Sim::new(MixConfig::default());
-    sim.hub.borrow_mut().host = Some(host);
+    sim.hub.borrow_mut().host = host;
     sim.add_owned(device, host);
     let mut rec = Recording::default();
     sim.record(until, &mut rec);
@@ -1021,7 +1165,7 @@ fn new_host_after_exit_keeps_the_head() {
         }
         {
             let mut hub = sim.hub.borrow_mut();
-            hub.host = Some(RESTARTED);
+            hub.host = RESTARTED;
             hub.host_alive = true;
         }
         let origin = sim.now as f64 + 0.1 * MS;
@@ -1159,24 +1303,28 @@ fn layout_change_keeps_timeline_and_audio() {
     );
     let mut rec = Recording::default();
     sim.record(1.0, &mut rec);
-    sim.engine.set_mix(MixConfig {
-        layout: OutputLayout::Surround71,
-        ..Default::default()
-    });
     let mut frame = rec.first_frame + rec.channels[0].len() as i64;
-    let mut blocks = 0;
-    sim.run(2.0, Duration::from_millis(5), |b| {
-        assert_eq!(b.layout, OutputLayout::Surround71);
-        assert_eq!(b.frame, frame);
-        frame += b.frames as i64;
-        blocks += 1;
-        if blocks > 50 {
-            let centre = b.channel(2);
-            assert!(centre.iter().any(|x| x.abs() > 0.4));
-            assert!(b.channel(0).iter().all(|&x| x == 0.0));
-        }
-    });
-    assert_eq!(blocks, 100);
+    for (layout, end) in [(OutputLayout::Surround71, 2.0), (OutputLayout::Stereo, 3.0)] {
+        sim.engine.set_mix(MixConfig {
+            layout,
+            ..Default::default()
+        });
+        let mut blocks = 0;
+        sim.run(end, Duration::from_millis(5), |b| {
+            assert_eq!(b.layout, layout);
+            assert_eq!(b.frame, frame);
+            frame += b.frames as i64;
+            blocks += 1;
+            if blocks == 1 {
+                // 48 kHz 下前瞻延迟 72 帧；切换后的首毫秒仍应包含先前的声音。
+                assert!(b.channel(0)[..48].iter().any(|x| x.abs() > 0.2));
+            } else if blocks > 50 && layout == OutputLayout::Surround71 {
+                assert!(b.channel(2).iter().any(|x| x.abs() > 0.4));
+                assert!(b.channel(0).iter().all(|&x| x == 0.0));
+            }
+        });
+        assert_eq!(blocks, 100);
+    }
 }
 
 #[test]
@@ -1247,9 +1395,12 @@ fn raw_capture_is_bit_exact_and_reports_gaps() {
     {
         let mut hub = hub.borrow_mut();
         let queue = &mut hub.slots[4].as_mut().unwrap().queue;
-        queue.push_back(Item::Block(header(0), odd.to_vec()));
+        // 首块前连续两次套圈应合并为同一缺口，首块后也不能重复计数。
+        queue.push_back(Item::Overrun(4));
+        queue.push_back(Item::Overrun(6));
+        queue.push_back(Item::Block(header(10), odd.to_vec()));
         queue.push_back(Item::Overrun(10));
-        queue.push_back(Item::Block(header(11), odd.to_vec()));
+        queue.push_back(Item::Block(header(21), odd.to_vec()));
         hub.slots[4].as_mut().unwrap().info.ended = true;
     }
     let bits = odd.map(f32::to_bits);
@@ -1257,28 +1408,28 @@ fn raw_capture_is_bit_exact_and_reports_gaps() {
     raw.poll(Qpc::from_ticks(2), |e| {
         match (events, e) {
             (
-                0 | 2,
+                1 | 3,
                 RawEvent::Block {
                     header, samples, ..
                 },
             ) => {
-                assert_eq!(header.frame_position, if events == 0 { 0 } else { 11 });
+                assert_eq!(header.frame_position, if events == 1 { 10 } else { 21 });
                 assert!(samples.iter().map(|x| x.to_bits()).eq(bits));
             }
             (
-                1,
+                0 | 2,
                 RawEvent::Gap {
-                    position: 1,
+                    position,
                     frames: 10,
                     ..
                 },
-            ) => {}
-            (3, RawEvent::Ended { key }) => assert_eq!(key.slot, 4),
+            ) => assert_eq!(position, if events == 0 { 0 } else { 11 }),
+            (4, RawEvent::Ended { key }) => assert_eq!(key.slot, 4),
             (_, event) => panic!("unexpected event {event:?}"),
         }
         events += 1;
     });
-    assert_eq!(events, 4);
+    assert_eq!(events, 5);
 }
 
 fn key_of(sim: &Sim, slot: usize) -> StreamKey {
@@ -1446,7 +1597,7 @@ fn reused_pid_does_not_keep_previous_hosts_streams() {
         created: HOST.created + 1,
         ..HOST
     };
-    sim.hub.borrow_mut().host = Some(successor);
+    sim.hub.borrow_mut().host = successor;
     sim.add_owned(first_sound(1, sim.now as f64 + MS), successor);
     sim.engine.set_selection(Selection::All);
     sim.run(0.5, Duration::from_millis(5), |_| {});
@@ -1467,13 +1618,32 @@ fn reused_pid_does_not_keep_previous_hosts_streams() {
 
 #[test]
 fn skipping_over_a_silent_discontinuity_switches_at_the_block_boundary() {
-    let mut sim = Sim::new(MixConfig::default());
-    let mut device = Device::new(0, 48_000, 2, ChannelMask::STEREO, 0.0);
-    device.discontinuity_at = Some(24_000);
-    sim.add(device);
-    sim.run(0.3, Duration::from_millis(5), |_| {});
-    sim.run(1.3, Duration::from_secs(1), |b| {
-        assert!(b.planar().iter().all(|&v| v == 0.0));
-    });
-    assert_eq!(status_of(&sim).counters.reanchors, 1);
+    for limiter in [false, true] {
+        let mut sim = Sim::new(MixConfig {
+            limiter,
+            ..MixConfig::default()
+        });
+        let mut device =
+            Device::new(0, 48_000, 2, ChannelMask::STEREO, 0.0).with_signal(|pos, data| {
+                if pos >= 24_000 {
+                    return false;
+                }
+                data.fill(0.5);
+                true
+            });
+        device.discontinuity_at = Some(24_000);
+        sim.add(device);
+        let mut last_audible = false;
+        sim.run(0.3, Duration::from_millis(5), |b| {
+            last_audible = b.planar().iter().all(|&v| v > 0.0);
+        });
+        assert!(last_audible);
+        let mut recovered = false;
+        sim.run(1.3, Duration::from_secs(1), |b| {
+            assert!(b.planar().iter().all(|&v| v == 0.0));
+            recovered = true;
+        });
+        assert!(recovered);
+        assert_eq!(status_of(&sim).counters.reanchors, 1);
+    }
 }

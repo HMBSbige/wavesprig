@@ -49,33 +49,14 @@ pub enum HubState {
     },
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum LinkEvent {
-    Lost,
-    HostChanged(ProcessIdentity),
-}
-
-impl LinkEvent {
-    pub(crate) fn ends(self, key: StreamKey) -> bool {
-        match self {
-            Self::Lost => true,
-            Self::HostChanged(host) => key.owner != host,
-        }
-    }
-}
-
 pub(crate) struct HubLink<S> {
     pub source: S,
-    pub host: Option<ProcessIdentity>,
-    error: Option<SourceError>,
+    connection: Result<ProcessIdentity, SourceError>,
     wait_interval: u64,
     check_interval: u64,
-    next_attempt: u64,
     next_check: u64,
-    // 等待期间可能有短音已经结束，需从头读；首次就能打开则跳过旧数据。
-    waited: bool,
-    // 仅首次枚举已有流时使用。
-    fresh: Option<Start>,
+    // 首次打开跳过历史；等待期间或后续新出现的短音应从头读。
+    start: Start,
     // 已结束的流在槽复用前仍可枚举，须避免重复附着。
     seen: [Option<(StreamKey, Mark)>; STREAM_SLOTS],
 }
@@ -83,14 +64,14 @@ pub(crate) struct HubLink<S> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mark {
     Attached,
-    /// 打开 Hub 前就已结束的旧残留，永不附着。
-    Residue,
+    /// 旧宿主的流或附着前已结束的残留。同一键再次出现时不能重播历史。
+    Detached,
     Skipped,
 }
 
 pub(crate) struct Scan {
     slots: std::ops::Range<usize>,
-    fresh: Option<Start>,
+    start: Start,
 }
 
 impl<S: Source> HubLink<S> {
@@ -98,93 +79,70 @@ impl<S: Source> HubLink<S> {
         let ticks = |d: Duration| Qpc::from_duration(d, frequency).ticks();
         Self {
             source,
-            host: None,
-            error: Some(SourceError::Missing),
+            connection: Err(SourceError::Missing),
             wait_interval: ticks(WAIT_INTERVAL),
             check_interval: ticks(CHECK_INTERVAL),
-            next_attempt: 0,
             next_check: 0,
-            waited: false,
-            fresh: None,
+            start: Start::Latest,
             seen: [None; STREAM_SLOTS],
         }
     }
 
+    pub(crate) fn host(&self) -> Option<ProcessIdentity> {
+        self.connection.as_ref().ok().copied()
+    }
+
+    pub(crate) fn owns(&self, key: StreamKey) -> bool {
+        self.host() == Some(key.owner)
+    }
+
     pub(crate) fn state(&self, receiving: bool) -> HubState {
-        match &self.error {
-            None if receiving => HubState::Receiving,
-            None => HubState::Idle,
-            Some(e) if e.is_transient() => HubState::WaitingForHub { reason: e.clone() },
-            Some(e) => HubState::Failed { reason: e.clone() },
+        match &self.connection {
+            Ok(_) if receiving => HubState::Receiving,
+            Ok(_) => HubState::Idle,
+            Err(e) if e.is_transient() => HubState::WaitingForHub { reason: e.clone() },
+            Err(e) => HubState::Failed { reason: e.clone() },
         }
     }
 
-    pub(crate) fn maintain(&mut self, now: u64) -> Option<LinkEvent> {
-        if self.error.is_some() {
-            if now < self.next_attempt {
-                return None;
-            }
-            return match self.source.open() {
-                Ok(()) => {
-                    self.error = None;
-                    self.fresh = Some(if self.waited {
-                        Start::Earliest
-                    } else {
-                        Start::Latest
-                    });
-                    self.check(now)
+    pub(crate) fn scan(&mut self, now: u64) -> Scan {
+        let current = self.host();
+        let changed = current.is_some() && self.source.host().is_some_and(|h| Some(h) != current);
+        if changed || now >= self.next_check {
+            self.connection = self.source.check(current);
+            if current.is_some() && self.host() != current {
+                for (_, mark) in self.seen.iter_mut().flatten() {
+                    if *mark == Mark::Attached {
+                        *mark = Mark::Detached;
+                    }
                 }
-                Err(e) => {
-                    self.fail(now, e);
-                    None
+            }
+            let interval = match &self.connection {
+                Ok(_) if self.source.host().is_some() => self.check_interval,
+                // 登记不可读时及时复核流所有者。
+                Ok(_) => self.wait_interval,
+                Err(error) => {
+                    if error.is_transient() {
+                        self.start = Start::Earliest;
+                        self.wait_interval
+                    } else {
+                        self.start = Start::Latest;
+                        self.check_interval
+                    }
                 }
             };
+            self.next_check = now.saturating_add(interval);
         }
-        // 宿主变化时立即检查；平时限制存活检查的系统调用频率。
-        let replaced = self.source.host().is_some_and(|h| Some(h) != self.host);
-        if now < self.next_check && !replaced {
-            return None;
-        }
-        self.check(now)
-    }
-
-    fn check(&mut self, now: u64) -> Option<LinkEvent> {
-        self.next_check = now.saturating_add(self.check_interval);
-        match self.source.check() {
-            Ok(host) if host == self.host => None,
-            Ok(host) => {
-                self.host = host;
-                host.map(LinkEvent::HostChanged)
-            }
-            Err(e) => {
-                self.source.close();
-                self.seen = [None; STREAM_SLOTS];
-                self.host = None;
-                self.fail(now, e);
-                Some(LinkEvent::Lost)
-            }
-        }
-    }
-
-    fn fail(&mut self, now: u64, error: SourceError) {
-        self.waited = error.is_transient();
-        let interval = if self.waited {
-            self.wait_interval
+        let start = self.start;
+        let slots = if self.connection.is_ok() {
+            self.start = Start::Earliest;
+            STREAM_SLOTS
         } else {
-            self.check_interval
+            0
         };
-        self.next_attempt = now.saturating_add(interval);
-        self.error = Some(error);
-    }
-
-    pub(crate) fn scan(&mut self) -> Scan {
         Scan {
-            slots: 0..if self.error.is_none() {
-                STREAM_SLOTS
-            } else {
-                0
-            },
-            fresh: self.fresh.take(),
+            slots: 0..slots,
+            start,
         }
     }
 
@@ -200,7 +158,7 @@ impl<S: Source> HubLink<S> {
                 continue;
             };
             let key = info.key;
-            if self.host.is_some_and(|h| h != key.owner) {
+            if !self.owns(key) {
                 continue;
             }
             #[expect(
@@ -209,21 +167,17 @@ impl<S: Source> HubLink<S> {
             )]
             let seen = &mut self.seen[slot];
             let start = match seen.filter(|(k, _)| *k == key) {
-                Some((_, Mark::Attached | Mark::Residue)) => None,
-                Some((_, Mark::Skipped)) => revive(&info).filter(|_| selection.contains(&key)),
-                None if scan.fresh == Some(Start::Latest) && info.ended => {
-                    *seen = Some((key, Mark::Residue));
-                    None
-                }
-                None if !selection.contains(&key) => {
-                    *seen = Some((key, Mark::Skipped));
-                    None
-                }
-                None => Some(scan.fresh.unwrap_or(Start::Earliest)),
+                Some((_, Mark::Attached)) => continue,
+                Some((_, Mark::Skipped)) => revive(&info),
+                Some((_, Mark::Detached)) => Some(Start::Latest),
+                None => Some(scan.start),
             };
-            if let Some(start) = start
-                && let Some(stream) = self.source.attach(&info, start)
-            {
+            let Some(start) = start else { continue };
+            if start == Start::Latest && info.ended {
+                *seen = Some((key, Mark::Detached));
+            } else if !selection.contains(&key) {
+                *seen = Some((key, Mark::Skipped));
+            } else if let Some(stream) = self.source.attach(&info, start) {
                 *seen = Some((key, Mark::Attached));
                 return Some((info, stream));
             }
@@ -243,9 +197,7 @@ impl<S: Source> HubLink<S> {
         self.seen
             .iter()
             .flatten()
-            .filter(|(key, mark)| {
-                *mark == Mark::Skipped && self.host.is_none_or(|host| host == key.owner)
-            })
+            .filter(|(key, mark)| *mark == Mark::Skipped && self.owns(*key))
             .filter_map(|(key, _)| self.source.stream(key.slot).filter(|i| i.key == *key))
             .filter(|info| !info.ended && receiving(info.last_block, now, frequency))
             .count()

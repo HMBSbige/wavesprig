@@ -221,7 +221,13 @@ impl<R> Stream<R> {
                 _ => self.data_end.unwrap_or(0),
             };
             let len = (ramp.as_secs_f64() * self.nominal_hz).ceil().max(1.0) as u64;
-            let from = std::mem::replace(&mut self.matrix, matrix);
+            let mut from = std::mem::replace(&mut self.matrix, matrix);
+            if let Some(previous) = self.ramp.take()
+                && start < previous.start + previous.len
+            {
+                let progress = start.saturating_sub(previous.start) as f32 / previous.len as f32;
+                from.interpolate_from(&previous.from, progress);
+            }
             self.ramp = Some(MatrixRamp { from, start, len });
         } else {
             self.matrix = matrix;
@@ -303,7 +309,12 @@ impl<R> Stream<R> {
                 self.counters.gaps += 1;
                 self.counters.lost_frames += pos - end;
                 if self.holes.len() == MAX_HOLES {
-                    self.holes.pop_front();
+                    // 合并最早的两个洞，宁可将间隔静音，也不能把旧环数据当成有效采样。
+                    if let Some((start, _)) = self.holes.pop_front()
+                        && let Some(first) = self.holes.front_mut()
+                    {
+                        first.0 = start;
+                    }
                 }
                 self.holes.push_back((end, pos));
             }

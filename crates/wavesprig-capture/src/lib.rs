@@ -14,7 +14,7 @@ pub use hub::{HubState, RECEIVING_WINDOW, Selection, receiving};
 pub use raw::{RawCapture, RawEvent};
 pub use source::{
     BlockHeader, FailureCode, HubDiagnostics, HubSource, Read, Source, SourceError, Start,
-    StreamInfo, StreamSource,
+    StreamInfo, StreamSource, resolve_host,
 };
 pub use stream::{StreamCounters, StreamState};
 pub use wav::{WAV_HEADER_LEN, WavWriter};

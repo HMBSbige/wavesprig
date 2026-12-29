@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use wavesprig_core::{OutputLayout, ProcessIdentity, Qpc, QpcFrequency, StreamFormat, StreamKey};
 use wavesprig_dsp::{ChannelMatrix, Limiter, MixGains, SincKernel, SmoothedGain, db_to_gain};
-use wavesprig_transport::STREAM_SLOTS;
+use wavesprig_transport::{BLOCKS_PER_STREAM, STREAM_SLOTS};
 
 use crate::hub::{HubLink, HubState, Selection};
 use crate::source::{Read, Source, Start, StreamInfo, StreamSource, block_samples};
@@ -190,7 +190,8 @@ impl<S: Source> Engine<S> {
         if layout_changed {
             let channels = mix.layout.channels();
             self.bus = vec![0.0; channels * block].into_boxed_slice();
-            self.limiter = Limiter::new(channels, self.timeline.rate, mix.ceiling);
+            self.limiter
+                .set_layout(self.mix.layout, mix.layout, &mix.gains);
         }
         if mix.latency > self.mix.latency {
             self.streams.iter_mut().for_each(|s| s.reserve(mix.latency));
@@ -234,19 +235,12 @@ impl<S: Source> Engine<S> {
             for s in &mut self.streams {
                 s.skip(frames as usize);
             }
+            self.limiter.clear_delay();
         }
         Some(self.render(epoch))
     }
 
     fn pump(&mut self, now: u64, epoch: u64) {
-        if let Some(event) = self.link.maintain(now) {
-            for stream in &mut self.streams {
-                if event.ends(stream.info.key) {
-                    stream.end();
-                }
-            }
-        }
-
         // 预算内从头读，超出预算的旧数据已赶不上时间线。
         let budget = Qpc::from_duration(self.mix.latency, self.frequency).ticks();
         let revive = |info: &StreamInfo| {
@@ -256,13 +250,17 @@ impl<S: Source> Engine<S> {
                 (!info.ended).then_some(Start::Latest)
             }
         };
-        let mut scan = self.link.scan();
+        let mut scan = self.link.scan(now);
         while let Some((info, reader)) = self.link.next_stream(&mut scan, &self.selection, revive) {
             self.add_stream(info, reader);
         }
 
+        // 写者可能一直推进或套圈；每流只追一环，给渲染和停止检查留出机会。
         for s in &mut self.streams {
-            while let Some(reader) = s.reader.as_mut() {
+            for _ in 0..BLOCKS_PER_STREAM {
+                let Some(reader) = s.reader.as_mut() else {
+                    break;
+                };
                 match reader.read(&mut self.read_buf) {
                     Read::Block(header) => {
                         let samples = block_samples(&self.read_buf, &header, s.info.format);
@@ -274,6 +272,10 @@ impl<S: Source> Engine<S> {
                     Read::BufferTooSmall { required } => self.read_buf.resize(required, 0.0),
                     Read::Ended | Read::Replaced | Read::Corrupted => s.end(),
                 }
+            }
+            // 宿主退出前已发布的尾块仍可读；只用本轮预算，取消选择仍不读取。
+            if s.reader.is_some() && !self.link.owns(s.info.key) {
+                s.end();
             }
         }
     }
@@ -363,7 +365,7 @@ impl<S: Source> Engine<S> {
             hub: self
                 .link
                 .state(streams.iter().any(|s| s.state == StreamState::Receiving)),
-            host: self.link.host,
+            host: self.link.host(),
             streams,
             unselected_receiving: self.link.skipped_receiving(self.now, self.frequency),
             totals,

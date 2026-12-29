@@ -4,7 +4,7 @@ use wavesprig_core::{ProcessIdentity, Qpc, QpcFrequency, StreamFormat, StreamKey
 
 use crate::hub::{HubLink, Selection};
 use crate::source::{BlockHeader, Read, Source, Start, StreamInfo, StreamSource, block_samples};
-use wavesprig_transport::STREAM_SLOTS;
+use wavesprig_transport::{BLOCKS_PER_STREAM, STREAM_SLOTS};
 
 #[derive(Debug)]
 pub enum RawEvent<'a> {
@@ -31,7 +31,8 @@ struct RawStream<R> {
     key: StreamKey,
     format: StreamFormat,
     reader: R,
-    next: Option<u64>,
+    // 交付进度的帧锚点；套圈会推进 reader 游标，但缺口由下一块一次报告。
+    next: u64,
     ended: bool,
 }
 
@@ -53,7 +54,7 @@ impl<S: Source> RawCapture<S> {
     }
 
     pub fn host(&self) -> Option<ProcessIdentity> {
-        self.link.host
+        self.link.host()
     }
 
     /// 移出的流在下一次 [`Self::poll`] 时报告结束。
@@ -67,14 +68,9 @@ impl<S: Source> RawCapture<S> {
         self.selection = selection;
     }
 
+    /// 每条流最多尝试读取一环的块数，持续发布或套圈也不会阻塞下一次轮询。
     pub fn poll(&mut self, now: Qpc, mut sink: impl FnMut(RawEvent<'_>)) {
-        if let Some(event) = self.link.maintain(now.ticks()) {
-            for s in &mut self.streams {
-                s.ended |= event.ends(s.key);
-            }
-        }
-
-        let mut scan = self.link.scan();
+        let mut scan = self.link.scan(now.ticks());
         let revive = |info: &StreamInfo| (!info.ended).then_some(Start::Latest);
         while let Some((info, reader)) = self.link.next_stream(&mut scan, &self.selection, revive) {
             let required = reader.max_block_samples();
@@ -89,25 +85,28 @@ impl<S: Source> RawCapture<S> {
             self.streams.push(RawStream {
                 key,
                 format: info.format,
+                next: reader.next_frame(),
                 reader,
-                next: None,
                 ended: false,
             });
         }
 
         for s in &mut self.streams {
-            while !s.ended {
+            for _ in 0..BLOCKS_PER_STREAM {
+                if s.ended {
+                    break;
+                }
                 match s.reader.read(&mut self.buf) {
                     Read::Block(header) => {
                         let position = header.frame_position;
-                        if let Some(next) = s.next.filter(|&n| position > n) {
+                        if position > s.next {
                             sink(RawEvent::Gap {
                                 key: s.key,
-                                position: next,
-                                frames: position - next,
+                                position: s.next,
+                                frames: position - s.next,
                             });
                         }
-                        s.next = Some(position + u64::from(header.frames));
+                        s.next = position.wrapping_add(u64::from(header.frames));
                         let samples = block_samples(&self.buf, &header, s.format);
                         sink(RawEvent::Block {
                             key: s.key,
@@ -116,12 +115,13 @@ impl<S: Source> RawCapture<S> {
                         });
                     }
                     Read::Pending => break,
-                    // 缺口由下一块的帧位置给出。
                     Read::Overrun { .. } => {}
                     Read::BufferTooSmall { required } => self.buf.resize(required, 0.0),
                     Read::Ended | Read::Replaced | Read::Corrupted => s.ended = true,
                 }
             }
+            // 切换或断开后仍先在预算内读完旧宿主的尾块。
+            s.ended |= !self.link.owns(s.key);
         }
         for s in self.streams.extract_if(.., |s| s.ended) {
             sink(RawEvent::Ended { key: s.key });
