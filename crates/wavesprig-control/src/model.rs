@@ -654,7 +654,7 @@ pub enum UpdateError {
 pub struct Release {
     pub version: Version,
     pub size: u64,
-    pub sha256: String,
+    pub sha256: [u8; 32],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]

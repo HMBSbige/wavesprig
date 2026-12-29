@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::sync::mpsc::{self, Receiver};
 
 use serde_json::{Value, json};
@@ -91,14 +90,10 @@ fn package(name: &str) -> Vec<u8> {
 }
 
 fn release(package: &[u8]) -> Release {
-    let mut sha256 = String::new();
-    for byte in Sha256::digest(package) {
-        write!(sha256, "{byte:02x}").unwrap();
-    }
     Release {
         version: Version([u32::MAX, 0, 0]),
         size: package.len() as u64,
-        sha256,
+        sha256: Sha256::digest(package).into(),
     }
 }
 
@@ -109,7 +104,7 @@ fn latest_json(version: &str) -> Value {
             { "name": "checksums.txt", "digest": null, "size": 1 },
             {
                 "name": format!("WaveSprig-{version}-win-x64.zip"),
-                "digest": "sha256:ab12",
+                "digest": format!("sha256:{}", "aBAb".repeat(16)),
                 "size": 9_000_000,
             },
         ],
@@ -119,9 +114,22 @@ fn latest_json(version: &str) -> Value {
 #[test]
 fn versions_are_three_numbers_compared_numerically() {
     let parse = Version::parse;
-    assert!(parse("0.10.0") > parse("0.9.12"));
-    assert!(parse("1.0.0") > parse("0.99.99"));
-    for invalid in ["", "1.2", "1.2.3.4", "1.2.x", "1.2.3-rc1", "1..3"] {
+    assert_eq!(parse("0.42.4294967295"), Some(Version([0, 42, u32::MAX])));
+    assert!(parse("0.10.0").unwrap() > parse("0.9.12").unwrap());
+    assert!(parse("1.0.0").unwrap() > parse("0.99.99").unwrap());
+    for invalid in [
+        "",
+        "1.2",
+        "1.2.3.4",
+        "1..3",
+        "1.2.x",
+        "1.2.3-rc1",
+        "+1.2.3",
+        "1.02.3",
+        "1.2.4294967296",
+        "1.2.3 ",
+        "１.2.3",
+    ] {
         assert_eq!(parse(invalid), None, "{invalid}");
     }
 }
@@ -136,7 +144,7 @@ fn release_info_requires_the_package_and_its_digest() {
         Release {
             version: Version([1, 2, 3]),
             size: 9_000_000,
-            sha256: "ab12".into(),
+            sha256: [0xab; 32],
         }
     );
     assert_eq!(
@@ -149,15 +157,49 @@ fn release_info_requires_the_package_and_its_digest() {
     );
     for (pointer, value) in [
         ("/tag_name", json!("1.2.3")),
+        ("/tag_name", json!("v1.2")),
         ("/tag_name", json!("v1.2.4")),
         ("/assets", json!([])),
         ("/assets/1/digest", json!(null)),
-        ("/assets/1/digest", json!("sha512:ab12")),
+        (
+            "/assets/1/digest",
+            json!(format!("sha512:{}", "ab".repeat(32))),
+        ),
     ] {
         let mut invalid = valid.clone();
         *invalid.pointer_mut(pointer).unwrap() = value;
         assert!(parse(&invalid).is_err(), "{invalid}");
     }
+    for hex in [
+        "a".repeat(63),
+        "a".repeat(65),
+        "+F".repeat(32),
+        "g".repeat(64),
+        "aéa".repeat(16),
+    ] {
+        let mut invalid = valid.clone();
+        invalid["assets"][1]["digest"] = json!(format!("sha256:{hex}"));
+        assert!(parse(&invalid).is_err(), "{hex:?}");
+    }
+}
+
+#[test]
+fn invalid_release_digest_cannot_start_a_download() {
+    let fixture = Fixture::new();
+    let mut json = latest_json("4294967295.0.0");
+    json["assets"][1]["digest"] = json!("sha256:ab12");
+    let (mut updater, events) = fixture.start(FakeHttp::Body(json.to_string().into_bytes()));
+    updater.check(true);
+    next(&mut updater, &events);
+    assert!(matches!(
+        updater.view.state,
+        UpdateState::CheckFailed { known: None, .. }
+    ));
+    let failed = updater.view.state.clone();
+    updater.install();
+    assert_eq!(updater.view.state, failed);
+    drop(updater);
+    fixture.assert_files("old", None);
 }
 
 #[test]

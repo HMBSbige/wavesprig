@@ -12,7 +12,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
-use sha2::digest::consts::U16;
 use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempPath};
 use wavesprig_deploy::ports::PortError;
@@ -274,8 +273,18 @@ impl Version {
     }
 
     fn parse(text: &str) -> Option<Self> {
-        let parts: Option<Vec<_>> = text.split('.').map(|part| part.parse().ok()).collect();
-        parts?.try_into().ok().map(Self)
+        let mut parts = text.split('.');
+        let mut version = [0; 3];
+        for number in &mut version {
+            let part = parts.next()?;
+            if (part.len() > 1 && part.starts_with('0'))
+                || !part.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            *number = part.parse().ok()?;
+        }
+        parts.next().is_none().then_some(Self(version))
     }
 }
 
@@ -338,11 +347,20 @@ fn parse_release(json: &[u8]) -> Result<Release, PortError> {
         .digest
         .as_deref()
         .and_then(|digest| digest.strip_prefix("sha256:"))
-        .ok_or_else(|| PortError::other(format!("{name} has no SHA-256 digest")))?;
+        .filter(|digest| digest.len() == 64)
+        .and_then(|digest| {
+            let mut bytes = [0; 32];
+            for (byte, [high, low]) in bytes.iter_mut().zip(digest.as_bytes().as_chunks::<2>().0) {
+                *byte =
+                    (char::from(*high).to_digit(16)? * 16 + char::from(*low).to_digit(16)?) as u8;
+            }
+            Some(bytes)
+        })
+        .ok_or_else(|| PortError::other(format!("{name} has no valid SHA-256 digest")))?;
     Ok(Release {
         version,
         size: asset.size,
-        sha256: sha256.to_owned(),
+        sha256,
     })
 }
 
@@ -426,13 +444,7 @@ fn download(
         }
         Ok(())
     })?;
-    let (high, low) = hasher.finalize().split::<U16>();
-    let sha256 = format!(
-        "{:032x}{:032x}",
-        u128::from_be_bytes(high.into()),
-        u128::from_be_bytes(low.into())
-    );
-    if received != release.size || !sha256.eq_ignore_ascii_case(&release.sha256) {
+    if received != release.size || hasher.finalize() != release.sha256 {
         return Err(PortError::other(format!(
             "{url}: size or SHA-256 does not match the release"
         )));
