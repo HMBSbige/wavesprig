@@ -8,7 +8,7 @@ use wavesprig_deploy::helper::Exit;
 use wavesprig_deploy::memory::{Fault, MemorySystem, World};
 use wavesprig_deploy::ports::{AudioProtection, PortError};
 use wavesprig_deploy::{
-    COMPOSITE_SFX, DeployError, FxValue, Outcome, ProtectionBlock, Report, Status,
+    AudioProcess, COMPOSITE_SFX, DeployError, FxValue, Outcome, ProtectionBlock, Report, Status,
 };
 
 fn unprotected() -> MemorySystem {
@@ -122,18 +122,24 @@ fn enabled_endpoints_block_turning_on() {
         }],
     );
 
-    // 被驱动覆盖后仍有部署记录，须先停用。
-    let system = unprotected();
-    enable(&system, SINGLE_SFX);
-    system.external(|w| {
-        w.endpoints.insert(SINGLE_SFX, single_sfx());
-    });
-    assert_refused(
-        &system,
-        &[ProtectionBlock::Deployed {
-            endpoints: vec![SINGLE_SFX],
-        }],
-    );
+    // 被驱动覆盖或效果存储消失后仍有部署记录，须先停用，再确认缓存旧链的进程已退出。
+    for snapshot in [single_sfx(), wavesprig_deploy::FxSnapshot::default()] {
+        let system = unprotected();
+        enable(&system, SINGLE_SFX);
+        system.external(|w| {
+            w.endpoints.insert(SINGLE_SFX, snapshot);
+        });
+        assert_refused(
+            &system,
+            &[ProtectionBlock::Deployed {
+                endpoints: vec![SINGLE_SFX],
+            }],
+        );
+        disable(&system, SINGLE_SFX);
+        assert_refused(&system, &[ProtectionBlock::NotRestarted]);
+        system.restart_audio();
+        assert!(succeeded(&set(&system, true)));
+    }
 }
 
 #[test]
@@ -186,6 +192,182 @@ fn turning_on_waits_for_an_audio_restart_after_removal() {
     disable(&system, SINGLE_SFX);
     system.set_audio_service(Ok(None));
     assert!(blocks(&system).is_empty());
+}
+
+#[test]
+fn read_only_checks_do_not_establish_a_recovered_process_baseline() {
+    let system = unprotected();
+    enable(&system, SINGLE_SFX);
+    system.set_audio_service(Err(PortError::other("process query unavailable")));
+    disable(&system, SINGLE_SFX);
+    assert_eq!(
+        deployment(&system.world()).audio_process_at_removal,
+        Some(AudioProcess::Unknown)
+    );
+
+    system.set_audio_service(Ok(Some(2000)));
+    let before = system.world();
+    assert_eq!(blocks(&system), [ProtectionBlock::NotRestarted]);
+    let scan = deployer(&system).inspect(&deployment(&before), [], &OPEN);
+    assert_eq!(scan.protection_blocks, [ProtectionBlock::NotRestarted]);
+    assert_eq!(system.world(), before, "只读检查不得保存基线");
+
+    let report = set(&system, true);
+    assert_eq!(
+        report.result,
+        Status::Failed {
+            error: DeployError::ProtectionRefused {
+                reasons: vec![ProtectionBlock::NotRestarted]
+            }
+        }
+    );
+    assert!(system.world().protection_disabled);
+    assert_eq!(
+        deployment(&system.world()).audio_process_at_removal,
+        Some(AudioProcess::Pid(2000))
+    );
+    assert_refused(&system, &[ProtectionBlock::NotRestarted]);
+    system.restart_audio();
+    assert!(blocks(&system).is_empty());
+    assert!(succeeded(&set(&system, true)));
+}
+
+#[test]
+fn a_single_explicit_restart_can_clear_an_unknown_removal_baseline() {
+    let system = unprotected();
+    enable(&system, SINGLE_SFX);
+    system.set_audio_service(Err(PortError::other("process query unavailable")));
+    disable(&system, SINGLE_SFX);
+    let deployer = deployer(&system);
+    let before = system.world();
+    assert!(deployer.prepare_audio_restart().is_err());
+    system.set_audio_service(Ok(Some(2000)));
+    system.inject(Some(Fault::FailWrite(0)));
+    assert!(deployer.prepare_audio_restart().is_err());
+    assert_eq!(system.world(), before);
+    assert_eq!(blocks(&system), [ProtectionBlock::NotRestarted]);
+    deployer.prepare_audio_restart().unwrap();
+    assert_eq!(blocks(&system), [ProtectionBlock::NotRestarted]);
+    system.restart_audio();
+    deployer.prepare_audio_restart().unwrap();
+    assert!(blocks(&system).is_empty());
+    assert!(succeeded(&set(&system, true)));
+}
+
+#[test]
+fn uninstall_preserves_the_restart_barrier_without_registered_components() {
+    let probe = unprotected();
+    enable(&probe, SINGLE_SFX);
+    let writes = probe.writes();
+    for unknown in [false, true] {
+        let system = unprotected();
+        if unknown {
+            system.set_audio_service(Err(PortError::other("process query unavailable")));
+        }
+        system.inject(Some(Fault::FailWrite(writes - 1)));
+        assert!(matches!(
+            deployer(&system)
+                .enable(SINGLE_SFX, READER, &OPEN, DLL)
+                .result,
+            Status::Failed {
+                error: DeployError::Store { .. }
+            }
+        ));
+        assert!(
+            !system.world().components.is_empty(),
+            "失败启用已发布的注册须保留"
+        );
+        assert_eq!(
+            deployment(&system.world()).components,
+            system.world().components
+        );
+        // 模拟注册被外部删除，而不是让回滚不安全地注销；已有的重启屏障仍须保留。
+        system.external(|w| w.components.clear());
+        assert_eq!(
+            deployment(&system.world()).audio_process_at_removal,
+            Some(if unknown {
+                AudioProcess::Unknown
+            } else {
+                AudioProcess::Pid(1000)
+            })
+        );
+        system.set_audio_service(Ok(Some(1000)));
+        let before = system.world();
+        assert_eq!(blocks(&system), [ProtectionBlock::NotRestarted]);
+        assert_eq!(system.world(), before);
+
+        if unknown {
+            for fault in [Fault::FailWrite(0), Fault::CrashAfter(0)] {
+                system.inject(Some(fault));
+                assert_eq!(Exit::of(&deployer(&system).uninstall(&system)), Exit::Store);
+                assert_eq!(system.world(), before);
+                system.restart();
+            }
+        }
+        let report = deployer(&system).uninstall(&system);
+        assert_eq!(Exit::of(&report), Exit::RestartRequired);
+        let Status::Succeeded {
+            outcome:
+                Outcome::Uninstalled {
+                    retained: Some(retained),
+                    ..
+                },
+            ..
+        } = report.result
+        else {
+            panic!("{report:?}")
+        };
+        assert!(retained.server_paths.is_empty());
+        assert_eq!(
+            deployment(&system.world()).audio_process_at_removal,
+            Some(AudioProcess::Pid(1000))
+        );
+        assert_refused(&system, &[ProtectionBlock::NotRestarted]);
+
+        system.restart_audio();
+        assert_eq!(
+            Exit::of(&deployer(&system).uninstall(&system)),
+            Exit::Success
+        );
+        assert_eq!(deployment(&system.world()).audio_process_at_removal, None);
+        assert!(succeeded(&set(&system, true)));
+    }
+}
+
+#[test]
+fn a_failed_baseline_save_never_turns_protection_on() {
+    for (fault, process) in [Fault::FailWrite(0), Fault::CrashAfter(0)]
+        .into_iter()
+        .flat_map(|fault| [Some(2000), None].map(|process| (fault, process)))
+    {
+        let system = unprotected();
+        enable(&system, SINGLE_SFX);
+        system.set_audio_service(Err(PortError::other("process query unavailable")));
+        disable(&system, SINGLE_SFX);
+        system.set_audio_service(Ok(process));
+        let before = system.world();
+        system.inject(Some(fault));
+        assert!(matches!(
+            set(&system, true).result,
+            Status::Failed {
+                error: DeployError::Store { .. }
+            }
+        ));
+        assert_eq!(system.world(), before);
+        system.restart();
+        let report = set(&system, true);
+        assert_eq!(
+            deployment(&system.world()).audio_process_at_removal,
+            process.map(AudioProcess::Pid)
+        );
+        if process.is_some() {
+            assert_eq!(Exit::of(&report), Exit::Refused);
+            system.restart_audio();
+            assert!(succeeded(&set(&system, true)));
+        } else {
+            assert!(succeeded(&report));
+        }
+    }
 }
 
 #[test]

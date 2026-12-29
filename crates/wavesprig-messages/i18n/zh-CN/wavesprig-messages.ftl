@@ -117,6 +117,7 @@ note-service-state = { $service } { $state }
 note-stale-version = 未能删除旧版本目录 { $path }（可能仍被音频引擎加载），下次操作时重试：{ $error }
 note-cleanup-deferred = 仍有未完成的事务，暂不清理旧版本
 note-cleanup-failed = 未清理旧版本：{ $error }
+note-restart-baseline-unknown = 无法记录重启前的音频服务进程：{ $error }。恢复保护或完成卸载前可能需要再次重启音频服务。
 note-not-saved = 结果未能保存为 LastOperation：{ $error }
 
 failure-memory-lock = 锁定流内存失败（音频引擎进程的工作集配额可能不足），该流只直通

@@ -1,7 +1,12 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 use wavesprig_core::EndpointId;
 
-use crate::key::PropertyKey;
+use crate::catalog::{chain_clsids, entry_clsids};
+use crate::component::ComponentRegistration;
+use crate::key::{COMPOSITE_SFX, DEFAULT_MODE, PropertyKey, SFX_MODES, parse_clsid};
 use crate::ports::{ComponentRegistry, EffectStore, PortError, StateStore};
 use crate::state::Step;
 use crate::value::FxValue;
@@ -62,10 +67,39 @@ pub(crate) fn execute<'a>(
     Ok(())
 }
 
-pub(crate) fn rollback(ports: Ports<'_>, steps: &[Step]) -> Rollback {
+/// 清除日志时须一并保留的依赖，包括当前链和音频服务可能缓存的链。
+#[derive(Default)]
+pub(crate) struct RetainedDependencies {
+    pub components: BTreeMap<Uuid, ComponentRegistration>,
+    pub readers: BTreeMap<EndpointId, String>,
+}
+
+pub(crate) fn rollback(
+    ports: Ports<'_>,
+    steps: &[Step],
+    ours: &BTreeSet<Uuid>,
+) -> (Rollback, RetainedDependencies) {
     let mut result = Rollback::default();
+    let mut retained = RetainedDependencies::default();
+    // 写入失败也可能已经生效；恢复时日志无法证明哪些步骤尚未执行。
+    let published: BTreeSet<_> = steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Effect { key, new, .. } => Some((key, new.as_ref())),
+            _ => None,
+        })
+        .flat_map(|(key, value)| entry_clsids(key, value))
+        .collect();
     for step in steps.iter().rev() {
-        match apply(ports, step, Direction::Revert) {
+        let reverted =
+            retain_dependency(ports, step, ours, &published, &mut retained).and_then(|keep| {
+                if keep {
+                    Ok(None)
+                } else {
+                    apply(ports, step, Direction::Revert)
+                }
+            });
+        match reverted {
             Ok(Some(conflict)) => result.conflicts.push(conflict),
             Ok(None) => {}
             Err(error) => {
@@ -74,7 +108,97 @@ pub(crate) fn rollback(ports: Ports<'_>, steps: &[Step]) -> Rollback {
             }
         }
     }
-    result
+    (result, retained)
+}
+
+/// 模式和读者随实际链回滚；曾发布的组件交由卸载在确认音频服务重启后注销。
+fn retain_dependency(
+    ports: Ports<'_>,
+    step: &Step,
+    ours: &BTreeSet<Uuid>,
+    published: &BTreeSet<Uuid>,
+    retained: &mut RetainedDependencies,
+) -> Result<bool, PortError> {
+    match step {
+        Step::Effect {
+            endpoint,
+            key,
+            old,
+            new,
+        } if *key == SFX_MODES => {
+            let has_default = |value: &Option<FxValue>| {
+                value
+                    .as_ref()
+                    .and_then(FxValue::as_multi)
+                    .is_some_and(|modes| {
+                        modes
+                            .iter()
+                            .any(|mode| parse_clsid(mode) == Some(DEFAULT_MODE))
+                    })
+            };
+            // 只保留为新链补的模式；停用的回滚仍必须先恢复模式，再恢复链。
+            if has_default(old) || !has_default(new) {
+                return Ok(false);
+            }
+            let snapshot = ports.effects.snapshot(*endpoint)?;
+            if snapshot.get(key) == new.as_ref()
+                && snapshot
+                    .get(&COMPOSITE_SFX)
+                    .and_then(FxValue::as_multi)
+                    .is_some_and(|entries| !entries.is_empty())
+            {
+                return Ok(true);
+            }
+        }
+        Step::Reader {
+            endpoint,
+            old: None,
+            new: Some(reader),
+        } => {
+            let snapshot = ports.effects.snapshot(*endpoint)?;
+            if chain_clsids(&snapshot).any(|id| ours.contains(&id)) {
+                let actual = ports.state.reader(*endpoint)?;
+                if actual.as_ref().is_some_and(|sid| sid != reader) {
+                    // 外部读者改动仍交给比较并交换报告，不覆盖它。
+                    return Ok(false);
+                }
+                if actual.is_none() {
+                    ports.state.set_reader(*endpoint, Some(reader.as_str()))?;
+                }
+                retained.readers.insert(*endpoint, reader.clone());
+                return Ok(true);
+            }
+        }
+        Step::Component {
+            clsid,
+            old: None,
+            new: Some(registration),
+        } => {
+            let mut keep = published.contains(clsid);
+            if !keep {
+                for endpoint in ports.effects.endpoints()? {
+                    let snapshot = ports.effects.snapshot(endpoint)?;
+                    if chain_clsids(&snapshot).any(|id| id == *clsid) {
+                        keep = true;
+                        break;
+                    }
+                }
+            }
+            if keep {
+                if ports.components.read(*clsid)?.as_ref() != Some(registration.as_ref()) {
+                    ports
+                        .components
+                        .write(*clsid, Some(registration.as_ref()))?;
+                }
+                retained
+                    .components
+                    .insert(*clsid, registration.as_ref().clone());
+                return Ok(true);
+            }
+        }
+        _ => {}
+    }
+    Ok(false)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -107,7 +231,11 @@ fn apply(
         } => {
             let (old, new) = direction.values(old, new);
             let actual = ports.effects.read(*endpoint, key)?;
-            if actual == *old {
+            // 值缺失不代表删除已生效：端点或整个存储也可能已被外部移除。
+            if actual == *old
+                && (direction == Direction::Apply
+                    || ports.effects.snapshot(*endpoint)?.store_present)
+            {
                 ports.effects.write(*endpoint, key, new.as_ref())?;
             } else if direction == Direction::Apply || actual != *new {
                 return Ok(Some(Conflict::Effect {

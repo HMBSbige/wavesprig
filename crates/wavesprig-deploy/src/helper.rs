@@ -124,6 +124,9 @@ pub enum Note {
     CleanupFailed {
         error: PortError,
     },
+    RestartBaselineUnknown {
+        error: PortError,
+    },
     NotSaved {
         error: PortError,
     },

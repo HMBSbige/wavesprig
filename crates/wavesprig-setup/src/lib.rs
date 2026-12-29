@@ -13,7 +13,7 @@ use wavesprig_core::EndpointId;
 pub use wavesprig_deploy::helper::SETUP_ARG;
 use wavesprig_deploy::helper::{Action, Exit, InstallInfo, Note, Output};
 use wavesprig_deploy::ports::{AudioProtection, PortError};
-use wavesprig_deploy::{Deployer, Environment};
+use wavesprig_deploy::{DeployError, Deployer, Environment};
 use wavesprig_win::{
     AudioServiceControl, LoadedModules, NamedMutex, RegistryStore, dll_signature, is_elevated,
     port_error, program_files, validate_reader_sid,
@@ -92,6 +92,12 @@ enum Switch {
 
 #[derive(Debug)]
 struct Failure(Exit, PortError);
+
+impl From<DeployError> for Failure {
+    fn from(error: DeployError) -> Self {
+        Self(Exit::Store, error.into())
+    }
+}
 
 struct Setup<'a> {
     apo: &'a [u8],
@@ -281,6 +287,11 @@ impl Setup<'_> {
                     .set_audio_protection(state == Switch::On, self.registry),
             ),
             Mutation::RestartAudio => {
+                if let Err(error) = self.deployer.prepare_audio_restart() {
+                    output.notes.push(Note::RestartBaselineUnknown {
+                        error: error.into(),
+                    });
+                }
                 let service = AudioServiceControl
                     .restart_audio(Duration::from_secs(60))
                     .map_err(|e| Failure(Exit::Failed, e))?;
@@ -298,9 +309,10 @@ impl Setup<'_> {
         }
         if output.command != Action::AudioProtection {
             let uninstall = output.command == Action::Uninstall;
-            output.notes = root
-                .and_then(|root| dll::cleanup(&self.deployer, &root, uninstall))
-                .unwrap_or_else(cleanup_failed);
+            output.notes.extend(
+                root.and_then(|root| dll::cleanup(&self.deployer, &root, uninstall))
+                    .unwrap_or_else(cleanup_failed),
+            );
             if uninstall && output.exit == Exit::Success && !output.notes.is_empty() {
                 output.exit = Exit::Failed;
             }

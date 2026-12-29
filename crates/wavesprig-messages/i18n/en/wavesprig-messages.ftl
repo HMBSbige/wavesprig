@@ -125,6 +125,7 @@ note-service-state = { $service } { $state }
 note-stale-version = Couldn't delete the old version folder { $path }, which may still be loaded by the audio engine; it will be retried next time: { $error }
 note-cleanup-deferred = An unfinished transaction remains, so old versions weren't cleaned up
 note-cleanup-failed = Old versions weren't cleaned up: { $error }
+note-restart-baseline-unknown = Couldn't record the audio service process before restart: { $error }. You may need to restart audio again to restore protection or finish uninstalling.
 note-not-saved = The result couldn't be saved as LastOperation: { $error }
 
 failure-memory-lock = Couldn't lock stream memory (the audio engine's working set quota may be too small); the stream is only passed through

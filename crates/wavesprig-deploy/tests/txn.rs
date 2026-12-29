@@ -11,8 +11,8 @@ use wavesprig_deploy::memory::{Fault, MemorySystem};
 use wavesprig_deploy::ports::{AudioService, EffectStore, PortError};
 use wavesprig_deploy::{
     APO_CLSID, Assessment, AudioProcess, ComponentRegistration, Conflict, DeployError, Deployer,
-    DeploymentState, FxSnapshot, FxValue, LFX, Merge, Outcome, PropertyKey, Reason, Report,
-    RetainReason, Retained, SFX_MODES, Status, chain_clsids, pid, proxy_clsid,
+    DeploymentState, FxSnapshot, FxValue, LFX, Merge, Outcome, PropertyKey, ProtectionBlock,
+    Reason, Report, RetainReason, Retained, SFX_MODES, Status, chain_clsids, pid, proxy_clsid,
 };
 
 fn enable(system: &MemorySystem, endpoint: EndpointId) -> Report {
@@ -193,19 +193,37 @@ fn missing_and_unsupported_endpoints_are_refused() {
 }
 
 fn assert_rollback(setup: impl Fn() -> MemorySystem, op: impl Fn(&MemorySystem) -> Report) {
-    let total = writes_of(&setup, &op);
+    let probe = setup();
+    probe.inject(None);
+    succeeded(&op(&probe));
+    let total = probe.writes();
+    let mut after_attempt = probe.world();
+    let registered = after_attempt.components.clone();
     assert_ne!(total, 0);
-    for at in 0..total {
+    // 倒序复用相邻中断快照：第 at 次写入即使失败，也可能暴露它原本会写入的引用。
+    // 只注册而尚未尝试引用的组件不应留下；期望来自正向快照，不读取回滚日志或结果。
+    for at in (0..total).rev() {
         let system = setup();
-        let before = observable(&system.world());
+        let before = system.world();
+        let mut expected = before.components.clone();
+        for clsid in after_attempt.endpoints.values().flat_map(chain_clsids) {
+            if let Some(registration) = registered.get(&clsid) {
+                expected
+                    .entry(clsid)
+                    .or_insert_with(|| registration.clone());
+            }
+        }
         system.inject(Some(Fault::FailWrite(at)));
         let report = op(&system);
         failed(&report);
-        assert_eq!(
-            observable(&system.world()),
-            before,
-            "{report:?} 第 {at} 次写入"
-        );
+        let world = system.world();
+        assert_rolled_back(&before, &world);
+        assert_eq!(world.components, expected, "失败于写入 {at}");
+
+        let probe = setup();
+        probe.inject(Some(Fault::CrashAfter(at)));
+        failed(&op(&probe));
+        after_attempt = probe.world();
     }
 }
 
@@ -240,7 +258,11 @@ fn transient_failure_at_any_write_rolls_back() {
 fn crash_at_any_write_recovers_even_if_recovery_crashes() {
     for (endpoint, _) in deployable() {
         let setup = || system(samples());
-        let total = writes_of(setup, |s| enable(s, endpoint));
+        let probe = setup();
+        succeeded(&enable(&probe, endpoint));
+        assert_enabled(&probe.world(), endpoint);
+        let total = probe.writes();
+        let published = probe.world().components;
         for at in 0..total {
             let crashed = || {
                 let system = setup();
@@ -249,16 +271,29 @@ fn crash_at_any_write_recovers_even_if_recovery_crashes() {
                 system.restart();
                 system
             };
-            let before = observable(&setup().world());
+            let before = setup().world();
 
             let system = crashed();
+            let interrupted = system.world();
+            for clsid in chain_clsids(&interrupted.endpoints[&endpoint]) {
+                if let Some(registration) = published.get(&clsid) {
+                    assert_eq!(interrupted.components.get(&clsid), Some(registration));
+                    assert_eq!(
+                        interrupted.readers.get(&endpoint).map(String::as_str),
+                        Some(READER)
+                    );
+                }
+            }
+            // 日志没有步骤进度：除日志尚未落盘外，恢复须保守保留所有可能暴露的组件。
+            let expected = if at == 0 {
+                &before.components
+            } else {
+                &published
+            };
             let report = deployer(&system).recover();
             assert_eq!(succeeded(&report).0, Outcome::Recovered);
-            assert_eq!(
-                observable(&system.world()),
-                before,
-                "{endpoint} 中断于 {at}"
-            );
+            assert_rolled_back(&before, &system.world());
+            assert_eq!(&system.world().components, expected, "中断于写入 {at}");
             let recovery_writes = system.writes();
 
             for again in 0..recovery_writes {
@@ -267,10 +302,11 @@ fn crash_at_any_write_recovers_even_if_recovery_crashes() {
                 failed(&deployer(&system).recover());
                 system.restart();
                 succeeded(&deployer(&system).recover());
+                assert_rolled_back(&before, &system.world());
                 assert_eq!(
-                    observable(&system.world()),
-                    before,
-                    "{endpoint} 中断于 {at}，恢复中断于 {again}"
+                    &system.world().components,
+                    expected,
+                    "中断于写入 {at}，恢复中断于 {again}"
                 );
             }
 
@@ -283,15 +319,25 @@ fn crash_at_any_write_recovers_even_if_recovery_crashes() {
         }
     }
 
-    let total = writes_of(drifted, |s| enable(s, SINGLE_SFX));
+    let probe = drifted();
+    probe.inject(None);
+    succeeded(&enable(&probe, SINGLE_SFX));
+    let total = probe.writes();
+    let published = probe.world().components;
     for at in 0..total {
         let system = drifted();
-        let before = observable(&system.world());
+        let before = system.world();
         system.inject(Some(Fault::CrashAfter(at)));
         failed(&enable(&system, SINGLE_SFX));
         system.restart();
         succeeded(&deployer(&system).recover());
-        assert_eq!(observable(&system.world()), before, "修复中断于 {at}");
+        assert_rolled_back(&before, &system.world());
+        let expected = if at == 0 {
+            &before.components
+        } else {
+            &published
+        };
+        assert_eq!(&system.world().components, expected, "中断于写入 {at}");
         succeeded(&enable(&system, SINGLE_SFX));
         assert_enabled(&system.world(), SINGLE_SFX);
     }
@@ -482,28 +528,7 @@ fn disable_keeps_registration_until_uninstall() {
     assert!(deployment(&world).endpoints.is_empty());
     assert_eq!(world.components, components);
     assert_eq!(deployment(&world).components, components);
-    assert_eq!(
-        deployment(&world).audio_process_at_removal,
-        audio_process(&system)
-    );
-
-    let (outcome, changed) = succeeded(&uninstall(&system));
-    assert!(!changed);
-    assert_eq!(outcome, not_restarted());
-    assert_eq!(system.world(), world);
-
-    system.restart_audio();
-    let (outcome, changed) = succeeded(&uninstall(&system));
-    assert!(changed);
-    assert_eq!(
-        outcome,
-        Outcome::Uninstalled {
-            endpoints: Vec::new(),
-            retained: None
-        }
-    );
-    assert!(system.world().components.is_empty());
-    assert_eq!(system.world().state, None);
+    assert_uninstall_waits_for_restart(&system);
 }
 
 #[test]
@@ -578,22 +603,7 @@ fn uninstall_waits_for_unload_and_audio_restart() {
 
     system.set_module(DLL, Ok(false));
     system.set_audio_service(Ok(original));
-    assert_eq!(
-        succeeded(&uninstall(&system)),
-        (retained(vec![RetainReason::NotRestarted]), false)
-    );
-
-    system.restart_audio();
-    let (outcome, changed) = succeeded(&uninstall(&system));
-    assert!(changed);
-    assert_eq!(
-        outcome,
-        Outcome::Uninstalled {
-            endpoints: Vec::new(),
-            retained: None
-        }
-    );
-    assert!(system.world().components.is_empty());
+    assert_uninstall_waits_for_restart(&system);
     assert_eq!(observable(&system.world()), before);
 }
 
@@ -682,30 +692,38 @@ fn reused_audio_pid_keeps_registration() {
 
 #[test]
 fn unknown_removal_process_heals_after_restart() {
-    let system = system(samples());
-    succeeded(&enable(&system, SFX_LIST));
-    let current = system.process_id().unwrap();
-    system.set_audio_service(Err(PortError::other("拒绝访问")));
-    succeeded(&deployer(&system).disable(SFX_LIST));
-    assert_eq!(
-        deployment(&system.world()).audio_process_at_removal,
-        Some(AudioProcess::Unknown)
-    );
+    for externally_removed in [false, true] {
+        let system = system(samples());
+        succeeded(&enable(&system, SFX_LIST));
+        if externally_removed {
+            system.external(|w| {
+                w.endpoints.insert(SFX_LIST, sfx_list());
+                w.readers.clear();
+            });
+        }
+        let current = system.process_id().unwrap();
+        system.set_audio_service(Err(PortError::other("拒绝访问")));
+        succeeded(&deployer(&system).disable(SFX_LIST));
+        assert_eq!(
+            deployment(&system.world()).audio_process_at_removal,
+            Some(AudioProcess::Unknown)
+        );
 
-    system.set_audio_service(Ok(current));
-    assert_eq!(succeeded(&uninstall(&system)), (not_restarted(), false));
-    assert_eq!(
-        deployment(&system.world()).audio_process_at_removal,
-        current.map(AudioProcess::Pid)
-    );
-    assert_eq!(succeeded(&uninstall(&system)), (not_restarted(), false));
+        system.set_audio_service(Ok(current));
+        assert_eq!(succeeded(&uninstall(&system)), (not_restarted(), false));
+        assert_eq!(
+            deployment(&system.world()).audio_process_at_removal,
+            current.map(AudioProcess::Pid)
+        );
+        assert_eq!(succeeded(&uninstall(&system)), (not_restarted(), false));
 
-    system.restart_audio();
-    assert!(matches!(
-        succeeded(&uninstall(&system)),
-        (Outcome::Uninstalled { retained: None, .. }, true)
-    ));
-    assert_eq!(deployment(&system.world()), DeploymentState::default());
+        system.restart_audio();
+        assert!(matches!(
+            succeeded(&uninstall(&system)),
+            (Outcome::Uninstalled { retained: None, .. }, true)
+        ));
+        assert_eq!(deployment(&system.world()), DeploymentState::default());
+    }
 }
 
 fn not_restarted() -> Outcome {
@@ -722,27 +740,187 @@ fn audio_process(system: &MemorySystem) -> Option<AudioProcess> {
     system.process_id().unwrap().map(AudioProcess::Pid)
 }
 
-#[test]
-fn rolled_back_enable_counts_as_removal() {
-    let total = writes_of(|| system(samples()), |s| enable(s, SINGLE_SFX));
-    let system = system(samples());
-    system.inject(Some(Fault::CrashAfter(total - 1)));
-    failed(&enable(&system, SINGLE_SFX));
-    system.restart();
-    assert_eq!(deployment(&system.world()).audio_process_at_removal, None);
-    let report = deployer(&system).recover();
-    assert!(report.recovered.is_some(), "{report:?}");
+fn assert_uninstall_waits_for_restart(system: &MemorySystem) {
+    let before = system.world();
+    let writes = system.writes();
     assert_eq!(
-        deployment(&system.world()).audio_process_at_removal,
+        deployment(&before).audio_process_at_removal,
+        audio_process(system)
+    );
+    assert_eq!(succeeded(&uninstall(system)), (not_restarted(), false));
+    assert_eq!(
+        deployer(system).protection_blocks().unwrap(),
+        [ProtectionBlock::NotRestarted]
+    );
+    assert_eq!(system.world(), before);
+    assert_eq!(system.writes(), writes, "等待重启期间不得写入");
+
+    system.restart_audio();
+    assert_eq!(
+        succeeded(&uninstall(system)),
+        (
+            Outcome::Uninstalled {
+                endpoints: Vec::new(),
+                retained: None
+            },
+            true
+        )
+    );
+    let world = system.world();
+    assert!(world.components.is_empty());
+    assert_eq!(world.state, None);
+}
+
+#[test]
+fn rolling_back_a_republished_reference_renews_the_removal_barrier() {
+    let setup = || {
+        let system = system(samples());
+        succeeded(&enable(&system, SFX_LIST));
+        succeeded(&deployer(&system).disable(SFX_LIST));
+        system.restart_audio();
+        system
+    };
+    let total = writes_of(setup, |s| enable(s, SFX_LIST));
+    let system = setup();
+    let before = system.world();
+    system.inject(Some(Fault::FailWrite(total - 1)));
+    failed(&enable(&system, SFX_LIST));
+    let world = system.world();
+    assert_eq!(observable(&world), observable(&before));
+    assert_ne!(
+        deployment(&before).audio_process_at_removal,
         audio_process(&system)
     );
+    assert_eq!(
+        deployment(&world).audio_process_at_removal,
+        audio_process(&system)
+    );
+}
 
-    let system = self::system(samples());
-    system.inject(Some(Fault::FailWrite(total - 1)));
-    failed(&enable(&system, SINGLE_SFX));
-    let state = deployment(&system.world());
-    assert!(state.journal.is_none());
-    assert_eq!(state.audio_process_at_removal, audio_process(&system));
+#[test]
+fn rolled_back_enable_counts_as_removal() {
+    let probe = system(samples());
+    let before = probe.world();
+    succeeded(&enable(&probe, SFX_LIST));
+    let total = probe.writes();
+    let published = probe.world().components;
+    let crashed = || {
+        let system = MemorySystem::new(before.clone());
+        system.inject(Some(Fault::CrashAfter(total - 1)));
+        failed(&enable(&system, SFX_LIST));
+        system.restart();
+        system
+    };
+    let recovery_writes = writes_of(crashed, |s| deployer(s).recover());
+    let faults = [
+        (Fault::FailWrite(total - 1), None),
+        (Fault::CrashAfter(total - 1), None),
+    ]
+    .into_iter()
+    .chain(
+        (0..recovery_writes)
+            .flat_map(|at| [Fault::FailWrite(at), Fault::CrashAfter(at)])
+            .map(|fault| (Fault::CrashAfter(total - 1), Some(fault))),
+    );
+    for (fault, recovery_fault) in faults {
+        let system = MemorySystem::new(before.clone());
+        system.inject(Some(fault));
+        failed(&enable(&system, SFX_LIST));
+        if matches!(fault, Fault::CrashAfter(_)) {
+            system.restart();
+            assert_eq!(deployment(&system.world()).audio_process_at_removal, None);
+            if let Some(fault) = recovery_fault {
+                system.inject(Some(fault));
+                failed(&deployer(&system).recover());
+                // 撤销引用后、清日志前也不允许暂时注销，再靠下一次恢复补注册。
+                assert_eq!(system.world().components, published, "{fault:?}");
+                assert!(deployment(&system.world()).journal.is_some());
+                system.restart();
+            }
+            let report = deployer(&system).recover();
+            succeeded(&report);
+            assert!(report.recovered.is_some(), "{report:?}");
+        }
+        let world = system.world();
+        assert_rolled_back(&before, &world);
+        assert_eq!(world.components, published);
+
+        if matches!(fault, Fault::CrashAfter(_)) && recovery_fault.is_none() {
+            system.external(|w| {
+                w.apos.insert(id(NEW_SFX), original("NewSFX"));
+                let chain = &mut w.endpoints.get_mut(&SFX_LIST).unwrap().values;
+                chain.insert(fx(pid::COMPOSITE_SFX), multi(&[NEW_SFX]));
+            });
+            let driver = system.world().endpoints;
+            system.restart_audio();
+            succeeded(&enable(&system, SFX_LIST));
+            let active = system.world();
+            assert_enabled(&active, SFX_LIST);
+            for id in published.keys() {
+                assert!(deployment(&active).components.contains_key(id));
+            }
+            succeeded(&deployer(&system).disable(SFX_LIST));
+            assert_eq!(system.world().endpoints, driver);
+            assert!(system.world().readers.is_empty());
+        }
+        assert_uninstall_waits_for_restart(&system);
+    }
+}
+
+#[test]
+fn retiring_overwritten_or_missing_deployments_always_preserves_the_restart_barrier() {
+    let system = system(samples());
+    succeeded(&enable(&system, SINGLE_SFX));
+    let deployed = system.world();
+    for snapshot in [Some(single_sfx()), Some(FxSnapshot::default()), None] {
+        for keep_reader in [false, true] {
+            let mut before = deployed.clone();
+            match &snapshot {
+                Some(snapshot) => {
+                    before.endpoints.insert(SINGLE_SFX, snapshot.clone());
+                }
+                None => {
+                    before.endpoints.remove(&SINGLE_SFX);
+                }
+            }
+            if !keep_reader {
+                before.readers.clear();
+            }
+            let setup = || MemorySystem::new(before.clone());
+            for remove in [
+                (|s: &MemorySystem| deployer(s).disable(SINGLE_SFX)) as fn(&MemorySystem) -> Report,
+                uninstall,
+            ] {
+                let writes = writes_of(setup, remove);
+                let faults = std::iter::once(None).chain(
+                    (0..writes)
+                        .flat_map(|at| [Fault::FailWrite(at), Fault::CrashAfter(at)])
+                        .map(Some),
+                );
+                for fault in faults {
+                    let system = setup();
+                    if let Some(fault) = fault {
+                        system.inject(Some(fault));
+                        failed(&remove(&system));
+                        assert_eq!(system.world().components, before.components);
+                        system.restart();
+                        assert!(!deployer(&system).protection_blocks().unwrap().is_empty());
+                    }
+                    let (_, changed) = succeeded(&remove(&system));
+                    assert_eq!(changed, keep_reader);
+                    let world = system.world();
+                    let state = deployment(&world);
+                    assert!(world.readers.is_empty());
+                    assert!(state.endpoints.is_empty());
+                    assert!(state.journal.is_none());
+                    assert_eq!(world.endpoints, before.endpoints);
+                    assert_eq!(world.components, before.components);
+                    assert_eq!(state.components, before.components);
+                    assert_uninstall_waits_for_restart(&system);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -802,9 +980,11 @@ fn new_dll_registration_replaces_old_one_on_reenable() {
     assert_eq!(entry_count(&system.world(), SINGLE_SFX), 2);
 }
 
-/// 首次读取效果值时插入外部改动，模拟规划与执行之间的竞争。
+/// 在指定写入进度后的首次读取中插入外部改动，模拟执行或回滚时的竞争。
 struct Racing<'a> {
     inner: &'a MemorySystem,
+    key: PropertyKey,
+    after_writes: usize,
     change: std::cell::Cell<Option<FxValue>>,
 }
 
@@ -818,13 +998,15 @@ impl EffectStore for Racing<'_> {
     }
 
     fn read(&self, endpoint: EndpointId, key: &PropertyKey) -> Result<Option<FxValue>, PortError> {
-        if let Some(value) = self.change.take() {
+        if self.inner.writes() >= self.after_writes
+            && let Some(value) = self.change.take()
+        {
             self.inner.external(|w| {
                 w.endpoints
                     .get_mut(&endpoint)
                     .unwrap()
                     .values
-                    .insert(fx(pid::SFX), value);
+                    .insert(self.key, value);
             });
         }
         self.inner.read(endpoint, key)
@@ -847,6 +1029,8 @@ fn concurrent_external_change_aborts_and_is_kept() {
     let system = system(samples());
     let racing = Racing {
         inner: &system,
+        key: fx(pid::SFX),
+        after_writes: 0,
         change: Some(racer.clone()).into(),
     };
     let report =
@@ -863,8 +1047,43 @@ fn concurrent_external_change_aborts_and_is_kept() {
     let mut expected = single_sfx();
     expected.values.insert(fx(pid::SFX), racer);
     assert_eq!(world.endpoints[&SINGLE_SFX], expected);
-    assert!(world.components.is_empty() && world.readers.is_empty());
+    assert!(world.readers.is_empty());
+    assert_eq!(world.components.len(), 1, "首次链写入已发布代理");
+    assert_eq!(deployment(&world).components, world.components);
     assert!(deployment(&world).journal.is_none());
+}
+
+#[test]
+fn a_conflict_before_publishing_any_entry_needs_no_restart() {
+    let system = system(samples());
+    let racing = Racing {
+        inner: &system,
+        key: LFX,
+        after_writes: 0,
+        change: Some(sz(NEW_SFX)).into(),
+    };
+    let report =
+        Deployer::new(&racing, &system, &system, &system).enable(SFX_LIST, READER, &OPEN, DLL);
+    let DeployError::Conflict { rollback, .. } = failed(&report) else {
+        panic!("{report:?}")
+    };
+    assert_eq!(rollback.error, None);
+    assert!(rollback.conflicts.is_empty());
+    let world = system.world();
+    assert!(world.components.is_empty());
+    assert!(world.readers.is_empty());
+    assert_eq!(deployment(&world), DeploymentState::default());
+    assert!(deployer(&system).protection_blocks().unwrap().is_empty());
+    assert_eq!(
+        succeeded(&uninstall(&system)),
+        (
+            Outcome::Uninstalled {
+                endpoints: Vec::new(),
+                retained: None
+            },
+            false
+        )
+    );
 }
 
 #[test]
@@ -891,8 +1110,247 @@ fn recovery_keeps_values_changed_after_the_crash() {
         world.endpoints[&SFX_LIST].get(&fx(pid::COMPOSITE_SFX)),
         Some(&foreign)
     );
-    assert!(world.components.is_empty() && world.readers.is_empty());
+    assert!(world.readers.is_empty());
+    assert_eq!(world.components.len(), 2, "已发布的代理和 Tap 都须保留");
+    assert_eq!(deployment(&world).components, world.components);
     assert!(deployment(&world).journal.is_none());
+}
+
+#[test]
+fn recovery_keeps_dependencies_until_conflicting_proxy_entries_are_disabled() {
+    let total = writes_of(|| system(samples()), |s| enable(s, SFX_LIST));
+    let crashed = || {
+        let system = system(samples());
+        system.inject(Some(Fault::CrashAfter(total - 1)));
+        failed(&enable(&system, SFX_LIST));
+        system.restart();
+        system.external(|w| {
+            let snapshot = w.endpoints.get_mut(&SFX_LIST).unwrap();
+            let Some(FxValue::MultiString(list)) = snapshot.values.get_mut(&fx(pid::COMPOSITE_SFX))
+            else {
+                panic!()
+            };
+            list.push(NEW_SFX.into());
+        });
+        system
+    };
+    let recovery_writes = writes_of(crashed, |s| deployer(s).recover());
+
+    for interruption in std::iter::once(None).chain((0..recovery_writes).map(Some)) {
+        let system = crashed();
+        if let Some(at) = interruption {
+            system.inject(Some(Fault::CrashAfter(at)));
+            failed(&deployer(&system).recover());
+            system.restart();
+        }
+        let report = deployer(&system).recover();
+        succeeded(&report);
+        assert_eq!(report.recovered.unwrap().conflicts.len(), 1);
+        let world = system.world();
+        let state = deployment(&world);
+        let proxy = proxy_clsid(id(SFX_LIST_APO));
+        assert!(state.journal.is_none());
+        assert_eq!(
+            world.readers.get(&SFX_LIST).map(String::as_str),
+            Some(READER)
+        );
+        assert_eq!(
+            world.endpoints[&SFX_LIST].get(&fx(pid::COMPOSITE_SFX)),
+            Some(&multi(&[&proxy_of(SFX_LIST_APO), NEW_SFX]))
+        );
+        assert_eq!(world.endpoints[&SFX_LIST].get(&LFX), None);
+        assert_eq!(
+            world.components.len(),
+            2,
+            "撤销 Tap 引用不等于音频服务忘记它"
+        );
+        assert_eq!(state.components, world.components);
+        assert_eq!(state.components[&proxy].hosts, Some(id(SFX_LIST_APO)));
+        assert_eq!(state.audio_process_at_removal, audio_process(&system));
+
+        // 清日志后仍能靠持久记录找回托管关系，不依赖注册中的 Hosts 完好。
+        system.external(|w| w.components.get_mut(&proxy).unwrap().hosts = None);
+        succeeded(&deployer(&system).disable(SFX_LIST));
+        let world = system.world();
+        assert_eq!(
+            world.endpoints[&SFX_LIST].get(&fx(pid::COMPOSITE_SFX)),
+            Some(&multi(&[SFX_LIST_APO, NEW_SFX]))
+        );
+        assert!(world.readers.is_empty());
+        assert!(deployment(&world).endpoints.is_empty());
+    }
+}
+
+#[test]
+fn recovery_keeps_modes_required_by_a_conflicting_composite_chain() {
+    let total = writes_of(|| system(samples()), |s| enable(s, MFX_ONLY));
+    for keep_tap in [false, true] {
+        let system = system(samples());
+        system.inject(Some(Fault::CrashAfter(total - 1)));
+        failed(&enable(&system, MFX_ONLY));
+        system.restart();
+        let list = if keep_tap {
+            multi(&[&tap(), NEW_SFX])
+        } else {
+            multi(&[NEW_SFX])
+        };
+        system.external(|w| {
+            w.endpoints
+                .get_mut(&MFX_ONLY)
+                .unwrap()
+                .values
+                .insert(fx(pid::COMPOSITE_SFX), list.clone());
+        });
+        let report = deployer(&system).recover();
+        succeeded(&report);
+        assert_eq!(report.recovered.unwrap().conflicts.len(), 1);
+        let world = system.world();
+        assert_eq!(
+            world.endpoints[&MFX_ONLY].get(&SFX_MODES),
+            Some(&multi(&[DEFAULT_MODE]))
+        );
+        assert_eq!(
+            world.endpoints[&MFX_ONLY].get(&fx(pid::COMPOSITE_SFX)),
+            Some(&list)
+        );
+        assert_eq!(world.readers.contains_key(&MFX_ONLY), keep_tap);
+        succeeded(&deployer(&system).disable(MFX_ONLY));
+        assert_eq!(
+            system.world().endpoints[&MFX_ONLY].get(&fx(pid::COMPOSITE_SFX)),
+            Some(&multi(&[NEW_SFX]))
+        );
+    }
+}
+
+#[test]
+fn first_effect_conflict_keeps_the_complete_basis_for_disable_and_uninstall() {
+    for remove in [
+        (|s: &MemorySystem| deployer(s).disable(SFX_LIST)) as fn(&MemorySystem) -> Report,
+        uninstall,
+    ] {
+        let system = system(samples());
+        let racing = Racing {
+            inner: &system,
+            key: LFX,
+            after_writes: 0,
+            change: Some(sz(&proxy_of(SFX_LIST_APO))).into(),
+        };
+        let report =
+            Deployer::new(&racing, &system, &system, &system).enable(SFX_LIST, READER, &OPEN, DLL);
+        let DeployError::Conflict { conflict, rollback } = failed(&report) else {
+            panic!("{report:?}")
+        };
+        assert!(matches!(**conflict, Conflict::Effect { key: LFX, .. }));
+        assert_eq!(rollback.error, None);
+        let state = deployment(&system.world());
+        assert!(state.journal.is_none());
+        let record = &state.endpoints[&SFX_LIST];
+        assert_eq!(record.original[&LFX], None);
+        assert_eq!(
+            record.original[&fx(pid::COMPOSITE_SFX)],
+            Some(multi(&[SFX_LIST_APO]))
+        );
+
+        system.external(|w| {
+            w.endpoints
+                .get_mut(&SFX_LIST)
+                .unwrap()
+                .values
+                .insert(fx(pid::COMPOSITE_SFX), multi(&[SFX_LIST_APO, NEW_SFX]));
+        });
+        succeeded(&remove(&system));
+        let mut expected = sfx_list();
+        expected.values.insert(LFX, sz(SFX_LIST_APO));
+        expected
+            .values
+            .insert(fx(pid::COMPOSITE_SFX), multi(&[SFX_LIST_APO, NEW_SFX]));
+        assert_eq!(system.world().endpoints[&SFX_LIST], expected);
+        assert!(system.world().readers.is_empty());
+        assert!(deployment(&system.world()).endpoints.is_empty());
+        system.restart_audio();
+        succeeded(&uninstall(&system));
+        assert!(system.world().components.is_empty());
+    }
+}
+
+#[test]
+fn failed_commit_keeps_dependencies_of_conflicting_proxy_entries() {
+    let total = writes_of(|| system(samples()), |s| enable(s, SFX_LIST));
+    let system = system(samples());
+    let racing = Racing {
+        inner: &system,
+        key: fx(pid::COMPOSITE_SFX),
+        after_writes: total - 1,
+        change: Some(multi(&[&proxy_of(SFX_LIST_APO), NEW_SFX])).into(),
+    };
+    system.inject(Some(Fault::FailWrite(total - 1)));
+    let report =
+        Deployer::new(&racing, &system, &system, &system).enable(SFX_LIST, READER, &OPEN, DLL);
+    let DeployError::Store {
+        rollback: Some(rollback),
+        ..
+    } = failed(&report)
+    else {
+        panic!("{report:?}")
+    };
+    assert_eq!(rollback.error, None);
+    assert_eq!(rollback.conflicts.len(), 1);
+    let world = system.world();
+    assert!(deployment(&world).journal.is_none());
+    assert_eq!(deployment(&world).components, world.components);
+    assert_eq!(
+        world.components.len(),
+        2,
+        "撤销 Tap 引用不等于音频服务忘记它"
+    );
+    assert_eq!(
+        world.readers.get(&SFX_LIST).map(String::as_str),
+        Some(READER)
+    );
+    succeeded(&deployer(&system).disable(SFX_LIST));
+    assert_eq!(
+        system.world().endpoints[&SFX_LIST].get(&fx(pid::COMPOSITE_SFX)),
+        Some(&multi(&[SFX_LIST_APO, NEW_SFX]))
+    );
+}
+
+#[test]
+fn recovery_of_disable_does_not_recreate_a_disappeared_effect_store() {
+    let enabled = || {
+        let system = system(samples());
+        succeeded(&enable(&system, EMPTY_STORE));
+        system
+    };
+    let total = writes_of(enabled, |s| deployer(s).disable(EMPTY_STORE));
+    for at in 1..total {
+        for remove_endpoint in [false, true] {
+            let system = enabled();
+            system.inject(Some(Fault::CrashAfter(at)));
+            failed(&deployer(&system).disable(EMPTY_STORE));
+            system.restart();
+            system.external(|w| {
+                if remove_endpoint {
+                    w.endpoints.remove(&EMPTY_STORE);
+                } else {
+                    w.endpoints.insert(EMPTY_STORE, FxSnapshot::default());
+                }
+            });
+            let report = deployer(&system).recover();
+            succeeded(&report);
+            assert_eq!(report.recovered.unwrap().conflicts.len(), 1);
+            assert!(deployment(&system.world()).journal.is_none());
+            assert!(!system.snapshot(EMPTY_STORE).unwrap().store_present);
+            succeeded(&deployer(&system).recover());
+            succeeded(&deployer(&system).disable(EMPTY_STORE));
+            assert!(!system.world().readers.contains_key(&EMPTY_STORE));
+            assert!(
+                !deployment(&system.world())
+                    .endpoints
+                    .contains_key(&EMPTY_STORE)
+            );
+            succeeded(&enable(&system, SINGLE_SFX));
+        }
+    }
 }
 
 #[test]

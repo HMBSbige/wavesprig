@@ -407,6 +407,11 @@ impl Messages {
                     error = self.port_error(error)
                 )
             }
+            Note::RestartBaselineUnknown { error } => fl!(
+                self.loader,
+                "note-restart-baseline-unknown",
+                error = self.port_error(error)
+            ),
             Note::NotSaved { error } => {
                 fl!(
                     self.loader,

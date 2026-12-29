@@ -558,6 +558,12 @@ fn state_store_round_trip() {
     state.set_reader(EP, None).unwrap();
     assert_eq!(state.readers().unwrap(), []);
     assert!(root.open(r"WaveSprig\Endpoints").is_some());
+    state.save_state(Some("journal")).unwrap();
+    root.restrict(r"WaveSprig\Endpoints", KEY_QUERY_VALUE.0);
+    let result = state.save_state(None);
+    root.restrict(r"WaveSprig\Endpoints", KEY_ALL_ACCESS.0);
+    assert!(result.is_err());
+    assert_eq!(state.load_state().unwrap().as_deref(), Some("journal"));
     state.save_state(None).unwrap();
     assert!(root.open(r"WaveSprig\Endpoints").is_none());
     assert_eq!(state.last_operation().unwrap().as_deref(), Some("{}"));

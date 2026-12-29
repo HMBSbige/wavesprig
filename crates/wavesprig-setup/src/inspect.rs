@@ -1,14 +1,10 @@
 use wavesprig_core::{EndpointId, EndpointState};
+use wavesprig_deploy::Environment;
 use wavesprig_deploy::helper::{DllView, EndpointView, Exit, Output, PlanView, StatusView};
 use wavesprig_deploy::ports::StateStore;
-use wavesprig_deploy::{DeployError, Environment};
 use wavesprig_win::{Endpoints, check_apo, is_elevated, port_error};
 
 use crate::{Failure, Setup};
-
-fn store(error: DeployError) -> Failure {
-    Failure(Exit::Store, error.into())
-}
 
 impl Setup<'_> {
     fn preview(&self) -> Result<(Environment, DllView), Failure> {
@@ -22,7 +18,7 @@ impl Setup<'_> {
 
     pub(super) fn status(&self) -> Result<StatusView, Failure> {
         let (env, dll) = self.preview()?;
-        let state = self.deployer.state().map_err(store)?;
+        let state = self.deployer.state()?;
         let list = Endpoints::new()
             .and_then(|e| e.list())
             .map_err(|e| Failure(Exit::Failed, port_error("list playback endpoints", &e)))?;
@@ -31,10 +27,7 @@ impl Setup<'_> {
             .filter(|info| info.state == EndpointState::Active)
             .map(|info| info.id)
             .collect();
-        let (mut assessments, components) = self
-            .deployer
-            .assess_all(&state, &active, &env)
-            .map_err(store)?;
+        let (mut assessments, components) = self.deployer.assess_all(&state, &active, &env)?;
         let mut endpoints = Vec::with_capacity(assessments.len());
         for info in list {
             if let Some(assessment) = assessments.remove(&info.id) {
@@ -77,7 +70,7 @@ impl Setup<'_> {
 
     pub(super) fn plan(&self, endpoint: EndpointId) -> Result<PlanView, Failure> {
         let (env, dll) = self.preview()?;
-        let assessment = self.deployer.assess(endpoint, &env).map_err(store)?;
+        let assessment = self.deployer.assess(endpoint, &env)?;
         let name = Endpoints::new()
             .and_then(|e| e.info(endpoint))
             .ok()

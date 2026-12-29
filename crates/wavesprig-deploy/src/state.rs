@@ -19,7 +19,7 @@ pub struct DeploymentState {
     // 允许显式 null，但缺少日志字段的记录不能视为已提交。
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub journal: Option<Journal>,
-    /// 最近移除引用时可能仍缓存旧链的音频服务进程。
+    /// 最近撤销链引用或部署记录时可能仍缓存旧链的音频服务进程。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_process_at_removal: Option<AudioProcess>,
 }

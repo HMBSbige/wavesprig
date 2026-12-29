@@ -280,12 +280,28 @@ pub(crate) fn observable(world: &World) -> (World, DeploymentState) {
     )
 }
 
-/// 不含组件注册（及部署状态中的对应记录）的可比较内容：停用按设计保留注册，留待卸载。
+/// 不含组件注册（及部署状态中的对应记录）的可比较内容：撤销引用后保留已发布注册，留待卸载。
 pub(crate) fn observable_endpoints(world: &World) -> (World, DeploymentState) {
     let (mut world, mut state) = observable(world);
     world.components.clear();
     state.components.clear();
     (world, state)
+}
+
+/// 检查链、读者、原注册及留下的注册；调用方另按发布进度断言注册集合，防止漏留。
+pub(crate) fn assert_rolled_back(before: &World, after: &World) {
+    assert_eq!(observable_endpoints(after), observable_endpoints(before));
+    for (clsid, registration) in &before.components {
+        assert_eq!(after.components.get(clsid), Some(registration));
+    }
+    let state = deployment(after);
+    assert_eq!(state.components, after.components);
+    for (clsid, registration) in &after.components {
+        if !before.components.contains_key(clsid) {
+            assert_eq!(*registration, expected_registration(after, *clsid));
+            assert!(state.audio_process_at_removal.is_some());
+        }
+    }
 }
 
 fn is_ours(world: &World, id: Uuid) -> bool {

@@ -11,7 +11,7 @@ use crate::plan::contains_entry;
 use crate::ports::{AudioService, PortError};
 use crate::service::restarted_since_removal;
 use crate::snapshot::FxSnapshot;
-use crate::state::DeploymentState;
+use crate::state::{AudioProcess, DeploymentState};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -27,12 +27,13 @@ pub enum ProtectionBlock {
     RestartUnknown { error: PortError },
 }
 
+/// 只计算阻断原因与候选恢复基线，是否持久化由持有写锁的调用方决定。
 pub(crate) fn protection_blocks<'a>(
     state: &DeploymentState,
     snapshots: impl Iterator<Item = (EndpointId, &'a FxSnapshot)>,
     catalog: &Catalog,
     audio: &dyn AudioService,
-) -> Vec<ProtectionBlock> {
+) -> (Vec<ProtectionBlock>, Option<AudioProcess>) {
     let endpoints: BTreeSet<EndpointId> = snapshots
         .filter(|(_, snapshot)| contains_entry(snapshot, catalog))
         .map(|(id, _)| id)
@@ -47,10 +48,12 @@ pub(crate) fn protection_blocks<'a>(
     if state.journal.is_some() {
         blocks.push(ProtectionBlock::Pending);
     }
-    match restarted_since_removal(audio, state.audio_process_at_removal, false).0 {
+    let (restarted, removal) =
+        restarted_since_removal(audio, state.audio_process_at_removal, false);
+    match restarted {
         Ok(true) => {}
         Ok(false) => blocks.push(ProtectionBlock::NotRestarted),
         Err(error) => blocks.push(ProtectionBlock::RestartUnknown { error }),
     }
-    blocks
+    (blocks, removal)
 }

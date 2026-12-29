@@ -478,7 +478,7 @@ fn repair_replans_from_the_current_chain() {
     };
 
     let (after, record, components) = enabled(&single_sfx());
-    let driver = with(after.clone(), |s| _ = s.values.insert(SFX, sz(OTHER)));
+    let driver = with(after, |s| _ = s.values.insert(SFX, sz(OTHER)));
     let catalog = registered(&driver, &components);
     let (plan, changes) = plan_repair(&driver, &record, &OPEN, &catalog).unwrap();
     assert_eq!(

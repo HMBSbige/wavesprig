@@ -226,7 +226,7 @@ proptest! {
         prop_assert_eq!(value.to_raw(), bytes);
     }
 
-    /// 任意步骤失败或中断后，要么完全回到原状，要么处于一致的已启用状态。
+    /// 失败或中断后恢复链和读者，保留可能已发布的注册；提交成功则保持一致的已启用状态。
     #[test]
     fn enable_is_atomic(
         snapshot in snapshot(),
@@ -234,7 +234,7 @@ proptest! {
         recovery_fault in fault(),
     ) {
         let system = system(snapshot.clone());
-        let before = observable(&system.world());
+        let before = system.world();
         let catalog = Catalog::read([], [&snapshot], &system).unwrap();
         let enableable = wavesprig_deploy::plan_enable(&snapshot, &OPEN, &catalog).is_ok();
         let succeeded = run_with_fault(&system, fault, recovery_fault, enable);
@@ -243,7 +243,7 @@ proptest! {
         if succeeded && !matches!(fault, Some(Fault::CrashAfter(_))) {
             assert_enabled(&world, EP);
         } else if deployment(&world).endpoints.is_empty() {
-            prop_assert_eq!(observable(&world), before);
+            assert_rolled_back(&before, &world);
         } else {
             assert_enabled(&world, EP);
         }

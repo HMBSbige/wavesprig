@@ -9,7 +9,7 @@ use wavesprig_core::apo::APO_DLL_NAME;
 use wavesprig_deploy::Deployer;
 use wavesprig_deploy::helper::{Exit, Note};
 use wavesprig_deploy::ports::PortError;
-use wavesprig_win::{check_apo, io_error, replace_dll};
+use wavesprig_win::{check_apo, dll_matches, io_error, replace_dll};
 
 fn content_hash(data: &[u8]) -> String {
     let (prefix, _) = Sha256::digest(data).split::<U16>();
@@ -31,7 +31,7 @@ pub(super) fn install(data: &[u8], root: &Path) -> Result<Installed, Failure> {
     check_apo(data).map_err(|e| Failure(Exit::InvalidDll, e))?;
     let hash = content_hash(data);
     let path = root.join(&hash).join(APO_DLL_NAME);
-    let reused = fs::read(&path).is_ok_and(|existing| existing == data);
+    let reused = dll_matches(&path, data).unwrap_or(false);
     if !reused {
         replace_dll(&path, data).map_err(|e| Failure(Exit::Failed, e))?;
     }

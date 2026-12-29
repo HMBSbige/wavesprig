@@ -276,7 +276,7 @@ impl<'a> Deployer<'a> {
                     let entries = snapshots
                         .iter()
                         .filter_map(|(&id, s)| Some((id, s.as_ref().ok()?)));
-                    blocks = protection_blocks(state, entries, catalog, self.audio);
+                    blocks = protection_blocks(state, entries, catalog, self.audio).0;
                 }
                 match registrations(state, catalog, self.ports.components) {
                     Ok(registered) => components = registered.into_values().collect(),
@@ -412,17 +412,39 @@ impl<'a> Deployer<'a> {
             snapshots.iter().map(|(id, s)| (*id, s)),
             &catalog,
             self.audio,
-        ))
+        )
+        .0)
     }
 
-    /// 保护开关独立于部署事务，不能借此回滚部署；仅开启时检查前提。
+    /// 移除时未能查询进程的，须在重启前补记基线，否则重启后仍无法证明旧进程已退出。
+    pub fn prepare_audio_restart(&self) -> Result<(), DeployError> {
+        let mut state = self.state()?;
+        if state.audio_process_at_removal == Some(AudioProcess::Unknown) {
+            state.audio_process_at_removal = self.audio.process_id()?.map(AudioProcess::Pid);
+            self.save(&state)?;
+        }
+        Ok(())
+    }
+
+    /// 调用方须持有部署写锁。保护开关不回滚部署；仅开启时检查前提并保存恢复基线。
     pub fn set_audio_protection(&self, protected: bool, policy: &dyn AudioProtection) -> Report {
         let result = (|| {
             if policy.protected()? == protected {
                 return Ok(false);
             }
             if protected {
-                let reasons = self.protection_blocks()?;
+                let mut state = self.state()?;
+                let (snapshots, catalog) = self.complete_scan(&state, [])?;
+                let (reasons, removal) = protection_blocks(
+                    &state,
+                    snapshots.iter().map(|(id, s)| (*id, s)),
+                    &catalog,
+                    self.audio,
+                );
+                if state.audio_process_at_removal != removal {
+                    state.audio_process_at_removal = removal;
+                    self.save(&state)?;
+                }
                 if !reasons.is_empty() {
                     return Err(DeployError::ProtectionRefused { reasons });
                 }
@@ -490,16 +512,12 @@ impl<'a> Deployer<'a> {
             }
         }
         let ours = our_clsids(catalog.ours(), [&state], &journal.steps);
-        let drops = self.applied_entry(&journal.steps, &ours)?;
-        let rollback = txn::rollback(self.ports, &journal.steps);
+        let rollback = self.rollback(&mut state, &journal.steps, &journal.steps, &ours);
         if let Some(error) = rollback.error {
             return Err(DeployError::RecoveryIncomplete {
                 error,
                 conflicts: rollback.conflicts,
             });
-        }
-        if drops {
-            self.mark_removed(&mut state);
         }
         self.save(&state)?;
         *recovered = Some(Recovery {
@@ -518,13 +536,22 @@ impl<'a> Deployer<'a> {
             outcome,
             ours,
         } = change;
+        let ours = our_clsids(ours, [&state, &next], &steps);
+        // 外部覆盖或移除存储不代表音频服务已忘记旧链，撤销部署记录同样需要基线。
+        let removing = drops_entry(&steps, Direction::Apply, &ours)
+            || state
+                .endpoints
+                .keys()
+                .any(|id| !next.endpoints.contains_key(id));
         if steps.is_empty() {
+            if removing {
+                self.mark_removed(&mut next);
+            }
             if next != state {
                 self.save(&next)?;
             }
             return Ok(outcome);
         }
-        let ours = our_clsids(ours, [&state, &next], &steps);
         state.journal = Some(Journal {
             operation,
             steps: steps.clone(),
@@ -534,7 +561,7 @@ impl<'a> Deployer<'a> {
 
         let executed = txn::execute(self.ports, &steps).and_then(|()| {
             // 进程取在执行之后：执行期间新启动的音频服务进程也可能见过旧链。
-            if drops_entry(&steps, Direction::Apply, &ours) {
+            if removing {
                 self.mark_removed(&mut next);
             }
             self.save(&next)
@@ -544,13 +571,11 @@ impl<'a> Deployer<'a> {
             return Ok(outcome);
         };
 
-        let rollback = txn::rollback(self.ports, attempted);
-        if rollback.error.is_none() {
-            // 回滚也可能移除刚加入的条目。清除日志失败时下次可重复回滚。
-            if drops_entry(attempted, Direction::Revert, &ours) {
-                self.mark_removed(&mut state);
-            }
-            _ = self.save(&state);
+        let mut rollback = self.rollback(&mut state, &steps, attempted, &ours);
+        if rollback.error.is_none()
+            && let Err(error) = self.save(&state)
+        {
+            rollback.error = Some(error);
         }
         Err(match failure {
             Failure::Conflict(conflict) => DeployError::Conflict { conflict, rollback },
@@ -570,18 +595,45 @@ impl<'a> Deployer<'a> {
         self.ports.state.save_state(Some(&json))
     }
 
-    fn applied_entry(&self, steps: &[Step], ours: &BTreeSet<Uuid>) -> Result<bool, PortError> {
-        for step in steps {
-            if let Step::Effect {
-                endpoint, key, new, ..
-            } = step
-                && drops_entry(std::slice::from_ref(step), Direction::Revert, ours)
-                && self.ports.effects.read(*endpoint, key)? == *new
-            {
-                return Ok(true);
+    /// 将当前或缓存链的依赖及原始效果信息转为部署记录，与清日志一起原子保存。
+    fn rollback(
+        &self,
+        state: &mut DeploymentState,
+        steps: &[Step],
+        attempted: &[Step],
+        ours: &BTreeSet<Uuid>,
+    ) -> Rollback {
+        let (rollback, retained) = txn::rollback(self.ports, attempted, ours);
+        state.components.extend(retained.components);
+        for (endpoint, reader_sid) in retained.readers {
+            if let Entry::Vacant(entry) = state.endpoints.entry(endpoint) {
+                // 恢复依据来自完整计划，不限于冲突前已经尝试的写入。
+                let (original, applied) = steps
+                    .iter()
+                    .filter_map(|step| match step {
+                        Step::Effect {
+                            endpoint: id,
+                            key,
+                            old,
+                            new,
+                        } if *id == endpoint => Some(((*key, old.clone()), (*key, new.clone()))),
+                        _ => None,
+                    })
+                    .unzip::<_, _, BTreeMap<_, _>, BTreeMap<_, _>>();
+                if !original.is_empty() {
+                    entry.insert(EndpointRecord {
+                        reader_sid,
+                        original,
+                        applied,
+                    });
+                }
             }
         }
-        Ok(false)
+        // 上次回滚可能已撤销引用但未保存状态；每次恢复都在撤销后重新取基线。
+        if rollback.error.is_none() && drops_entry(attempted, Direction::Revert, ours) {
+            self.mark_removed(state);
+        }
+        rollback
     }
 
     /// 查询失败仍允许停用或回滚，但不能据此注销组件。
@@ -728,48 +780,46 @@ impl<'a> Deployer<'a> {
         let registered = registrations(state, &catalog, self.ports.components)?;
         let mut next = DeploymentState::default();
         let mut retained = None;
-        if !registered.is_empty() {
-            let server_paths: BTreeSet<&str> = registered
-                .values()
-                .map(|r| r.server_path.as_str())
-                .collect();
-            let mut reasons = Vec::new();
-            for path in &server_paths {
-                let reason = match modules.is_loaded(path) {
-                    Ok(false) => continue,
-                    Ok(true) => RetainReason::Loaded,
-                    Err(error) => RetainReason::LoadUnknown { error },
-                };
-                if !reasons.contains(&reason) {
-                    reasons.push(reason);
-                }
+        let server_paths: BTreeSet<&str> = registered
+            .values()
+            .map(|r| r.server_path.as_str())
+            .collect();
+        let mut reasons = Vec::new();
+        for path in &server_paths {
+            let reason = match modules.is_loaded(path) {
+                Ok(false) => continue,
+                Ok(true) => RetainReason::Loaded,
+                Err(error) => RetainReason::LoadUnknown { error },
+            };
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
             }
-            let removing = drops_entry(&steps, Direction::Apply, &ours);
-            let (restarted, removal) =
-                restarted_since_removal(self.audio, state.audio_process_at_removal, removing);
-            match restarted {
-                Ok(true) => {}
-                Ok(false) => reasons.push(RetainReason::NotRestarted),
-                Err(error) => reasons.push(RetainReason::RestartUnknown { error }),
-            }
-            if reasons.is_empty() {
-                steps.extend(
-                    registered
-                        .into_iter()
-                        .map(|(clsid, current)| Step::Component {
-                            clsid,
-                            old: Some(Box::new(current)),
-                            new: None,
-                        }),
-                );
-            } else {
-                retained = Some(Retained {
-                    server_paths: server_paths.into_iter().map(str::to_owned).collect(),
-                    reasons,
-                });
-                next.components = registered;
-                next.audio_process_at_removal = removal;
-            }
+        }
+        let removing = !state.endpoints.is_empty() || drops_entry(&steps, Direction::Apply, &ours);
+        let (restarted, removal) =
+            restarted_since_removal(self.audio, state.audio_process_at_removal, removing);
+        match restarted {
+            Ok(true) => {}
+            Ok(false) => reasons.push(RetainReason::NotRestarted),
+            Err(error) => reasons.push(RetainReason::RestartUnknown { error }),
+        }
+        if reasons.is_empty() {
+            steps.extend(
+                registered
+                    .into_iter()
+                    .map(|(clsid, current)| Step::Component {
+                        clsid,
+                        old: Some(Box::new(current)),
+                        new: None,
+                    }),
+            );
+        } else {
+            retained = Some(Retained {
+                server_paths: server_paths.into_iter().map(str::to_owned).collect(),
+                reasons,
+            });
+            next.components = registered;
+            next.audio_process_at_removal = removal;
         }
         Ok(Change {
             operation: Operation::Uninstall,
@@ -882,9 +932,9 @@ fn drops_entry(steps: &[Step], direction: Direction, ours: &BTreeSet<Uuid>) -> b
             return false;
         };
         let (before, after) = direction.values(old, new);
-        let has =
-            |value: &Option<_>| entry_clsids(key, value.as_ref()).any(|id| ours.contains(&id));
-        has(before) && !has(after)
+        entry_clsids(key, before.as_ref()).any(|id| {
+            ours.contains(&id) && !entry_clsids(key, after.as_ref()).any(|other| other == id)
+        })
     })
 }
 
@@ -920,4 +970,29 @@ fn effect_steps(endpoint: EndpointId, changes: Vec<EffectChange>) -> impl Iterat
         old: c.old,
         new: c.new,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::component::APO_CLSID;
+    use crate::key::{COMPOSITE_SFX, format_clsid};
+    use crate::value::FxValue;
+
+    #[test]
+    fn removing_one_own_entry_still_requires_restart_when_another_remains() {
+        let proxy = uuid::uuid!("11111111-2222-4333-8444-555555555555");
+        let steps = [Step::Effect {
+            endpoint: EndpointId::from_u128(1),
+            key: COMPOSITE_SFX,
+            old: Some(FxValue::MultiString(vec![
+                format_clsid(APO_CLSID),
+                format_clsid(proxy),
+            ])),
+            new: Some(FxValue::MultiString(vec![format_clsid(APO_CLSID)])),
+        }];
+        let ours = [APO_CLSID, proxy].into();
+        assert!(drops_entry(&steps, Direction::Apply, &ours));
+        assert!(!drops_entry(&steps, Direction::Revert, &ours));
+    }
 }

@@ -34,7 +34,6 @@ impl RegistryStore {
             else {
                 return Ok(());
             };
-            absent_as_none(root.remove_value(STATE))?;
             if let Some(endpoints) = open_optional(
                 self.hive,
                 &self.endpoints_path(),
@@ -43,6 +42,8 @@ impl RegistryStore {
             {
                 absent_as_none(root.remove_tree(READERS_SUBKEY))?;
             }
+            // State 包含回滚日志，删除它是最后的提交点。
+            absent_as_none(root.remove_value(STATE))?;
             Ok(())
         };
         clear().map_err(|e| port_error(format_args!("clear state under {}", self.state), &e))

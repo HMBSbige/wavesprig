@@ -27,7 +27,7 @@ mod trust;
 mod version;
 
 pub use apo::check_apo;
-pub use dll::replace_dll;
+pub use dll::{dll_matches, replace_dll};
 pub use endpoints::{
     EndpointEvent, EndpointInfo, EndpointWatcher, Endpoints, PeakMeter, VolumeLevel, VolumeWatcher,
 };
