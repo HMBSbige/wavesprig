@@ -67,7 +67,7 @@ pub(crate) struct Raw {
     pub device: Option<String>,
     pub mode: Option<String>,
     pub apps: Vec<String>,
-    /// 名单有值但不是数组。
+    /// 名单有值但不是数组，或有项缺少字符串 `value`。
     pub apps_unreadable: bool,
     pub guesses: Option<bool>,
     pub streams: Vec<(String, bool)>,

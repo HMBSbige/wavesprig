@@ -20,6 +20,7 @@ use wavesprig_win::io_error;
 use crate::data::Data;
 use crate::ffi::{self, ObsData, ObsProperties, ObsSource};
 use crate::scene::{self, SourceConfig, Value};
+use crate::status::Status;
 use crate::{guard, log, page, text};
 
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
@@ -61,12 +62,18 @@ impl SourcePtr {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default)]
 struct Wanted {
     config: Arc<SourceConfig>,
     showing: bool,
     active: bool,
     quit: bool,
+}
+
+impl Wanted {
+    fn used(&self) -> bool {
+        self.showing || self.active
+    }
 }
 
 #[derive(Default)]
@@ -79,7 +86,28 @@ pub(crate) struct Shared {
 #[derive(Default)]
 struct Current {
     version: u64,
-    session: Option<Session>,
+    state: RunState,
+}
+
+#[derive(Default)]
+enum RunState {
+    #[default]
+    Stopped,
+    Session {
+        session: Session,
+        config: Arc<SourceConfig>,
+    },
+    Failed(String),
+}
+
+impl RunState {
+    fn status(&self) -> Status {
+        match self {
+            Self::Stopped => Status::Starting,
+            Self::Session { session, .. } => Status::from(session.status()),
+            Self::Failed(error) => Status::Failed(error.clone()),
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -92,26 +120,42 @@ impl Shared {
         let (version, wanted) = &mut *state;
         let before = wanted.clone();
         edit(wanted);
-        if *wanted != before {
+        // show/activate 可以相继到达；仍在使用时不重复启动或重试。
+        if wanted.config != before.config
+            || wanted.used() != before.used()
+            || wanted.quit != before.quit
+        {
             *version += 1;
             self.changed.notify_one();
         }
     }
 
     // 已使用的源须等图形回调、管理线程和会话都处理完最新设置，才算就绪。
-    pub(crate) fn status(&self, used: bool) -> (Option<SessionStatus>, bool) {
+    pub(crate) fn status(&self, used: bool) -> Status {
         if !used {
-            return (None, true);
+            return Status::Idle;
         }
-        let (version, running) = {
-            let wanted = lock(&self.wanted);
-            (wanted.0, wanted.1.showing || wanted.1.active)
-        };
+        let wanted = lock(&self.wanted);
         let current = lock(&self.current);
-        let status = current.session.as_ref().map(Session::status);
-        let settled =
-            running && current.version >= version && status.as_ref().is_none_or(|s| !s.pending);
-        (status, settled)
+        if !wanted.1.used() || current.version < wanted.0 {
+            return Status::Starting;
+        }
+        drop(wanted);
+        current.state.status()
+    }
+
+    // 失败不在定时检查中重试；刷新只唤醒一次，且不会重启健康会话。
+    pub(crate) fn retry(&self) {
+        let mut wanted = lock(&self.wanted);
+        let current = lock(&self.current);
+        if !wanted.1.quit
+            && wanted.1.used()
+            && wanted.0 == current.version
+            && current.state.status().retryable()
+        {
+            wanted.0 += 1;
+            self.changed.notify_one();
+        }
     }
 
     fn wait(&self, seen: &mut u64) -> (Wanted, bool) {
@@ -193,7 +237,6 @@ impl<T: Clone + PartialEq> Settled<T> {
 struct Manager {
     source: SourcePtr,
     id: u32,
-    running: Option<Arc<SourceConfig>>,
     phase: Option<Phase>,
     scope_log: Settled<String>,
     mix_log: Settled<String>,
@@ -205,7 +248,6 @@ impl Manager {
         Self {
             source,
             id,
-            running: None,
             phase: None,
             scope_log: Settled::new(scene::scope_summary(config)),
             mix_log: Settled::new(scene::mix_summary(config.route.as_ref())),
@@ -229,9 +271,9 @@ impl Manager {
                 self.apply(shared, &wanted);
                 lock(&shared.current).version = seen;
             }
-            let status = lock(&shared.current).session.as_ref().map(Session::status);
+            let status = lock(&shared.current).state.status();
             let now = status
-                .as_ref()
+                .session()
                 .map(SessionStatus::phase)
                 .filter(|p| *p != Phase::Starting);
             if let Some(phase) = now
@@ -241,7 +283,7 @@ impl Manager {
                 self.phase = Some(phase);
             }
             if !changed {
-                self.log_settled(&wanted.config, status.as_ref());
+                self.log_settled(&wanted.config, status.session());
             }
         }
     }
@@ -274,35 +316,35 @@ impl Manager {
 
     fn apply(&mut self, shared: &Shared, wanted: &Wanted) {
         let config = &wanted.config;
-        let want = wanted.showing || wanted.active;
-        // 改回跟随设备时须重启会话，才能恢复设置文件的热加载。
-        let restart = match &self.running {
-            None => want,
-            Some(r) => {
-                !want || r.device != config.device || (config.route.is_none() && r.route.is_some())
-            }
-        };
-        if restart {
-            self.stop(shared);
-            self.phase = None;
-            self.running = want.then(|| {
-                self.start(shared, config);
-                Arc::clone(config)
-            });
-        } else if let Some(running) = &self.running {
-            if let Some(session) = &lock(&shared.current).session {
+        {
+            let mut current = lock(&shared.current);
+            if wanted.used()
+                && !current.state.status().retryable()
+                && let RunState::Session {
+                    session,
+                    config: running,
+                } = &mut current.state
+                && running.device == config.device
+            {
                 if running.scope != config.scope {
                     session.set_scope(config.scope.clone());
                 }
-                if let Some(route) = config.route.filter(|r| running.route != Some(*r)) {
-                    session.set_settings(SettingsSource::Fixed(route));
+                if running.route != config.route {
+                    session.set_settings(settings_source(config.route));
                 }
+                *running = Arc::clone(config);
+                return;
             }
-            self.running = Some(Arc::clone(config));
+        }
+        self.stop(shared);
+        self.phase = None;
+        if wanted.used() {
+            let state = self.start(config);
+            lock(&shared.current).state = state;
         }
     }
 
-    fn start(&mut self, shared: &Shared, config: &SourceConfig) {
+    fn start(&mut self, config: &Arc<SourceConfig>) -> RunState {
         let mut info = ffi::AudioInfo::default();
         // SAFETY: 输出指针有效；音频子系统未初始化时返回 false。
         let rate = if unsafe { ffi::obs_get_audio_info(&raw mut info) } {
@@ -310,17 +352,10 @@ impl Manager {
         } else {
             48_000
         };
-        let settings = match config.route {
-            Some(route) => SettingsSource::Fixed(route),
-            None => wavesprig_settings::default_path().map_or(
-                SettingsSource::Fixed(RouteSettings::default()),
-                SettingsSource::File,
-            ),
-        };
         let session_config = SessionConfig {
             endpoint: config.device,
             sample_rate: rate,
-            settings,
+            settings: settings_source(config.route),
             scope: config.scope.clone(),
         };
         match Session::start(session_config, sink(self.source, qpc_frequency())) {
@@ -341,19 +376,35 @@ impl Manager {
                 );
                 self.scope_log = Settled::new(scope);
                 self.mix_log = Settled::new(mix);
-                lock(&shared.current).session = Some(session);
+                RunState::Session {
+                    session,
+                    config: Arc::clone(config),
+                }
             }
-            Err(e) => self.log(ffi::LOG_ERROR, &format!("can't start receiving: {e}")),
+            Err(e) => {
+                self.log(ffi::LOG_ERROR, &format!("can't start receiving: {e}"));
+                RunState::Failed(e.to_string())
+            }
         }
     }
 
     fn stop(&self, shared: &Shared) {
         // 先取出再释放：释放会等待采集线程，期间不占用锁。
-        let session = lock(&shared.current).session.take();
-        if let Some(session) = session {
-            drop(session);
+        let state = std::mem::take(&mut lock(&shared.current).state);
+        if matches!(state, RunState::Session { .. }) {
+            drop(state);
             self.log(ffi::LOG_INFO, "stopped receiving");
         }
+    }
+}
+
+fn settings_source(route: Option<RouteSettings>) -> SettingsSource {
+    match route {
+        Some(route) => SettingsSource::Fixed(route),
+        None => wavesprig_settings::default_path().map_or(
+            SettingsSource::Fixed(RouteSettings::default()),
+            SettingsSource::File,
+        ),
     }
 }
 

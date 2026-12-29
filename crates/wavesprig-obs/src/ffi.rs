@@ -48,6 +48,8 @@ pub(crate) const SPEAKERS_7POINT1: c_int = 8;
 pub(crate) const AUDIO_FORMAT_FLOAT_PLANAR: c_int = 8;
 pub(crate) const MAX_AV_PLANES: usize = 8;
 
+pub(crate) const OBS_DATA_STRING: c_int = 1;
+
 pub(crate) const OBS_COMBO_TYPE_LIST: c_int = 2;
 pub(crate) const OBS_EDITABLE_LIST_TYPE_STRINGS: c_int = 0;
 pub(crate) const OBS_GROUP_NORMAL: c_int = 1;
@@ -213,8 +215,13 @@ unsafe extern "C" {
     pub(crate) fn obs_data_set_default_double(data: *mut ObsData, name: *const c_char, value: f64);
     pub(crate) fn obs_data_set_default_bool(data: *mut ObsData, name: *const c_char, value: bool);
     pub(crate) fn obs_data_first(data: *mut ObsData) -> *mut ObsDataItem;
+    pub(crate) fn obs_data_item_byname(data: *mut ObsData, name: *const c_char)
+    -> *mut ObsDataItem;
+    pub(crate) fn obs_data_item_release(item: *mut *mut ObsDataItem);
     pub(crate) fn obs_data_item_next(item: *mut *mut ObsDataItem) -> bool;
+    pub(crate) fn obs_data_item_gettype(item: *mut ObsDataItem) -> c_int;
     pub(crate) fn obs_data_item_get_name(item: *mut ObsDataItem) -> *const c_char;
+    pub(crate) fn obs_data_item_get_string(item: *mut ObsDataItem) -> *const c_char;
     pub(crate) fn obs_data_array_create() -> *mut ObsDataArray;
     pub(crate) fn obs_data_array_release(array: *mut ObsDataArray);
     pub(crate) fn obs_data_array_count(array: *mut ObsDataArray) -> usize;

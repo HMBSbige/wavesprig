@@ -126,9 +126,9 @@ impl Data {
         keys
     }
 
-    /// 可编辑列表各项的 `value`；有值但不是数组时为 `None`。
+    /// 未设置的名单视为空；非数组或任一项缺少字符串 `value` 时为 `None`。
     pub(crate) fn list(self, key: &str) -> Option<Vec<String>> {
-        // SAFETY: 从有效设置取得数组与数组项的新引用，逐个释放。
+        // SAFETY: 从有效设置取得数组、数组项和字段的新引用，读取后释放，包括失败路径。
         unsafe {
             let array = ffi::obs_data_get_array(self.ptr(), cstring(key).as_ptr());
             if array.is_null() {
@@ -137,13 +137,24 @@ impl Data {
             let items = (0..ffi::obs_data_array_count(array))
                 .map(|i| {
                     let item = ffi::obs_data_array_item(array, i);
-                    let value = Data::new(item).map_or_default(|d| d.string("value"));
+                    if item.is_null() {
+                        return None;
+                    }
+                    let mut field = ffi::obs_data_item_byname(item, c"value".as_ptr());
+                    let value = if field.is_null() {
+                        None
+                    } else {
+                        let value = (ffi::obs_data_item_gettype(field) == ffi::OBS_DATA_STRING)
+                            .then(|| owned(ffi::obs_data_item_get_string(field)));
+                        ffi::obs_data_item_release(&raw mut field);
+                        value
+                    };
                     ffi::obs_data_release(item);
                     value
                 })
                 .collect();
             ffi::obs_data_array_release(array);
-            Some(items)
+            items
         }
     }
 

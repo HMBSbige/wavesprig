@@ -4,15 +4,15 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::Arc;
-use std::thread;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use i18n_embed_fl::fl;
 use wavesprig_core::{App, EndpointId, StreamKey};
 use wavesprig_identify::{CaptureMode, CaptureRule, Decision, decide};
 use wavesprig_session::{
-    ConfirmError, EndpointChoice, ObservedStream, Observer, RunningApp, SessionStatus,
+    CaptureState, ConfirmError, EndpointChoice, ObservedStream, Observer, RunningApp,
 };
 use wavesprig_settings::{
     CEILING_DB_RANGE, FOLD_GAIN_DB_RANGE, LATENCY_MS_RANGE, OUTPUT_GAIN_DB_RANGE, RouteSettings,
@@ -24,6 +24,7 @@ use crate::data::{Data, WeakSource, owned};
 use crate::ffi::{self, ObsData, ObsProperties, ObsProperty};
 use crate::scene::{self, Value};
 use crate::source::{Instance, Shared};
+use crate::status::Status;
 use crate::text::{self, Item, Severity, Texts};
 use crate::{cstring, guard, log};
 
@@ -40,6 +41,7 @@ const STREAMS_NOTE: &str = "streams_note";
 const CONFIRM_ERROR: &str = "streams_error";
 const MIX_GROUP: &str = "mix";
 const MIX_HINT: &str = "mix_hint";
+const MIX_ERROR: &str = "mix_error";
 const FOLD_NOTE: &str = "fold_note";
 
 // 首份快照、确认和会话状态共用每次回调的等待上限，超时显示当前状态。
@@ -70,6 +72,7 @@ struct State {
     streams: Vec<StreamKey>,
     ordered_for: Option<CaptureRule>,
     confirm_error: Option<String>,
+    route_error: Option<String>,
 }
 
 impl Drop for Page {
@@ -80,16 +83,51 @@ impl Drop for Page {
     }
 }
 
-// 释放最后一个观察者会等线程退出，不能阻塞界面。
-fn retire(observer: Observer) {
-    let spawned = thread::Builder::new()
+struct ReleaseWorker {
+    sender: mpsc::Sender<Observer>,
+    thread: JoinHandle<()>,
+}
+
+static RELEASE: Mutex<Option<ReleaseWorker>> = Mutex::new(None);
+
+pub(crate) fn start_release_worker() -> std::io::Result<()> {
+    let mut worker = RELEASE.lock().unwrap_or_else(PoisonError::into_inner);
+    if worker.is_some() {
+        return Ok(());
+    }
+    let (sender, receiver) = mpsc::channel();
+    let thread = thread::Builder::new()
         .name("wavesprig-obs-release".into())
-        .spawn(move || drop(observer));
-    if let Err(e) = spawned {
-        log(
-            ffi::LOG_WARNING,
-            &format!("released the stream observer on the UI thread: {e}"),
-        );
+        .spawn(move || {
+            for observer in receiver {
+                guard((), || drop(observer));
+            }
+        })?;
+    *worker = Some(ReleaseWorker { sender, thread });
+    Ok(())
+}
+
+// 模块须在源和属性页销毁后卸载；关闭队列后排空，等待时不持锁。
+pub(crate) fn stop_release_worker() {
+    let worker = RELEASE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(ReleaseWorker { sender, thread }) = worker {
+        drop(sender);
+        let _ = thread.join();
+    }
+}
+
+// 释放最后一个观察者会等线程退出，界面只入队，卸载负责收尾。
+fn retire(observer: Observer) {
+    let sender = RELEASE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map(|worker| worker.sender.clone());
+    if let Some(sender) = sender {
+        let _ = sender.send(observer);
     }
 }
 
@@ -309,6 +347,9 @@ impl Page {
         );
         on_modified(route_mode, sync_modified);
         add_info(mix, MIX_HINT, &fl!(l, "mix-hint"));
+        let error = add_info(mix, MIX_ERROR, "");
+        // SAFETY: 刚添加的属性。
+        unsafe { ffi::obs_property_text_set_info_type(error, ffi::OBS_TEXT_INFO_WARNING) };
         add_list(
             mix,
             scene::ROUTE_LAYOUT,
@@ -378,16 +419,28 @@ impl Page {
         self.state.borrow().observer.clone()
     }
 
-    fn status(&self, deadline: Instant) -> Option<SessionStatus> {
-        let shared = self.shared.as_ref()?;
-        let used = self.source.as_ref()?.get()?.used();
-        let mut status = None;
+    fn status(&self, deadline: Instant) -> Status {
+        let Some((shared, source)) = self
+            .shared
+            .as_ref()
+            .zip(self.source.as_ref().and_then(WeakSource::get))
+        else {
+            return Status::Idle;
+        };
+        let used = source.used();
+        let mut status = Status::Starting;
         wait_until(deadline, || {
-            let settled;
-            (status, settled) = shared.status(used);
-            settled
+            status = shared.status(used);
+            status.settled()
         });
         status
+    }
+
+    fn default_endpoint(&self, status: &Status) -> Option<EndpointId> {
+        status
+            .session()
+            .and_then(|s| s.endpoint)
+            .or_else(|| self.state.borrow().default_endpoint)
     }
 
     // 没有实例的属性页不观察端点。
@@ -395,10 +448,7 @@ impl Page {
         self.shared.as_ref()?;
         match scene::parse_device(device) {
             EndpointChoice::Fixed(id) => Some(id),
-            EndpointChoice::Default => self
-                .status(deadline)
-                .and_then(|s| s.endpoint)
-                .or_else(|| self.state.borrow().default_endpoint),
+            EndpointChoice::Default => self.default_endpoint(&self.status(deadline)),
         }
     }
 
@@ -627,6 +677,12 @@ impl Page {
 
         let custom = raw.route_mode.as_deref() == Some(scene::ROUTE_CUSTOM);
         show(props, MIX_HINT, !custom);
+        show(props, MIX_ERROR, state.route_error.is_some());
+        describe(
+            props,
+            MIX_ERROR,
+            state.route_error.as_deref().unwrap_or_default(),
+        );
         show(props, FOLD_NOTE, custom);
         for (key, _) in scene::route_values(&RouteSettings::default()) {
             let visible = match key {
@@ -638,7 +694,7 @@ impl Page {
         }
 
         let status = self.status(deadline);
-        let (text, severity) = self.texts.status(status.as_ref(), config.problem.as_ref());
+        let (text, severity) = self.texts.status(&status, config.problem.as_ref());
         describe(props, STATUS, &text);
         // SAFETY: 状态栏为本属性集的文本属性。
         unsafe {
@@ -664,23 +720,58 @@ impl Page {
     }
 
     // 首次切换到单独设置时沿用设备当前的混音值。
-    fn fill_route(&self, settings: Data) {
+    fn fill_route(&self, settings: Data, deadline: Instant) {
         let Some(source) = self.source.as_ref().and_then(WeakSource::get) else {
             return;
         };
+        self.state.borrow_mut().route_error = None;
         let raw = settings.raw();
         if raw.route_mode.as_deref() != Some(scene::ROUTE_CUSTOM) || !raw.route.is_empty() {
             return;
         }
-        let endpoint = self.observer().map(|o| o.endpoint());
-        let route = wavesprig_settings::default_path()
-            .zip(endpoint)
-            .and_then(|(path, id)| {
-                wavesprig_settings::Settings::load(&path)
-                    .ok()
-                    .map(|s| s.route(id))
-            })
-            .unwrap_or_default();
+        let status = self.status(deadline);
+        let device = scene::parse_device(&settings.string(scene::DEVICE));
+        // 文件损坏时会话仍持有上次有效值；不能用重新加载得到的默认值覆盖它。
+        let live = status.session().filter(|s| {
+            !s.pending
+                && !s.capture.stalled
+                && s.capture.state == CaptureState::Running
+                && s.endpoint.is_some_and(|id| match device {
+                    EndpointChoice::Fixed(selected) => selected == id,
+                    EndpointChoice::Default => true,
+                })
+        });
+        let route = (|| -> Result<RouteSettings, String> {
+            if let Some(status) = live {
+                return Ok(status.route);
+            }
+            // 页面打开后默认设备可能已改变，缓存仅用于展示，不能写进场景。
+            let id = match device {
+                EndpointChoice::Fixed(id) => id,
+                EndpointChoice::Default => Endpoints::new()
+                    .and_then(|e| e.default_endpoint())
+                    .map_err(|e| port_error("query the default playback device", &e).to_string())?
+                    .ok_or_else(|| fl!(self.texts.loader, "mix-no-device"))?,
+            };
+            let path = wavesprig_settings::default_path()
+                .ok_or_else(|| fl!(self.texts.loader, "mix-no-settings-path"))?;
+            wavesprig_settings::Settings::load(&path)
+                .map(|settings| settings.route(id))
+                .map_err(|e| e.to_string())
+        })();
+        let route = match route {
+            Ok(route) => route,
+            Err(error) => {
+                self.state.borrow_mut().route_error =
+                    Some(fl!(self.texts.loader, "mix-load-error", error = error));
+                settings.set(
+                    scene::ROUTE_MODE,
+                    &Value::Text(scene::ROUTE_FOLLOW.to_owned()),
+                );
+                source.update();
+                return;
+            }
+        };
         for (key, value) in scene::route_values(&route) {
             settings.set(key, &value);
         }
@@ -709,7 +800,8 @@ impl Page {
             });
         }
         settings.set_default(&scene::confirm_name(key), &Value::Text(value.to_owned()));
-        self.state.borrow_mut().confirm_error = result.err().map(|e| self.texts.confirm_error(&e));
+        self.state.borrow_mut().confirm_error =
+            result.err().map(|e| self.texts.messages.confirm_error(&e));
         self.sync(props, Some(settings), deadline);
     }
 
@@ -759,11 +851,12 @@ unsafe extern "C" fn sync_modified(
         else {
             return false;
         };
+        let deadline = settle_deadline();
         // SAFETY: 回调期间属性持有名称，立即复制。
         if unsafe { owned(ffi::obs_property_name(modified)) } == scene::ROUTE_MODE {
-            page.fill_route(settings);
+            page.fill_route(settings, deadline);
         }
-        page.sync(props, Some(settings), settle_deadline());
+        page.sync(props, Some(settings), deadline);
         true
     })
 }
@@ -805,6 +898,9 @@ unsafe extern "C" fn refresh_clicked(
         let Some(page) = (unsafe { page(props) }) else {
             return false;
         };
+        if let Some(shared) = &page.shared {
+            shared.retry();
+        }
         page.reload(props, settle_deadline());
         true
     })

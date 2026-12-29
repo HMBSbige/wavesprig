@@ -12,14 +12,14 @@ use wavesprig_i18n::{FluentLanguageLoader, Language};
 use wavesprig_identify::CaptureMode;
 use wavesprig_messages::Messages;
 use wavesprig_session::{
-    AttributionStatus, Candidates, ConfirmError, ConfirmedBy, EndpointChoice, Phase, RunningApp,
-    SessionStatus,
+    AttributionStatus, Candidates, ConfirmedBy, EndpointChoice, Phase, RunningApp,
 };
 use wavesprig_settings::VolumeFollow;
 use wavesprig_win::EndpointInfo;
 
 use crate::cstring;
 use crate::scene::{self, DEFAULT_DEVICE, ScopeProblem};
+use crate::status::Status;
 
 #[derive(RustEmbed)]
 #[folder = "i18n"]
@@ -27,7 +27,7 @@ struct Localizations;
 
 pub(crate) struct Texts {
     pub loader: FluentLanguageLoader,
-    messages: Messages,
+    pub messages: Messages,
     pub source_name: CString,
     pub module_description: CString,
 }
@@ -268,24 +268,30 @@ impl Texts {
         items
     }
 
-    pub(crate) fn confirm_error(&self, error: &ConfirmError) -> String {
-        match error {
-            ConfirmError::NoStream(_) => fl!(self.loader, "confirm-ended"),
-            ConfirmError::Save(e) => fl!(self.loader, "confirm-not-saved", error = e.to_string()),
-        }
-    }
-
     pub(crate) fn status(
         &self,
-        status: Option<&SessionStatus>,
+        status: &Status,
         problem: Option<&ScopeProblem>,
     ) -> (String, Severity) {
         let mut severity = Severity::Normal;
         let mut lines = Vec::new();
         match status {
-            None => lines.push(fl!(self.loader, "status-idle")),
-            Some(status) => {
-                let phase = status.phase();
+            Status::Idle => lines.push(fl!(self.loader, "status-idle")),
+            Status::Starting => lines.push(fl!(
+                self.loader,
+                "status",
+                phase = self.messages.phase(&Phase::Starting)
+            )),
+            Status::Failed(error) => {
+                severity = Severity::Error;
+                lines.push(fl!(
+                    self.loader,
+                    "status-start-failed",
+                    error = error.as_str()
+                ));
+            }
+            Status::Running(session) | Status::Stopped(session) => {
+                let phase = session.phase();
                 severity = match phase {
                     Phase::NoEndpoint | Phase::NotEnabled => Severity::Warning,
                     Phase::Error(_) => Severity::Error,
@@ -298,6 +304,10 @@ impl Texts {
                 ));
                 if phase == Phase::NotEnabled {
                     lines.push(fl!(self.loader, "enable-hint"));
+                }
+                if matches!(status, Status::Stopped(_)) {
+                    severity = Severity::Error;
+                    lines.push(fl!(self.loader, "status-retry"));
                 }
             }
         }
@@ -320,7 +330,7 @@ impl Texts {
             }
             None => {}
         }
-        let Some(status) = status else {
+        let Some(status) = status.session() else {
             return (lines.join("\n"), severity);
         };
         if status.scope.undecided != 0 {
@@ -351,8 +361,7 @@ impl Texts {
 
 #[cfg(test)]
 mod tests {
-
-    use wavesprig_core::{AppName, ChannelMask, EndpointId, ProcessIdentity, Qpc, StreamKey};
+    use wavesprig_core::{AppName, ChannelMask, EndpointId};
 
     use super::*;
 
@@ -513,7 +522,7 @@ mod tests {
 
     #[test]
     fn status_reports_scope_problems() {
-        let (text, severity) = zh().status(None, None);
+        let (text, severity) = zh().status(&Status::Idle, None);
         assert!(text.starts_with("状态：未使用"), "{text}");
         assert_eq!(severity, Severity::Normal);
 
@@ -521,25 +530,95 @@ mod tests {
             invalid: vec!["a|b".into(), "c?".into()],
             blocking: true,
         };
-        let (text, severity) = zh().status(None, Some(&blocking));
+        let (text, severity) = zh().status(&Status::Idle, Some(&blocking));
         assert!(text.contains("a|b；c?"), "{text}");
         assert!(text.contains("不录任何声音"), "{text}");
         assert_eq!(severity, Severity::Warning);
-        let (text, _) = en().status(None, Some(&ScopeProblem::Mode));
+        let (text, _) = en().status(&Status::Idle, Some(&ScopeProblem::Mode));
         assert!(text.contains("nothing is captured"), "{text}");
+    }
 
-        let key = StreamKey {
-            slot: 0,
-            generation: 0,
-            owner: ProcessIdentity { pid: 0, created: 0 },
-            opened: Qpc::from_ticks(0),
+    #[test]
+    fn startup_failure_is_not_idle_and_explains_recovery() {
+        let failure = Status::Failed("unsupported output sample rate 4000 Hz".into());
+        assert!(failure.retryable());
+        for texts in [zh(), en()] {
+            let (text, severity) = texts.status(&failure, None);
+            assert!(text.contains("4000 Hz"), "{text}");
+            assert_eq!(severity, Severity::Error);
+            assert!(!text.contains(&fl!(texts.loader, "status-idle")), "{text}");
+        }
+        let (text, _) = zh().status(&failure, None);
+        assert!(text.contains("刷新"), "{text}");
+        let (text, severity) = zh().status(&Status::Starting, None);
+        assert!(!text.contains("未使用"), "{text}");
+        assert_eq!(severity, Severity::Normal);
+    }
+
+    #[test]
+    fn session_errors_only_offer_restart_after_capture_stops() {
+        use wavesprig_session::{
+            CaptureState, EngineStatus, HubState, SourceError, StopReason, StreamCounters,
         };
+
+        let mut session = wavesprig_session::SessionStatus {
+            endpoint: Some(ACTIVE),
+            route: wavesprig_settings::RouteSettings::default(),
+            settings_error: Some("bad settings".into()),
+            deployed: None,
+            engine: None,
+            hub: None,
+            volume: wavesprig_session::VolumeStatus {
+                level: None,
+                gain: 1.0,
+                error: None,
+            },
+            scope: wavesprig_session::ScopeStatus::default(),
+            capture: wavesprig_session::CaptureHealth::default(),
+            control_error: None,
+            pending: true,
+        };
+        let status = Status::from(session.clone());
+        assert!(!status.retryable());
+        let (text, _) = zh().status(&status, None);
+        assert!(text.contains("读取设置失败，沿用上次的设置"), "{text}");
+        assert!(text.contains("bad settings"), "{text}");
         assert!(
-            zh().confirm_error(&ConfirmError::NoStream(key))
-                .contains("结束")
+            !text.contains("启动接收失败") && !text.contains("未使用"),
+            "{text}"
         );
-        let save = ConfirmError::Save("disk full".into());
-        assert!(en().confirm_error(&save).contains("disk full"));
+
+        session.pending = false;
+        session.capture.state = CaptureState::Running;
+        session.engine = Some(EngineStatus {
+            hub: HubState::Failed {
+                reason: SourceError::Missing,
+            },
+            host: None,
+            streams: Vec::new(),
+            unselected_receiving: 0,
+            totals: StreamCounters::default(),
+        });
+        assert!(!Status::from(session.clone()).retryable(), "断连由会话恢复");
+        session.capture.stalled = true;
+        assert!(
+            !Status::from(session.clone()).retryable(),
+            "卡住不等于已退出"
+        );
+
+        for reason in [
+            StopReason::Requested,
+            StopReason::Timer("timer failed".into()),
+        ] {
+            session.capture.state = CaptureState::Stopped(reason);
+            let status = Status::from(session.clone());
+            assert!(status.retryable() && status.settled());
+            for texts in [zh(), en()] {
+                let (text, severity) = texts.status(&status, None);
+                assert_eq!(severity, Severity::Error);
+                assert!(text.contains(&fl!(texts.loader, "status-retry")), "{text}");
+            }
+        }
     }
 
     /// 当前语言是进程级状态，依赖它的断言放在同一个测试里。

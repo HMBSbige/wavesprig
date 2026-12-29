@@ -17,6 +17,7 @@ mod page;
 mod scene;
 #[cfg(not(test))]
 mod source;
+mod status;
 mod text;
 
 #[cfg(not(test))]
@@ -25,7 +26,7 @@ mod exports {
     use std::panic::{self, AssertUnwindSafe};
 
     use crate::ffi::{self, ObsModule};
-    use crate::{cstring, source, text};
+    use crate::{cstring, page, source, text};
 
     pub(super) fn log(level: c_int, message: &str) {
         let text = cstring(format!("[wavesprig] {message}"));
@@ -59,6 +60,13 @@ mod exports {
     #[unsafe(no_mangle)]
     pub(crate) extern "C" fn obs_module_load() -> bool {
         guard(false, || {
+            if let Err(error) = page::start_release_worker() {
+                log(
+                    ffi::LOG_ERROR,
+                    &format!("can't start observer release worker: {error}"),
+                );
+                return false;
+            }
             source::register();
             log(
                 ffi::LOG_INFO,
@@ -70,7 +78,10 @@ mod exports {
 
     #[unsafe(no_mangle)]
     pub(crate) extern "C" fn obs_module_unload() {
-        guard((), || log(ffi::LOG_INFO, "unloaded"));
+        guard((), || {
+            page::stop_release_worker();
+            log(ffi::LOG_INFO, "unloaded");
+        });
     }
 
     /// # Safety

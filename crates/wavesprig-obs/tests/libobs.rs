@@ -27,6 +27,7 @@ const LEFT: f32 = 0.25;
 const RIGHT: f32 = -0.5;
 const SOURCE_ID: &CStr = c"wavesprig_tap_audio";
 const CHILD: &str = "WAVESPRIG_OBS_TEST_CHILD";
+const START_FAILURE: &str = "can't start receiving: unsupported output sample rate 4000 Hz";
 
 #[repr(C)]
 struct VideoInfo {
@@ -102,6 +103,7 @@ obs_api! {
     obs_data_create_from_json: fn(*const c_char) -> Opaque;
     obs_data_get_json: fn(Opaque) -> *const c_char;
     obs_data_set_string: fn(Opaque, *const c_char, *const c_char);
+    obs_data_get_string: fn(Opaque, *const c_char) -> *const c_char;
     obs_data_set_bool: fn(Opaque, *const c_char, bool);
     obs_data_get_bool: fn(Opaque, *const c_char) -> bool;
     obs_data_get_double: fn(Opaque, *const c_char) -> f64;
@@ -112,6 +114,8 @@ obs_api! {
     obs_data_release: fn(Opaque);
     obs_source_create: fn(*const c_char, *const c_char, Opaque, Opaque) -> Opaque;
     obs_source_update: fn(Opaque, Opaque);
+    obs_source_showing: fn(Opaque) -> bool;
+    obs_source_active: fn(Opaque) -> bool;
     obs_source_get_settings: fn(Opaque) -> Opaque;
     obs_source_release: fn(Opaque);
     obs_source_remove: fn(Opaque);
@@ -406,14 +410,13 @@ fn check_stream(chunks: &[Chunk]) {
     check_level(chunks, [LEFT, RIGHT]);
 }
 
+fn silent(chunk: &Chunk) -> bool {
+    chunk.left.iter().chain(&chunk.right).all(|&x| x == 0.0)
+}
+
 fn check_silent(chunks: &[Chunk]) {
     assert!(chunks.len() >= 50, "只收到 {} 块", chunks.len());
-    assert!(
-        chunks
-            .iter()
-            .flat_map(|c| c.left.iter().chain(&c.right))
-            .all(|&x| x == 0.0)
-    );
+    assert!(chunks.iter().all(silent));
 }
 
 // simhost 各声道频率为 hz × (1 + c / 16)。用正弦递推跨块检查漏样、重样和削波。
@@ -498,6 +501,18 @@ impl<'a> Probe<'a> {
                 item,
                 captured,
             }
+        }
+    }
+
+    fn hide(&self) {
+        // OBS 要到后续音频帧才会停用已隐藏的场景项。
+        // SAFETY: 场景项及其源由本实例持有。
+        unsafe {
+            assert!((self.obs.obs_sceneitem_set_visible)(self.item, false));
+            wait_until("源停用", || {
+                !(self.obs.obs_source_showing)(self.source)
+                    && !(self.obs.obs_source_active)(self.source)
+            });
         }
     }
 
@@ -855,6 +870,7 @@ fn confirm_page(
     check_level(&listed.captured.collect(Duration::from_secs(1)), level);
     let saved = std::fs::read_to_string(appdata.join(r"WaveSprig\streams.json")).unwrap();
     assert!(saved.contains(&keys[0].to_string()), "{saved}");
+    app_lists_fail_closed(obs, listed, level);
     drop(props);
 
     let props = Props::of(obs, listed.source);
@@ -905,6 +921,43 @@ fn confirm_page(
     }
 }
 
+// 调用时只有第一条流确认为 Game.exe，其他流来源未定；空排除名单应仍录入第一条流。
+fn app_lists_fail_closed(obs: &Obs, probe: &Probe<'_>, level: [f32; 2]) {
+    let wait_for_audio = |what, audible| {
+        probe.captured.take();
+        wait_until(what, || {
+            let chunks = probe.captured.chunks.lock().unwrap();
+            chunks.last_chunk::<50>().is_some_and(|new| {
+                if audible {
+                    new.iter().all(|c| near(c, level))
+                } else {
+                    new.iter().all(silent)
+                }
+            })
+        });
+    };
+    for (invalid, valid) in [
+        (
+            r#"{"scope_mode":"exclude","scope_apps":[{"value":"other.exe"},{"value":42}]}"#,
+            r#"{"scope_mode":"exclude","scope_apps":[{"value":""}]}"#,
+        ),
+        (
+            r#"{"scope_mode":"include","scope_apps":[{},{"value":"Game.exe"}]}"#,
+            r#"{"scope_mode":"include","scope_apps":[{"value":" Game.exe "}]}"#,
+        ),
+    ] {
+        probe.update(invalid);
+        let status = Props::of(obs, probe.source).description("status");
+        assert!(
+            status.contains("无法读取应用名单，不录任何声音"),
+            "{invalid}: {status}"
+        );
+        wait_for_audio("损坏名单禁止录入", false);
+        probe.update(valid);
+        wait_for_audio("修正名单后恢复录入", true);
+    }
+}
+
 fn status_follows_changes(obs: &Obs, probe: &Probe<'_>, device: &str) {
     let props = Props::of(obs, probe.source);
     let set = |name: &str, value: &str| {
@@ -926,18 +979,89 @@ fn status_follows_changes(obs: &Obs, probe: &Probe<'_>, device: &str) {
 
 /// # Safety
 ///
+/// libobs 已初始化，尚无输出场景或运行中的源。
+unsafe fn startup_failure_recovers(obs: &Obs) {
+    // SAFETY: 只改变测试宿主的音频设置；源失败时尚未投递音频。
+    unsafe {
+        assert!((obs.obs_reset_audio)(&AudioInfo {
+            samples_per_sec: 4_000,
+            speakers: 2,
+        }));
+        let scene = (obs.obs_scene_create)(c"启动恢复".as_ptr());
+        (obs.obs_set_output_source)(0, (obs.obs_scene_get_source)(scene));
+        let endpoint = random_endpoint();
+        let host = Host::start(endpoint, &[[LEFT, RIGHT]]);
+        let probe = Probe::new(
+            obs,
+            scene,
+            c"启动恢复",
+            &format!(
+                r#"{{"device_id":"{}","route_mode":"custom","route_limiter":false}}"#,
+                endpoint.mmdevice_id()
+            ),
+        );
+        let props = Props::of(obs, probe.source);
+        assert_status(&props, "启动接收失败");
+        assert_status(&props, "4000 Hz");
+        assert_eq!(logged(START_FAILURE), 1);
+
+        probe.update("{}");
+        assert_status(&Props::of(obs, probe.source), "启动接收失败");
+        thread::sleep(Duration::from_millis(2_100));
+        assert_eq!(logged(START_FAILURE), 1, "无变化与定时检查不能重试");
+
+        probe.update(r#"{"scope_guesses":true}"#);
+        assert_status(&Props::of(obs, probe.source), "启动接收失败");
+        assert_eq!(logged(START_FAILURE), 2, "配置变化应重新尝试启动");
+        assert!(props.click("refresh", probe.source));
+        assert_status(&props, "启动接收失败");
+        assert_eq!(logged(START_FAILURE), 3, "手动刷新只重试一次");
+
+        probe.hide();
+        assert_status(&Props::of(obs, probe.source), "未使用");
+        thread::sleep(Duration::from_millis(1_100));
+        assert_eq!(logged(START_FAILURE), 3, "隐藏时不能重试");
+        assert!((obs.obs_sceneitem_set_visible)(probe.item, true));
+        assert_status(&Props::of(obs, probe.source), "启动接收失败");
+        assert_eq!(logged(START_FAILURE), 4, "重新使用源应重试");
+
+        assert!((obs.obs_reset_audio)(&AudioInfo {
+            samples_per_sec: RATE,
+            speakers: 2,
+        }));
+        probe.update(r#"{"scope_guesses":false}"#);
+        probe
+            .captured
+            .settle("配置更新后从启动失败恢复", [LEFT, RIGHT]);
+        let before = stops();
+        assert!(props.click("refresh", probe.source));
+        assert_status(&props, "正在接收");
+        check_stream(&probe.captured.collect(Duration::from_secs(1)));
+        assert_eq!(stops(), before, "刷新不能重启正常会话");
+        assert_eq!(logged(START_FAILURE), 4);
+        drop(probe);
+        (obs.obs_set_output_source)(0, ptr::null_mut());
+        (obs.obs_source_remove)((obs.obs_scene_get_source)(scene));
+        (obs.obs_scene_release)(scene);
+        wait_until("恢复后的源停止", || stops() > before);
+        assert!(props.click("refresh", ptr::null_mut()));
+        assert_status(&props, "未使用");
+        drop((props, host));
+    }
+}
+
+/// # Safety
+///
 /// libobs 已初始化，`scene` 是输出场景。
 unsafe fn per_source_mix(obs: &Obs, scene: Opaque, appdata: &Path) {
     let endpoint = random_endpoint();
     let dir = appdata.join("WaveSprig");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("settings.json"),
-        format!(
-            r#"{{"version":1,"endpoints":{{"{endpoint}":{{"outputGainDb":-6.0206,"limiter":{{"enabled":false}}}}}}}}"#
-        ),
-    )
-    .unwrap();
+    let path = dir.join("settings.json");
+    let saved = format!(
+        r#"{{"version":1,"endpoints":{{"{endpoint}":{{"outputGainDb":-6.0206,"limiter":{{"enabled":false}}}}}}}}"#
+    );
+    std::fs::write(&path, &saved).unwrap();
     let host = Host::start(endpoint, &[[LEFT, RIGHT]]);
     let settings = format!(r#"{{"device_id":"{}"}}"#, endpoint.mmdevice_id());
     // SAFETY: 调用方持有已初始化的 libobs 和场景，寿命覆盖这些源。
@@ -953,6 +1077,11 @@ unsafe fn per_source_mix(obs: &Obs, scene: Opaque, appdata: &Path) {
 
     let before = stops();
     let props = Props::of(obs, one.source);
+    std::fs::write(&path, "{").unwrap();
+    wait_until("会话保留损坏前的混音", || {
+        assert!(props.click("refresh", one.source));
+        props.description("status").contains("读取设置失败")
+    });
     one.captured.take();
     assert!(props.change(&one, "route_mode", |s| set_string(
         obs,
@@ -983,10 +1112,66 @@ unsafe fn per_source_mix(obs: &Obs, scene: Opaque, appdata: &Path) {
     assert_eq!(stops(), before);
     wait_until("记录单独的混音", || logged("mix: own settings") > 0);
 
+    std::fs::write(&path, &saved).unwrap();
     one.update(r#"{"route_mode":"device"}"#);
     one.captured.settle("源 1 改回设备设置", half);
-    assert_eq!(stops(), before + 1);
     check_level(&two.captured.collect(Duration::from_secs(1)), half);
+    check_continuous(&one.captured.take());
+    assert_eq!(stops(), before, "改回跟随设备不应重启会话");
+
+    // 无可用会话时读取所选端点，而非属性页仍在观察的旧端点。
+    two.hide();
+    let props = Props::of(obs, two.source);
+    assert_status(&props, "未使用");
+    let other = random_endpoint();
+    two.update(&format!(r#"{{"device_id":"{}"}}"#, other.mmdevice_id()));
+    std::fs::write(&path, "{").unwrap();
+    let custom = || {
+        assert!(props.change(&two, "route_mode", |s| set_string(
+            obs,
+            s,
+            "route_mode",
+            "custom"
+        )));
+    };
+    custom();
+    two.with_settings(|s| {
+        assert!(
+            !has_user_value(obs, s, "route_gain_db"),
+            "加载失败不能写入默认混音"
+        );
+        // SAFETY: with_settings 持有设置引用，立即复制字符串。
+        let mode = text(unsafe { (obs.obs_data_get_string)(s, c"route_mode".as_ptr()) });
+        assert_eq!(mode, "device");
+    });
+    assert!(props.visible("mix_error") && props.visible("mix_hint"));
+    assert!(!props.visible("route_gain_db"));
+    assert!(
+        props
+            .description("mix_error")
+            .contains("无法读取设备混音设置")
+    );
+
+    let other_settings = saved
+        .replace(&endpoint.to_string(), &other.to_string())
+        .replace("-6.0206", "-12.0412");
+    std::fs::write(&path, other_settings).unwrap();
+    let check_saved = || {
+        two.with_settings(|s| {
+            // SAFETY: with_settings 持有设置引用。
+            let gain = unsafe { (obs.obs_data_get_double)(s, c"route_gain_db".as_ptr()) };
+            assert!((gain + 12.0412).abs() < 1e-3, "{gain}");
+        });
+    };
+    custom();
+    check_saved();
+    assert!(!props.visible("mix_error") && props.visible("route_gain_db"));
+    two.update(r#"{"route_mode":"device"}"#);
+    std::fs::write(&path, "{").unwrap();
+    custom();
+    check_saved();
+    std::fs::write(&path, &saved).unwrap();
+    drop(props);
     drop((one, two));
     drop(host);
 }
@@ -1100,6 +1285,8 @@ fn run(dir: &Path, appdata: &Path) {
         let props = (obs.obs_get_source_properties)(SOURCE_ID.as_ptr());
         assert!(!props.is_null());
         (obs.obs_properties_destroy)(props);
+
+        startup_failure_recovers(&obs);
 
         let endpoint = random_endpoint();
         let host = Host::start(endpoint, &[[LEFT, RIGHT]]);
@@ -1236,6 +1423,7 @@ fn run(dir: &Path, appdata: &Path) {
         (obs.obs_sceneitem_remove)(item);
         (obs.obs_source_release)(source);
         wait_until("删除的源停止接收", || stops() > before);
+        let last_props = Props::of(&obs, second);
         (obs.obs_source_remove_audio_capture_callback)(second, on_audio, captured2.param());
         (obs.obs_source_release)(second);
         (obs.obs_data_release)(settings);
@@ -1247,6 +1435,8 @@ fn run(dir: &Path, appdata: &Path) {
         (obs.obs_source_remove)((obs.obs_scene_get_source)(scene));
         (obs.obs_scene_release)(scene);
         wait_until("退出时销毁的源停止接收", || stops() > before);
+        // 最后一个页面观察者交给释放线程后立即卸载，不能遗留后台任务。
+        drop(last_props);
         (obs.obs_shutdown)();
         assert!(started.elapsed() < Duration::from_secs(5));
         drop(host);
@@ -1264,7 +1454,13 @@ fn run(dir: &Path, appdata: &Path) {
     assert!(lines.len() < 120, "日志过多");
     let warnings: Vec<_> = log
         .iter()
-        .filter(|(level, line)| *level <= 200 && line.contains("wavesprig"))
+        .filter(|(level, line)| {
+            *level <= 200
+                && line.contains("wavesprig")
+                && !(*level == 100
+                    && line.starts_with("[wavesprig]")
+                    && line.ends_with(START_FAILURE))
+        })
         .collect();
     assert!(warnings.is_empty(), "{warnings:#?}");
 }
