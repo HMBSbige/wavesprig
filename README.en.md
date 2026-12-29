@@ -11,27 +11,27 @@
 ![Windows 11 x64](https://img.shields.io/badge/Windows%2011-x64-0078D4) [![GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-3DA639)](LICENSE)
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-en-dark.png">
-  <img src="docs/images/overview-en-light.png" width="820" alt="The WaveSprig Overview page for an enabled headset, showing the path the sound takes">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/monitor-en-dark.png">
+  <img src="docs/images/monitor-en-light.png" width="820" alt="WaveSprig monitoring headphones: the game and Discord are captured, while music and the browser are excluded">
 </picture>
 
 </div>
 
-Virtual surround and equalizers are meant for your ears, not for your stream or recordings. WaveSprig copies the sound before it reaches those effects and hands the copy to OBS or saves it as WAV. What you hear stays the same, and you can put game, voice chat and music on separate tracks.
+WaveSprig captures audio before device effects such as virtual surround and EQ. Send apps to separate OBS tracks or record directly to WAV.
 
 ```mermaid
 flowchart LR
     A["Game · Voice chat · Music"] --> W(["WaveSprig"])
-    W --> E["Your existing effects<br>Virtual surround · Equalizer"] --> H["What you hear"]
+    W --> E["Device effects<br>Virtual surround · EQ"] --> H["What you hear"]
     W -. a copy .-> R["OBS tracks · WAV recordings"]
 ```
 
 ## Highlights
 
-- **What you hear isn't touched.** Your effects keep working and no buffering is added. If OBS or WaveSprig freezes or quits, your sound carries on.
-- **One track per app.** Each OBS source can capture only the apps you list, or everything except them, with its own mix.
-- **Separate processing for recordings.** Surround downmix, gain and limiting apply only to what's recorded.
-- **Fully reversible.** Disabling or uninstalling puts the original effects back and keeps later changes made by you or your drivers.
+- **Uninterrupted playback.** Your effects stay active with no extra buffering. Playback continues even if OBS or WaveSprig freezes or exits.
+- **Separate tracks by app.** Each OBS source has its own app filters and mix.
+- **Recording-only processing.** Downmixing surround sound to stereo, adjusting gain and applying a limiter affect only the recording.
+- **Reversible setup.** Disabling or uninstalling WaveSprig restores the original effects while preserving later changes you or your drivers made to the effects chain.
 
 ## Requirements
 
@@ -45,66 +45,73 @@ flowchart LR
 
 1. Open `wavesprig.exe` and turn off audio protection under **Diagnostics**.
 2. Select the playback device you want to record, choose **Enable**, then restart the Windows Audio service when prompted. All sound cuts out for a few seconds.
-3. Install the plugin under **OBS integration**, then restart OBS.
-4. In OBS, add a **WaveSprig Tap Audio** source and pick the same playback device.
+
+**Using OBS**
+
+1. Install the plugin under **OBS integration**, then restart OBS.
+2. Add a **WaveSprig Tap Audio** source and select the same playback device.
 
 > [!TIP]
 > If OBS is also capturing Desktop Audio from the same device, mute or remove it, or you'll record everything twice.
 
-You can record without OBS, too: start a recording under **Mix & record**, either as a single mix or with a separate file for each stream.
+**Local recording**
+
+Click **Mix WAV** to choose a format and folder, then **Start recording**. You can save the mix and a raw WAV for each stream at the same time.
 
 ## Recording apps separately
 
-Add several WaveSprig sources in OBS, choose which apps each one captures in its properties, then assign them to tracks in **Advanced Audio Properties**. Once that's set up, WaveSprig itself doesn't need to be open.
+Add one WaveSprig source per group of apps in OBS. Include or exclude apps in each source’s properties, then assign tracks in **Advanced Audio Properties**. You can close WaveSprig after setup.
 
 <div align="center">
 <img src="docs/images/obs-en.png" width="600" alt="Capture scope in the OBS source properties, set to capture only Discord.exe">
 </div>
 
-| Capture | What's recorded |
+| OBS capture scope | What's recorded |
 | --- | --- |
-| All sound (default) | Everything playing on the device |
-| Only listed apps | Only the apps on the list |
-| All except listed apps | Every app that isn't on the list |
-| Selected streams | The streams you tick; tick again when an app reopens its sound |
+| All sound (default) | All audio passing through WaveSprig on the device, even if the app is unknown |
+| Only listed apps | Audio from apps on the list |
+| All except listed apps | Audio from apps outside the list |
+| Selected streams | Only the streams you select. Reselect them when an app reopens them. |
 
-Windows doesn't tell WaveSprig which app a sound comes from, so every stream shows how sure the match is:
+Windows doesn't identify the app behind each stream at the point where WaveSprig captures audio. When you filter by app, WaveSprig uses these identification results:
 
-- **Confirmed**: the source is clear, and your settings decide whether it's captured.
-- **Guess**: its level changes match an app, but this may be wrong. Not captured unless you turn on **Use guesses**.
-- **Unknown**: the exact app can't be determined. It's captured only if your settings include every app it could be. You can listen to it in WaveSprig and confirm the source yourself.
+- **Confirmed**: WaveSprig checks the identified app against your list.
+- **Guess**: WaveSprig matches changes in audio levels to an app. It uses that match only if you enable **Use guesses**. An incorrect match can let unwanted audio through or exclude audio you want.
+- **Unknown or guesses disabled**: All possible sources must match your rules. You can listen to the stream in WaveSprig and confirm its source manually.
+
+The menu next to **Local capture** affects local recordings only, not OBS.
 
 <div align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/monitor-en-dark.png">
-  <img src="docs/images/monitor-en-light.png" width="640" alt="The WaveSprig Monitor page, listing what each app is playing and whether it's captured">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/scope-en-dark.png">
+  <img src="docs/images/scope-en-light.png" width="720" alt="WaveSprig capture scope set to Only these apps, with Discord.exe and Game.exe selected">
 </picture>
 </div>
 
-Open OBS before the apps you want to record. New sounds are then usually matched within about 0.05 seconds.
+Open OBS before launching the apps you want to record. This makes it easier to identify each stream’s source.
 
 ## FAQ
 
 <details>
 <summary><b>Nothing is recorded</b></summary>
 
-- Make sure the app plays to the device that has WaveSprig enabled. Apps that follow the Windows default device move along when the default changes.
-- Check the status in the source properties. "Nothing playing is in the capture scope" means no app on the list is playing, or its source hasn't been confirmed yet.
-- Check the device on WaveSprig's **Overview** page and follow the advice there.
+- Check that WaveSprig is enabled on the device the app is actually using.
+- If OBS reports “Nothing playing is in the capture scope”, check the app filters and identified sources.
+- Check the signal path and diagnostics under **Device details** in WaveSprig.
 
 </details>
 
 <details>
 <summary><b>An app is never identified</b></summary>
 
-When several apps play at once, WaveSprig often can't identify sound that was already playing before OBS or WaveSprig was opened, or that started at almost the same moment as another app. Restart playback in the app, or set the source yourself under **Confirm or correct sources** in the source properties.
+Apps that start playing together or before capture begins can be hard to distinguish. Restart playback in just the target app, or choose **Confirm or correct sources** in the source properties.
 
 </details>
 
 <details>
 <summary><b>The very beginning of a sound is missing</b></summary>
 
-With a list of apps, capture starts once the source is confirmed, so about 0.05 seconds is usually missing at the start. Choose **All sound** if you need every beginning intact.
+Filtering by app can cut off about 0.05 seconds at the start. Choose **All sound** to keep the beginning.
 
 </details>
 
@@ -124,12 +131,10 @@ Uninstall WaveSprig under **Diagnostics**, then turn audio protection back on. R
 
 ## Known limitations
 
-- Exclusive mode, hardware-offloaded and spatial audio can bypass WaveSprig. You'll hear that sound, but it can't be recorded.
+- Exclusive mode, hardware offload and spatial audio can bypass WaveSprig and prevent capture.
 - Apps that share an executable name, such as those built on `msedgewebview2.exe`, can't be told apart.
-- In rare cases a sound is matched to the wrong app. You can correct it yourself.
+- In rare cases, WaveSprig may identify the wrong app as the source of a sound. You can correct it manually.
 
 ## License
 
 [GPL-3.0-or-later](LICENSE)
-
-Curious how it works? See the [architecture](docs/architecture.md) (in Chinese).
