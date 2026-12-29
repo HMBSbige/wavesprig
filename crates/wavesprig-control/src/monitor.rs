@@ -1,7 +1,6 @@
 //! 监测会话合并来源观察与引擎统计，混音与原始录音共享会话的流选择。
 
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -17,10 +16,8 @@ use wavesprig_session::{
 use wavesprig_settings::RouteSettings;
 
 use crate::model::{Level, LinkState, Live, Source, StreamCapture, StreamRow, StreamStats};
-use crate::record::{MixChunk, SelectionSource};
+use crate::record::{MixTap, SelectionSource};
 
-/// 每块 10 ms，最多积压 4 秒。
-const MIX_BACKLOG: usize = 400;
 const DEFAULT_RATE: u32 = 48_000;
 const DORMANT_AFTER: Duration = Duration::from_secs(5);
 /// 每次发布（约 100 ms）显示电平最多回落到原来的这个比例（约 3 dB）。
@@ -51,7 +48,7 @@ pub(crate) fn system_observers() -> Arc<Observers> {
 #[derive(Default)]
 struct Tap {
     meter: Mutex<Option<LevelMeter>>,
-    mix: Mutex<Option<SyncSender<MixChunk>>>,
+    mix: MixTap,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -69,16 +66,7 @@ impl Tap {
             };
             meter.process_planar(block.planar(), block.frames);
         }
-        if let Some(tx) = &*lock(&self.mix) {
-            let format = StreamFormat::new(block.sample_rate, channels, block.layout.mask())?;
-            // 写入线程落后时丢弃，它按帧号补静音并计为缺口。
-            let _ = tx.try_send(MixChunk {
-                frame: block.frame,
-                format,
-                samples: block.interleaved(),
-            });
-        }
-        Ok(())
+        self.mix.block(block)
     }
 
     fn take_levels(&self) -> Vec<Level> {
@@ -151,14 +139,8 @@ impl Monitor {
         Arc::new(move || session.selection())
     }
 
-    pub(crate) fn tap_mix(&self) -> Receiver<MixChunk> {
-        let (tx, rx) = mpsc::sync_channel(MIX_BACKLOG);
-        *lock(&self.tap.mix) = Some(tx);
-        rx
-    }
-
-    pub(crate) fn untap_mix(&self) {
-        lock(&self.tap.mix).take();
+    pub(crate) fn mix(&self) -> MixTap {
+        self.tap.mix.clone()
     }
 
     // 未观察到宿主时不能据此清除勾选或停止试听。
@@ -282,7 +264,9 @@ impl Rows {
                 }
                 let stats = engine_streams
                     .iter()
-                    .find(|e| e.key == s.key)
+                    .filter(|e| e.key == s.key)
+                    // 同一条流重新入选时，上一段可能还在淡出。
+                    .min_by_key(|e| e.state == StreamState::Draining)
                     .map(|e| StreamStats {
                         state: e.state,
                         drift_ppm: e.drift_ppm,

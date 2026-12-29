@@ -219,7 +219,11 @@ fn capture_state_follows_the_selection_and_the_rule() {
 #[test]
 fn recorded_streams_the_observer_has_not_seen_are_listed() {
     let mut rows = Rows::default();
-    let engine = engine(&[(5, StreamState::Receiving), (6, StreamState::Draining)]);
+    let engine = engine(&[
+        (5, StreamState::Draining),
+        (5, StreamState::Receiving),
+        (6, StreamState::Draining),
+    ]);
     let empty = observation(Vec::new());
     let shown = rows.update(
         Instant::now(),
@@ -232,4 +236,8 @@ fn recorded_streams_the_observer_has_not_seen_are_listed() {
     assert_eq!(shown[0].source, Source::Unknown);
     assert_eq!(shown[0].capture, StreamCapture::Recorded);
     assert!(shown[0].receiving);
+    assert_eq!(
+        shown[0].stats.as_ref().unwrap().state,
+        StreamState::Receiving
+    );
 }

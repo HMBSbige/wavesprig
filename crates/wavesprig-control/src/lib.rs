@@ -19,6 +19,9 @@ mod settings;
 mod testing;
 mod update;
 
+use std::io;
+use std::path::{Path, PathBuf};
+
 pub use controller::{Config, Controller};
 pub use health::{Health, Tone};
 pub use instance::{Instance, WINDOW_TITLE};
@@ -48,4 +51,19 @@ fn start_error(error: wavesprig_session::StartError) -> PortError {
         wavesprig_session::StartError::Os(error) => error,
         wavesprig_session::StartError::SampleRate(_) => PortError::other(error.to_string()),
     }
+}
+
+fn create_output_dir(parent: &Path) -> io::Result<PathBuf> {
+    std::fs::create_dir_all(parent)?;
+    let name = wavesprig_win::local_timestamp();
+    let mut dir = parent.join(&name);
+    let mut n = 1;
+    while let Err(e) = std::fs::create_dir(&dir) {
+        if e.kind() != io::ErrorKind::AlreadyExists {
+            return Err(e);
+        }
+        n += 1;
+        dir = parent.join(format!("{name}-{n}"));
+    }
+    Ok(dir)
 }

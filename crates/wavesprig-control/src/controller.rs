@@ -586,7 +586,7 @@ impl Worker {
             self.view.recording = Some(failed_recording(endpoint, RecordingError::NoMonitor));
             return;
         };
-        let source = mix.then(|| monitor.tap_mix());
+        let source = mix.then(|| monitor.mix());
         let selection = raw.then(|| monitor.selection());
         match Recorder::start(&self.view.recordings_dir, endpoint, source, selection) {
             Ok(recorder) => {
@@ -597,7 +597,6 @@ impl Worker {
                 });
             }
             Err(error) => {
-                monitor.untap_mix();
                 self.view.recording = Some(failed_recording(endpoint, error));
             }
         }
@@ -608,13 +607,7 @@ impl Worker {
         let Some(active) = self.recording.take() else {
             return;
         };
-        if let Some(monitor) = &self.monitor {
-            monitor.untap_mix();
-        }
-        self.view.recording = Some(Recording {
-            endpoint: active.endpoint,
-            state: active.finish(),
-        });
+        self.view.recording = Some(active.finish(None));
         self.dirty = true;
     }
 
