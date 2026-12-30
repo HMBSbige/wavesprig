@@ -1,11 +1,11 @@
-use nsh_base::{ButtonElement, button, theme};
+use nsh_base::{ButtonElement, theme};
 use nsh_core::{platform::clipboard::data_uri, prelude::*};
 use wavesprig_control::{Command, EndpointId};
 
 use super::{
     Page, Workspace,
-    theme::tone,
-    widgets::{clipped, col, glyph, hint, icon_button, row, tooltip},
+    theme::{accent, tone},
+    widgets::{clipped, col, glyph, hint, icon_button, list_item, row, subtitle, tooltip},
 };
 use crate::locale::{Locale, t};
 
@@ -17,13 +17,8 @@ impl Workspace {
             .px_2()
             .py_3()
             .gap_3()
-            .child(image(data_uri("image/png", LOGO)).size(px(34.)))
-            .child(
-                text("WaveSprig")
-                    .text_size(px(20.))
-                    .line_height(px(28.))
-                    .font_weight(FontWeight::SEMIBOLD),
-            );
+            .child(image(data_uri("image/png", LOGO)).size(px(32.)))
+            .child(subtitle("WaveSprig"));
         let header = row()
             .justify_between()
             .pl_2()
@@ -65,16 +60,16 @@ impl Workspace {
             .gap_1()
             .pt_3()
             .border_t_1()
-            .border_color(theme().sidebar_border)
+            .border_color(theme().border)
             .children(pages.into_iter().map(|(page, id, icon, label)| {
-                nav_item(id, move || self.page.get() == page)
+                list_item(id, move || self.page.get() == page)
                     .accessibility_label(label.clone())
                     .child(glyph(icon))
                     .child(text(label).flex_1())
                     .when(page == Page::Settings, |b| {
                         b.child(when(
                             move || self.state.with(|s| s.update.state.release().is_some()),
-                            || view().size(px(8.)).rounded_full().bg(theme().primary),
+                            || view().size(px(8.)).rounded_full().bg(accent),
                         ))
                     })
                     .on_press(move || self.navigate(page))
@@ -83,10 +78,8 @@ impl Workspace {
             .flex_none()
             .w(px(236.))
             .p_3()
-            .bg(theme().sidebar)
-            .text_color(theme().sidebar_foreground)
             .border_r_1()
-            .border_color(theme().sidebar_border)
+            .border_color(theme().border)
             .child(brand)
             .child(header)
             .child(scroll().flex_1().min_h_0().child(list))
@@ -114,7 +107,7 @@ impl Workspace {
                 Some((name, status, detail, tone(e.health.tone())))
             })
         });
-        nav_item(&id.to_string(), move || {
+        list_item(&id.to_string(), move || {
             self.page.get() == Page::Device && self.selected.get() == Some(id)
         })
         .accessibility_label(move || {
@@ -131,19 +124,12 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .tooltip(tooltip(detail))
-                    .child(clipped(name).font_weight(FontWeight::MEDIUM))
+                    .child(clipped(name))
                     .child(
                         row()
                             .gap_1()
                             .child(view().size(px(6.)).rounded_full().bg(color))
-                            .child(
-                                text(status)
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .line_height(px(17.))
-                                    .text_color(theme().muted_foreground),
-                            ),
+                            .child(hint(status).flex_1().truncate()),
                     )
             })
         }))
@@ -156,24 +142,4 @@ impl Workspace {
             self.navigate(Page::Device);
         })
     }
-}
-
-fn nav_item(id: &str, selected: impl IntoReactive<bool>) -> ButtonElement {
-    let theme = theme();
-    button()
-        .test_id(id)
-        .flex_row()
-        .items_center()
-        .w_full()
-        .gap_3()
-        .p(px(10.))
-        .rounded(px(8.))
-        .cursor_pointer()
-        .hover(|s| s.bg(theme.sidebar_accent.opacity(0.6)))
-        .focus_visible(|s| s.ring_inset().ring(px(2.)).ring_color(theme.sidebar_ring))
-        .selected(selected.into_reactive())
-        .selected_style(|s| {
-            s.bg(theme.sidebar_accent)
-                .text_color(theme.sidebar_accent_foreground)
-        })
 }

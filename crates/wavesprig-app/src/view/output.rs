@@ -5,7 +5,7 @@ use wavesprig_control::OutputLayout;
 use super::{
     Panel, Workspace,
     theme::{GOOD, WARNING},
-    widgets::{col, hint, row},
+    widgets::{caption, col, hint, row},
 };
 use crate::locale::t;
 
@@ -21,7 +21,7 @@ impl Workspace {
             .min_w(px(92.))
             .max_w(px(220.))
             .gap_1()
-            .child(hint(move || label.get()).text_size(px(12.)))
+            .child(hint(move || label.get()))
             .child(
                 level_bar(peak, None)
                     .test_id("stream-input-level")
@@ -62,7 +62,7 @@ impl Workspace {
             }
             labels.extend([t!(l, "channel-side-left"), t!(l, "channel-side-right")]);
         }
-        view()
+        caption(view())
             .grid()
             .grid_cols(if layout == OutputLayout::Stereo {
                 1_u16
@@ -73,7 +73,6 @@ impl Workspace {
             .gap_y(px(2.))
             .flex_1()
             .min_w_0()
-            .text_size(px(13.))
             .text_color(theme().muted_foreground)
             .children(labels.into_iter().enumerate().map(|(index, name)| {
                 let level = computed(move || {

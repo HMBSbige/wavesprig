@@ -7,7 +7,13 @@ use nsh_base::{
 use nsh_core::{EllipsizeMode, element::Answer, prelude::*};
 use wavesprig_control::{Action, CloseState, Command};
 
-use super::{Panel, Workspace};
+use super::{
+    Panel, Workspace,
+    theme::{
+        CONTROL, CONTROL_BOTTOM, CONTROL_HOVER, CONTROL_PRESSED, CONTROL_TOP, DISABLED_ACCENT,
+        ON_DISABLED_ACCENT, STRONG, accent, on_accent,
+    },
+};
 use crate::locale::t;
 
 #[derive(Clone, Copy)]
@@ -34,19 +40,24 @@ pub(super) fn field_row(label: impl IntoElement, value: impl IntoElement) -> Vie
     view()
         .flex_row()
         .gap_3()
-        .child(view().w(px(150.)).flex_none().child(label))
+        .child(view().w(px(160.)).flex_none().child(label))
         .child(view().flex_1().min_w_0().child(value))
 }
 
 pub(super) fn field(label: impl Into<SharedString>, value: impl IntoElement) -> View {
-    field_row(hint(label.into()), value)
+    field_row(
+        text(label.into()).text_color(theme().muted_foreground),
+        value,
+    )
+    .items_baseline()
 }
 
 pub(super) fn glyph(icon: &'static str) -> Text {
     text(icon)
         .font_family("Segoe Fluent Icons")
+        .allow_font_scaling(false)
         .text_size(px(16.))
-        .line_height(px(18.))
+        .line_height(px(16.))
         .flex_none()
 }
 
@@ -58,9 +69,9 @@ pub(super) fn tooltip(label: impl Into<SharedString>) -> View {
         .bg(theme.popover)
         .border_1()
         .border_color(theme.border)
-        .rounded_md()
+        .rounded_sm()
         .shadow_md()
-        .child(hint(label.into()).text_color(theme.popover_foreground))
+        .child(caption(text(label.into())).text_color(theme.foreground))
 }
 
 pub(super) fn clipped(label: impl Into<SharedString>) -> Text {
@@ -72,38 +83,52 @@ pub(super) fn clipped(label: impl Into<SharedString>) -> Text {
 }
 
 pub(super) fn path_label(path: &Path) -> Text {
-    clipped(path.display().to_string()).text_overflow(EllipsizeMode::Middle)
-}
-
-pub(super) fn heading(label: impl IntoReactive<SharedString>) -> Text {
-    text(label)
-        .text_size(px(16.))
-        .line_height(px(22.))
-        .font_weight(FontWeight::SEMIBOLD)
-}
-
-pub(super) fn hint(label: impl IntoReactive<SharedString>) -> Text {
-    text(label)
-        .text_size(px(13.))
-        .line_height(px(19.))
+    clipped(path.display().to_string())
+        .text_overflow(EllipsizeMode::Middle)
         .text_color(theme().muted_foreground)
 }
 
-pub(super) fn badge(label: impl Into<SharedString>, color: AdaptiveColor) -> View {
+pub(super) fn page_title(label: Text) -> Text {
+    label
+        .text_size(px(28.))
+        .line_height(px(36.))
+        .font_weight(FontWeight::SEMIBOLD)
+}
+
+pub(super) fn subtitle(label: impl IntoReactive<SharedString>) -> Text {
+    heading(label).text_size(px(20.)).line_height(px(28.))
+}
+
+pub(super) fn heading(label: impl IntoReactive<SharedString>) -> Text {
+    text(label).font_weight(FontWeight::SEMIBOLD)
+}
+
+pub(super) fn caption<T: Styled>(item: T) -> T {
+    item.text_size(px(12.)).line_height(px(16.))
+}
+
+pub(super) fn hint(label: impl IntoReactive<SharedString>) -> Text {
+    caption(text(label)).text_color(theme().muted_foreground)
+}
+
+pub(super) fn badge(
+    label: impl Into<SharedString>,
+    color: impl IntoReactive<AdaptiveColor>,
+) -> View {
+    let color = color.into_reactive();
     view()
-        .rounded(px(5.))
+        .rounded_sm()
         .px_2()
-        .py(px(1.))
-        .bg(color.opacity(0.1))
-        .child(
-            text(label.into())
-                .text_size(px(12.))
-                .line_height(px(18.))
-                .text_color(color),
-        )
+        .py(px(2.))
+        .bg(color.clone().map(|c| c.opacity(0.1)))
+        .child(caption(text(label.into())).text_color(color))
 }
 
 pub(super) fn section(title: impl IntoReactive<SharedString>) -> View {
+    card().child(heading(title))
+}
+
+pub(super) fn subsection(title: impl IntoReactive<SharedString>) -> View {
     col()
         .gap_3()
         .border_t_1()
@@ -112,13 +137,26 @@ pub(super) fn section(title: impl IntoReactive<SharedString>) -> View {
         .child(heading(title))
 }
 
-pub(super) fn notice(color: AdaptiveColor) -> View {
+pub(super) fn card() -> View {
+    let theme = theme();
+    col()
+        .gap_3()
+        .px_4()
+        .py_3()
+        .rounded_lg()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.card)
+}
+
+pub(super) fn notice(color: impl IntoReactive<AdaptiveColor>) -> View {
+    let color = color.into_reactive();
     col()
         .p_3()
-        .rounded_md()
-        .bg(color.opacity(0.1))
-        .border_l(px(2.))
-        .border_color(color)
+        .rounded_sm()
+        .bg(color.map(|c| c.opacity(0.1)))
+        .border_1()
+        .border_color(theme().border)
 }
 
 fn control<T: ComponentBuilder>(control: T, id: &str) -> T {
@@ -129,41 +167,51 @@ fn control<T: ComponentBuilder>(control: T, id: &str) -> T {
         .items_center()
         .justify_center()
         .gap_2()
-        .text_size(px(13.))
-        .line_height(px(19.))
-        .py(px(6.))
-        .px_3()
-        .rounded(px(6.))
-        .border_1()
-        .border_color(theme.input)
-        .cursor_pointer()
-        .hover(|s| s.bg(theme.accent))
-        .active(|s| s.opacity(0.75))
+        .min_h(px(32.))
+        .rounded_sm()
         .focus_visible(|s| s.ring(px(2.)).ring_color(theme.ring).ring_offset(px(1.)))
-        .disabled_style(|s| s.opacity(0.45).cursor(Cursor::Default))
 }
 
 fn primary<T: Styled>(s: T) -> T {
-    let theme = theme();
-    s.bg(theme.primary)
-        .border_color(theme.primary)
-        .text_color(theme.primary_foreground)
-        .font_weight(FontWeight::SEMIBOLD)
+    s.bg(accent)
+        .border_color(AdaptiveColor::TRANSPARENT)
+        .text_color(on_accent)
 }
 
 fn action_button(id: &str, kind: Kind) -> ButtonElement {
-    let button = control(nsh_base::button(), id);
+    let theme = theme();
+    let button = control(nsh_base::button(), id)
+        .px(px(11.))
+        .py_1()
+        .border_1()
+        .disabled_style(|s| match kind {
+            Kind::Primary => s.bg(DISABLED_ACCENT).text_color(ON_DISABLED_ACCENT),
+            _ => s.opacity(0.45),
+        });
     match kind {
-        Kind::Normal => button,
-        Kind::Quiet => button.px_2().border_color(AdaptiveColor::TRANSPARENT),
-        Kind::Primary => primary(button).hover(|s| s.bg(theme().primary).opacity(0.88)),
+        Kind::Normal => button
+            .bg(CONTROL)
+            .border_color(theme.input)
+            .border_t_color(CONTROL_TOP)
+            .border_b_color(CONTROL_BOTTOM)
+            .hover(|s| s.bg(CONTROL_HOVER))
+            .active(|s| s.bg(CONTROL_PRESSED).text_color(theme.muted_foreground)),
+        Kind::Quiet => button
+            .px_2()
+            .border_color(AdaptiveColor::TRANSPARENT)
+            .hover(|s| s.bg(theme.accent))
+            .active(|s| s.bg(theme.accent.opacity(0.7))),
+        Kind::Primary => primary(button)
+            .hover(|s| s.bg(|| accent().opacity(0.9)))
+            .active(|s| s.bg(|| accent().opacity(0.8))),
         Kind::Danger => {
-            let danger = theme().destructive;
+            let danger = theme.destructive;
             button
                 .bg(danger.opacity(0.1))
-                .border_color(danger.opacity(0.3))
+                .border_color(theme.input)
                 .text_color(danger)
-                .hover(|s| s.bg(danger.opacity(0.2)))
+                .hover(|s| s.bg(danger.opacity(0.16)))
+                .active(|s| s.bg(danger.opacity(0.22)))
         }
     }
 }
@@ -177,7 +225,7 @@ pub(super) fn button(
     let name = label.clone();
     action_button(id, kind)
         .accessibility_label(move || Some(name.get()))
-        .child(text(label).truncate())
+        .child(text(label).flex_shrink_1().truncate())
 }
 
 pub(super) fn icon_button(id: &str, label: String, icon: &'static str) -> ButtonElement {
@@ -189,14 +237,33 @@ pub(super) fn icon_button(id: &str, label: String, icon: &'static str) -> Button
         .child(glyph(icon))
 }
 
-pub(super) fn select_button(
-    id: &str,
-    label: impl IntoReactive<SharedString>,
-    selected: impl IntoReactive<bool>,
-) -> ButtonElement {
-    button(id, label, Kind::Normal)
-        .selected(selected.into_reactive())
-        .selected_style(primary)
+pub(super) fn list_item(id: &str, selected: impl Fn() -> bool + Copy + 'static) -> ButtonElement {
+    let theme = theme();
+    nsh_base::button()
+        .test_id(id)
+        .flex_row()
+        .items_center()
+        .w_full()
+        .gap_3()
+        .px_3()
+        .py_2()
+        .rounded_sm()
+        .hover(|s| s.bg(theme.accent))
+        .active(|s| s.bg(theme.accent.opacity(0.7)))
+        .focus_visible(|s| s.ring_inset().ring(px(2.)).ring_color(theme.ring))
+        .selected(selected)
+        .selected_style(|s| s.bg(theme.accent))
+        .child(when(selected, || {
+            view()
+                .absolute()
+                .left_0()
+                .top(relative(0.5))
+                .translate_y(relative(-0.5))
+                .w(px(3.))
+                .h(px(16.))
+                .rounded_full()
+                .bg(accent)
+        }))
 }
 
 impl Workspace {
@@ -299,7 +366,7 @@ impl Workspace {
             .tooltip(tooltip(description))
             .disabled(move || !self.state.with(|s| s.can_run(action)))
             .child(glyph("\u{e7ef}"))
-            .child(text(label).truncate())
+            .child(text(label).flex_shrink_1().text_center())
     }
 }
 
@@ -313,25 +380,25 @@ pub(super) fn check(
     control(checkbox(), id)
         .accessibility_label(label.clone())
         .justify_start()
-        .px_2()
-        .border_color(AdaptiveColor::TRANSPARENT)
+        .hover(|s| s.bg(theme().accent))
+        .disabled_style(|s| s.opacity(0.45))
         .checked(checked)
-        .indicator_style(move |s| {
-            s.size(px(16.))
+        .indicator_style(|s| {
+            s.size(px(20.))
+                .flex_none()
                 .justify_center()
                 .items_center()
                 .border_1()
-                .border_color(theme().muted_foreground)
-                .rounded(px(3.))
-                .style_when(checked, primary)
+                .border_color(STRONG)
+                .rounded_sm()
+                .checked(primary)
         })
         .indicator(
             glyph("\u{e73e}")
-                .text_size(px(11.))
-                .line_height(px(14.))
+                .text_size(px(12.))
                 .style_when(move || !checked(), |s| s.opacity(0.)),
         )
-        .child(text(label).truncate())
+        .child(text(label).flex_shrink_1().truncate())
         .on_change(move |next: &bool| change(*next))
 }
 
@@ -345,7 +412,8 @@ pub(super) fn radio_group<T: Copy + PartialEq + 'static, L: IntoReactive<SharedS
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap_2()
+        .gap_x_3()
+        .gap_y_1()
         .children(
             options
                 .into_iter()
@@ -353,10 +421,22 @@ pub(super) fn radio_group<T: Copy + PartialEq + 'static, L: IntoReactive<SharedS
                 .map(|(index, (value, label))| {
                     let label = label.into_reactive();
                     let name = label.clone();
+                    let checked = move || selected() == value;
                     control(radio(), &format!("{id}-{index}"))
-                        .checked(move || selected() == value)
-                        .checked_style(primary)
+                        .checked(checked)
                         .accessibility_label(move || Some(name.get()))
+                        .hover(|s| s.bg(theme().accent))
+                        .child(
+                            view()
+                                .size(px(20.))
+                                .flex_none()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(STRONG)
+                                .style_when(checked, |s| {
+                                    s.border(px(5.)).border_color(accent).bg(on_accent)
+                                }),
+                        )
                         .child(text(label).truncate())
                         .on_change(move |_: &bool| change(value))
                 }),

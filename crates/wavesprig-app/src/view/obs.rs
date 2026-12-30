@@ -7,23 +7,22 @@ use wavesprig_control::{Command, ObsAction, ObsView, PluginState};
 use super::{
     Workspace,
     theme::{GOOD, WARNING},
-    widgets::{Kind, badge, col, field, hint, notice, path_label, section, wrap},
+    widgets::{Kind, badge, col, field, heading, hint, notice, path_label, section, wrap},
 };
 use crate::locale::t;
 
 impl Workspace {
     pub(super) fn obs(self) -> View {
         let obs = computed(move || self.state.with(|s| s.obs.clone()));
-        view().w_full().min_w(px(0.)).child(
+        view().w_full().min_w_0().child(
             when(
                 move || obs.with(Option::is_some),
                 move || {
                     let l = self.locale();
                     col()
-                        .gap(px(16.))
                         .child(
                             col()
-                                .child(hint(t!(l, "obs-intro")))
+                                .child(text(t!(l, "obs-intro")))
                                 .child(hint(t!(l, "obs-sources"))),
                         )
                         .child(self.obs_installs(obs))
@@ -58,17 +57,13 @@ impl Workspace {
                                 }
                                 None => t!(l, "obs-version-unknown"),
                             };
-                            let title = wrap()
-                                .child(text(name).font_weight(FontWeight::SEMIBOLD))
-                                .child(badge(
-                                    l.obs_source(install.source),
-                                    theme().muted_foreground,
-                                ));
-                            col().gap(px(4.)).child(title).child(
+                            let title = wrap().child(heading(name)).child(badge(
+                                l.obs_source(install.source),
+                                theme().muted_foreground,
+                            ));
+                            col().gap_1().child(title).child(
                                 path_label(&install.path)
-                                    .test_id(&format!("obs-path-{}", install.path.display()))
-                                    .text_size(px(13.))
-                                    .text_color(theme().muted_foreground),
+                                    .test_id(&format!("obs-path-{}", install.path.display())),
                             )
                         })
                         .collect()
@@ -107,25 +102,22 @@ impl Workspace {
         let result =
             computed(move || obs.with(|obs| obs.as_ref().and_then(|o| o.last_result.clone())));
         section(t!(l, "obs-plugin"))
-            .child(
-                field(
-                    t!(l, "status"),
-                    wrap().child(dynamic(move || {
-                        let l = self.locale();
-                        plugin.get().map(|plugin| {
-                            let (label, color) = match plugin {
-                                PluginState::NotInstalled => {
-                                    (t!(l, "plugin-not-installed"), theme().muted_foreground)
-                                }
-                                PluginState::Outdated => (t!(l, "plugin-outdated"), WARNING),
-                                PluginState::Current => (t!(l, "plugin-current"), GOOD),
-                            };
-                            badge(label, color)
-                        })
-                    })),
-                )
-                .items_center(),
-            )
+            .child(field(
+                t!(l, "status"),
+                wrap().child(dynamic(move || {
+                    let l = self.locale();
+                    plugin.get().map(|plugin| {
+                        let (label, color) = match plugin {
+                            PluginState::NotInstalled => {
+                                (t!(l, "plugin-not-installed"), theme().muted_foreground)
+                            }
+                            PluginState::Outdated => (t!(l, "plugin-outdated"), WARNING),
+                            PluginState::Current => (t!(l, "plugin-current"), GOOD),
+                        };
+                        badge(label, color)
+                    })
+                })),
+            ))
             .child(field(
                 t!(l, "plugin-location"),
                 dynamic(move || {

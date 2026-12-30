@@ -4,7 +4,7 @@ use wavesprig_control::{Action, Command, ComponentStatus, Reason, Task, TaskStat
 
 use super::{
     Page, Panel, Workspace,
-    theme::{GOOD, WARNING},
+    theme::{GOOD, WARNING, accent},
     widgets::{Kind, badge, heading, hint, notice, wrap},
 };
 use crate::locale::t;
@@ -116,7 +116,7 @@ impl Workspace {
         notice(WARNING).child(
             wrap()
                 .justify_between()
-                .child(text(note).flex_1().min_w(px(0.)))
+                .child(text(note).flex_1().min_w_0())
                 .child(self.settings_actions()),
         )
     }
@@ -129,10 +129,10 @@ impl Workspace {
             None => action,
         };
         match &task.state {
-            TaskState::Running { step } => notice(theme().primary).child(
+            TaskState::Running { step } => notice(accent).child(
                 wrap()
-                    .child(heading(title).flex_1().min_w(px(0.)))
-                    .child(badge(l.step(*step), theme().primary)),
+                    .child(heading(title).flex_1().min_w_0())
+                    .child(badge(l.step(*step), accent)),
             ),
             TaskState::Cancelled => notice(theme().muted_foreground)
                 .child(self.banner_task_header(t!(l, "task-cancelled", title = title))),
@@ -188,7 +188,7 @@ impl Workspace {
                 if matches!(self.page.get(), Page::Device | Page::Recovery) =>
             {
                 (
-                    theme().primary,
+                    accent(),
                     t!(l, "component-outdated-title"),
                     t!(l, "component-outdated-text"),
                 )
@@ -214,7 +214,7 @@ impl Workspace {
 
     fn banner_task_header(self, title: String) -> View {
         wrap()
-            .child(heading(title).flex_1().min_w(px(0.)))
+            .child(heading(title).flex_1().min_w_0())
             .child(self.command(
                 "task-dismiss",
                 t!(self.locale(), "close"),

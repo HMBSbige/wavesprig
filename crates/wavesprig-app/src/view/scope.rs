@@ -6,8 +6,10 @@ use wavesprig_control::{App, AppName, CaptureMode, Command};
 
 use super::{
     Workspace,
-    theme::{GOOD, WARNING},
-    widgets::{Kind, badge, button, check, col, hint, notice, radio_group, row, section, tooltip},
+    theme::{CONTROL, CONTROL_HOVER, GOOD, STRONG, WARNING, accent},
+    widgets::{
+        Kind, badge, button, check, col, hint, notice, radio_group, row, subsection, tooltip,
+    },
 };
 use crate::locale::t;
 
@@ -31,15 +33,12 @@ impl Workspace {
         let draft = signal(String::new());
         let note = {
             let l = l.clone();
-            text(move || match mode.get() {
+            hint(move || match mode.get() {
                 CaptureMode::All => t!(l, "mode-all-note"),
                 CaptureMode::Include => t!(l, "mode-include-note"),
                 CaptureMode::Exclude => t!(l, "mode-exclude-note"),
                 CaptureMode::PerStream => t!(l, "mode-per-stream-main-note"),
             })
-            .text_size(px(13.))
-            .line_height(px(19.))
-            .text_color(theme().muted_foreground)
         };
 
         col()
@@ -73,7 +72,7 @@ impl Workspace {
                 move || {
                     let l = self.locale();
                     col().child(self.scope_app_list(mode, draft)).child(
-                        section(t!(l, "capture-guesses"))
+                        subsection(t!(l, "capture-guesses"))
                             .child(check(
                                 "scope-guesses",
                                 t!(l, "accept-guesses"),
@@ -171,7 +170,6 @@ impl Workspace {
                 .grid_template_columns("auto minmax(0, 1fr) auto")
                 .w_full()
                 .min_w_0()
-                .h(px(34.))
                 .flex_none()
                 .tooltip(tooltip(name))
                 .accessibility_description(move || {
@@ -182,9 +180,7 @@ impl Workspace {
                     })
                 })
                 .child(dynamic(move || {
-                    status
-                        .get()
-                        .map(|(label, color)| badge(label, color).ml(auto()).flex_none())
+                    status.get().map(|(label, color)| badge(label, color))
                 }))
             }))
             .child(when(
@@ -237,17 +233,19 @@ impl Workspace {
                     .on_submit(move |_: &str| submit())
                     .flex_1()
                     .min_w_0()
-                    .h(px(34.))
-                    .px_2()
+                    .min_h(px(32.))
+                    .px_3()
                     .py_1()
-                    .rounded_md()
+                    .rounded_sm()
+                    .bg(CONTROL)
                     .border_1()
                     .border_color(theme().input)
-                    .focus(|s| s.border_color(theme().ring)),
+                    .border_b_color(STRONG)
+                    .hover(|s| s.bg(CONTROL_HOVER))
+                    .focus(|s| s.border_b(px(2.)).border_b_color(accent)),
             )
             .child(
                 button("scope-add-app", t!(l, "add-app"), Kind::Normal)
-                    .h(px(34.))
                     .flex_none()
                     .disabled(move || composing.get() || !valid.get())
                     .on_press(submit),
@@ -256,7 +254,7 @@ impl Workspace {
         col()
             .child(dynamic(move || other_monitor.get().map(hint)))
             .child(
-                section(t!(l, "capture-apps"))
+                subsection(t!(l, "capture-apps"))
                     .child(list)
                     .child(add)
                     .child(when(invalid, move || {

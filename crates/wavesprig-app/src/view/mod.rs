@@ -10,7 +10,7 @@ mod recording;
 mod recovery;
 mod scope;
 mod sidebar;
-mod theme;
+pub(crate) mod theme;
 mod update;
 mod widgets;
 
@@ -24,7 +24,7 @@ use wavesprig_control::{
 
 use crate::locale::{Language, Locale, t};
 use panel::Panel;
-use widgets::{col, heading, hint, radio_group, section, wrap};
+use widgets::{col, heading, hint, page_title, radio_group, section, wrap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
@@ -168,7 +168,6 @@ impl Workspace {
                 })
             });
         col()
-            .gap_5()
             .child(
                 section(move || t!(self.locale(), "language")).child(radio_group(
                     "language",
@@ -209,11 +208,7 @@ impl Workspace {
 
     fn body(self, page: Page, selected: Option<EndpointId>) -> Scroll {
         fn title(label: impl IntoReactive<SharedString>) -> AnyElement {
-            text(label)
-                .text_size(px(22.))
-                .line_height(px(30.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .into_element()
+            page_title(text(label)).into_element()
         }
         let l = self.locale();
         let (header, content) = match page {
@@ -270,6 +265,7 @@ impl Workspace {
                 view()
                     .flex_1()
                     .min_w_0()
+                    .bg(theme::LAYER)
                     .child(dynamic(move || {
                         let (page, selected) = current.get();
                         // 语言切换时保留设置页控件及键盘焦点，其他页按新语言构造。
@@ -307,27 +303,28 @@ impl Workspace {
             self.state
                 .with(|s| matches!(s.close, CloseState::Quit | CloseState::Restart))
         });
-        let theme = theme();
-        view()
-            .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .font_family("Segoe UI Variable Text")
-            .text_size(px(14.))
-            .line_height(px(20.))
-            .child(dynamic(move || {
-                if let Some(message) = self.error.get() {
-                    return col().p_6().child(heading("WaveSprig")).child(text(message));
-                }
-                if closing.get() {
-                    return col()
-                        .p_6()
-                        .child(heading("WaveSprig"))
-                        .child(text(t!(self.locale(), "closing")));
-                }
-                untracked(|| self.shell())
-            }))
+        surface().child(dynamic(move || {
+            if let Some(message) = self.error.get() {
+                return col().p_6().child(heading("WaveSprig")).child(text(message));
+            }
+            if closing.get() {
+                return col()
+                    .p_6()
+                    .child(heading("WaveSprig"))
+                    .child(text(t!(self.locale(), "closing")));
+            }
+            untracked(|| self.shell())
+        }))
     }
+}
+
+pub(crate) fn surface() -> View {
+    let theme = theme();
+    view()
+        .size_full()
+        .bg(theme.background)
+        .text_color(theme.foreground)
+        .line_height(px(20.))
 }
 
 fn language(state: &ControlState) -> Option<Language> {

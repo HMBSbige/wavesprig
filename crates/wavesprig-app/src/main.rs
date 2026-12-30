@@ -47,7 +47,11 @@ fn main() -> ExitCode {
         return wavesprig_setup::run(args, APO);
     }
     run_app(
-        AppSource::Rust(Root::of::<WaveSprig>().app_id(APP_ID)),
+        AppSource::Rust(
+            Root::of::<WaveSprig>()
+                .app_id(APP_ID)
+                .tokens(wavesprig_app::theme_tokens()),
+        ),
         AppOptions {
             app_id: APP_ID.into(),
             title: APP_ID.into(),

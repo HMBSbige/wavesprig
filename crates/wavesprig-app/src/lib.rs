@@ -7,3 +7,4 @@ mod locale;
 mod view;
 
 pub use app::window;
+pub use view::theme::theme_tokens;

@@ -14,7 +14,7 @@ use wavesprig_control::{
 };
 
 use crate::locale::{Language, Locale, t};
-use crate::view::Workspace;
+use crate::view::{Workspace, surface};
 
 pub fn window(config: Result<Config, String>) -> desktop::Window {
     let mut attributes = WindowAttributes::default();
@@ -37,7 +37,7 @@ pub fn window(config: Result<Config, String>) -> desktop::Window {
         Err(error) => {
             let l = Locale::new(None, system);
             let message = format!("{}\n{error}", t!(l, "startup-failed"));
-            return content(window, move || view().p_6().child(text(message.clone())));
+            return content(window, move || surface().p_6().child(text(message.clone())));
         }
     };
     let initial = updates.try_recv().unwrap_or_default();

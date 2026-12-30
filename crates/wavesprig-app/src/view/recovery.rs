@@ -21,12 +21,9 @@ impl Workspace {
                     None => t!(l, "apo-unknown-signature"),
                 };
                 let component = col()
-                    .gap(px(4.))
+                    .gap_1()
                     .children(system.registered.iter().map(|path| {
-                        path_label(path.as_ref())
-                            .test_id(&format!("component-path-{path}"))
-                            .text_size(px(13.))
-                            .text_color(theme().muted_foreground)
+                        path_label(path.as_ref()).test_id(&format!("component-path-{path}"))
                     }))
                     .child(text(l.component(system.component)).text_color(
                         if system.component.needs_update() {
@@ -53,7 +50,6 @@ impl Workspace {
         }));
 
         col()
-            .gap(px(20.))
             .child(environment)
             .child(self.recovery_actions())
             .child(self.recovery_report())
@@ -86,7 +82,7 @@ impl Workspace {
                     )
                 };
                 let details = col()
-                    .gap(px(4.))
+                    .gap_1()
                     .child(text(status))
                     .child(hint(explanation))
                     .child(dynamic(move || {
@@ -134,10 +130,9 @@ impl Workspace {
             Kind::Normal
         };
         row()
-            .items_start()
-            .gap(px(12.))
-            .child(self.admin(id, label, kind, action).w(px(248.)).flex_none())
-            .child(view().flex_1().min_w(px(0.)).child(details))
+            .gap_3()
+            .child(self.admin(id, label, kind, action).w(px(256.)).flex_none())
+            .child(view().flex_1().min_w_0().child(details))
     }
 
     fn recovery_report(self) -> View {
@@ -214,12 +209,7 @@ impl Workspace {
         });
         section(t!(l, "settings-file"))
             .child(dynamic(move || {
-                path.with(|path| {
-                    path_label(path)
-                        .test_id("settings-path")
-                        .text_size(px(13.))
-                        .text_color(theme().muted_foreground)
-                })
+                path.with(|path| path_label(path).test_id("settings-path"))
             }))
             .child(dynamic(move || {
                 alert

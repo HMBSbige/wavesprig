@@ -66,18 +66,13 @@ impl Workspace {
                         clipped(summary.get())
                             .test_id("recording-scope-summary")
                             .flex_1()
-                            .text_size(px(13.))
                             .text_color(theme().muted_foreground)
                     }))
                     .child(
-                        button("recording-start", t!(l, "start-recording"), Kind::Primary)
+                        button("recording-start", t!(l, "start-recording"), Kind::Normal)
                             .flex_none()
-                            .child(
-                                view()
-                                    .size(px(9.))
-                                    .bg(theme().primary_foreground)
-                                    .rounded_full(),
-                            )
+                            .flex_row_reverse()
+                            .child(view().size(px(10.)).bg(theme().destructive).rounded_full())
                             .disabled(move || {
                                 !self.state.with(|state| state.can_record(id))
                                     || !(self.record_mix.get() || self.record_raw.get())
@@ -183,7 +178,7 @@ impl Workspace {
         col()
             .gap_3()
             .child(when(active, move || self.recording_running(true)))
-            .child(field(t!(l, "capture-scope"), scope).items_center())
+            .child(field(t!(l, "capture-scope"), scope))
             .child(self.recording_notices())
             .child(field(
                 t!(l, "record-format"),
@@ -210,26 +205,21 @@ impl Workspace {
                         .pt_3()
                         .border_t_1()
                         .border_color(theme().border)
-                        .child(
-                            text(move || {
-                                stopped.with(|recording| {
-                                    recording
-                                        .as_ref()
-                                        .map_or_else(String::new, |(_, progress)| {
-                                            t!(
-                                                self.locale(),
-                                                "last-recording",
-                                                duration = duration_text(progress.duration),
-                                                size = size_text(progress.bytes),
-                                                gaps = progress.gaps
-                                            )
-                                        })
-                                })
+                        .child(hint(move || {
+                            stopped.with(|recording| {
+                                recording
+                                    .as_ref()
+                                    .map_or_else(String::new, |(_, progress)| {
+                                        t!(
+                                            self.locale(),
+                                            "last-recording",
+                                            duration = duration_text(progress.duration),
+                                            size = size_text(progress.bytes),
+                                            gaps = progress.gaps
+                                        )
+                                    })
                             })
-                            .text_size(px(13.))
-                            .line_height(px(19.))
-                            .text_color(theme().muted_foreground),
-                        )
+                        }))
                         .child(each(
                             move || {
                                 stopped.with(|recording| {
@@ -244,8 +234,7 @@ impl Workspace {
                                 let index = index.get_untracked();
                                 let label = path_label(&file)
                                     .test_id(&format!("recording-path-{index}"))
-                                    .flex_1()
-                                    .text_size(px(13.));
+                                    .flex_1();
                                 let show = button(
                                     &format!("recording-show-file-{index}"),
                                     t!(self.locale(), "show-file"),
@@ -270,8 +259,7 @@ impl Workspace {
             .py_3()
             .border_t_1()
             .border_color(theme.border)
-            .bg(theme.card)
-            .text_color(theme.card_foreground)
+            .bg(theme.background)
     }
 
     fn recording_running(self, in_panel: bool) -> View {

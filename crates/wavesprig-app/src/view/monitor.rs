@@ -7,10 +7,10 @@ use wavesprig_control::{
 
 use super::{
     Panel, Workspace,
-    theme::{GOOD, WARNING},
+    theme::{GOOD, WARNING, accent},
     widgets::{
-        Kind, badge, button, check, col, field, glyph, heading, hint, notice, row, section,
-        select_button, tooltip, wrap,
+        Kind, badge, button, caption, check, col, field, glyph, heading, hint, list_item, notice,
+        row, subsection, tooltip, wrap,
     },
 };
 use crate::locale::t;
@@ -25,19 +25,27 @@ impl Workspace {
         col()
             .child(
                 row()
-                    .justify_between()
                     .child(
-                        row()
-                            .child(heading(t!(l, "streams")))
-                            .child(hint(move || count.get().to_string())),
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                row()
+                                    .child(heading(t!(l, "streams")))
+                                    .child(hint(move || count.get().to_string())),
+                            )
+                            .child(hint(t!(l, "streams-note"))),
                     )
-                    .child(self.panel_button(
-                        "stream-statistics",
-                        t!(l, "stream-details"),
-                        Panel::Stats,
-                    )),
+                    .child(
+                        self.panel_button(
+                            "stream-statistics",
+                            t!(l, "stream-details"),
+                            Panel::Stats,
+                        )
+                        .flex_none(),
+                    ),
             )
-            .child(hint(t!(l, "streams-note")))
             .child(when(
                 move || {
                     undecided.get() > 0
@@ -51,20 +59,25 @@ impl Workspace {
                 move || {
                     let l = self.locale();
                     notice(WARNING)
-                        .child(text(move || {
-                            t!(
-                                l,
-                                "undecided-hint",
-                                text = l.messages.undecided_streams(undecided.get())
-                            )
-                        }))
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            text(move || {
+                                t!(
+                                    l,
+                                    "undecided-hint",
+                                    text = l.messages.undecided_streams(undecided.get())
+                                )
+                            })
+                            .flex_1(),
+                        )
                         .child(when(
                             move || self.state.with(|s| !s.capture.rule.accept_guesses),
                             move || {
                                 self.command(
                                     "stream-accept-guesses",
                                     t!(self.locale(), "accept-guesses"),
-                                    Kind::Quiet,
+                                    Kind::Normal,
                                     Command::SetAcceptGuesses(true),
                                 )
                             },
@@ -156,10 +169,10 @@ impl Workspace {
         wrap()
             .test_id(&format!("stream-{key}"))
             .w_full()
-            .min_h(px(64.))
+            .min_h(px(56.))
             .flex_none()
             .px_3()
-            .py_2()
+            .py(px(6.))
             .border_b_1()
             .border_color(theme.border)
             .hover(|row| row.bg(theme.accent))
@@ -171,34 +184,27 @@ impl Workspace {
                     .min_w(px(100.))
                     .gap_1()
                     .child(
-                        text(move || name.get())
+                        heading(move || name.get())
                             .test_id("stream-name")
-                            .font_weight(FontWeight::SEMIBOLD)
                             .truncate()
                             .tooltip(dynamic(move || tooltip(name.get()))),
                     )
-                    .child(
-                        hint(l.stream_format(stream.with_untracked(|s| s.format)))
-                            .text_size(px(12.)),
-                    ),
+                    .child(hint(l.stream_format(stream.with_untracked(|s| s.format)))),
             )
             .child(
                 col()
-                    .w(px(76.))
+                    .min_w(px(76.))
                     .flex_none()
                     .items_center()
                     .gap_1()
                     .child(self.source_badge(source))
-                    .child(
-                        hint(move || {
-                            if receiving.get() {
-                                t!(self.locale(), "stream-receiving")
-                            } else {
-                                t!(self.locale(), "stream-idle")
-                            }
-                        })
-                        .text_size(px(12.)),
-                    ),
+                    .child(hint(move || {
+                        if receiving.get() {
+                            t!(self.locale(), "stream-receiving")
+                        } else {
+                            t!(self.locale(), "stream-idle")
+                        }
+                    })),
             )
             .child(self.input_level(level))
             .child(self.capture_status(stream, key))
@@ -207,10 +213,10 @@ impl Workspace {
                     .flex_none()
                     .gap_1()
                     .child(
-                        select_button("stream-preview", move || preview.get(), playing)
-                            .w(px(58.))
-                            .px_2()
-                            .border_color(AdaptiveColor::TRANSPARENT)
+                        button("stream-preview", move || preview.get(), Kind::Quiet)
+                            .selected(playing)
+                            .selected_style(|s| s.bg(theme.accent).text_color(accent))
+                            .min_w(px(60.))
                             .disabled(move || !preview_enabled.get())
                             .on_press(move || {
                                 if preview_enabled.get_untracked() {
@@ -228,7 +234,7 @@ impl Workspace {
 
     fn capture_status(self, stream: ReadSignal<StreamRow>, key: StreamKey) -> View {
         row()
-            .w(px(94.))
+            .min_w(px(94.))
             .flex_none()
             .justify_center()
             .text_center()
@@ -262,20 +268,13 @@ impl Workspace {
                                 });
                             },
                         )
-                        .h(px(24.))
-                        .min_h_0()
-                        .py_0()
                     },
                 )
                 .otherwise(move || {
                     let capture = computed(move || stream.with(|s| s.capture));
                     dynamic(move || {
                         let l = self.locale();
-                        let status = row()
-                            .test_id("capture-status")
-                            .gap_1()
-                            .text_size(px(12.))
-                            .line_height(px(16.));
+                        let status = caption(row()).test_id("capture-status").gap_1();
                         match capture.get() {
                             StreamCapture::Recorded => status
                                 .child(view().size(px(6.)).rounded_full().bg(GOOD))
@@ -300,10 +299,8 @@ impl Workspace {
             source.with(|s| {
                 let label = self.locale().messages.attribution_status(s.status());
                 match s {
-                    Source::Confirmed { .. } => row()
+                    Source::Confirmed { .. } => caption(row())
                         .gap_1()
-                        .text_size(px(12.))
-                        .line_height(px(18.))
                         .child(glyph("\u{e73e}").text_size(px(12.)).text_color(GOOD))
                         .child(text(label)),
                     Source::Guessed(_) => badge(label, WARNING),
@@ -398,7 +395,7 @@ impl Workspace {
                         })
                     }))
                     .child(
-                        section(t!(l, "capture-apps")).child(
+                        subsection(t!(l, "capture-apps")).child(
                             col()
                                 .gap_1()
                                 .child(each(
@@ -440,7 +437,7 @@ impl Workspace {
             choice.with(|(app, _)| {
                 let l = self.locale();
                 let name = l.messages.app_name(app);
-                if source.with(|s| matches!(s,Source::Guessed(guess) if guess==app)) {
+                if source.with(|s| matches!(s, Source::Guessed(guess) if guess == app)) {
                     t!(l, "confirm-guess", app = name)
                 } else {
                     name
@@ -455,16 +452,11 @@ impl Workspace {
                 |s| s.pt_2().border_t_1().border_color(theme().border),
             )
             .child(
-                select_button(
-                    &format!("stream-source-app-{app}"),
-                    move || label.get(),
-                    selected,
-                )
-                .w_full()
-                .min_w_0()
-                .justify_start()
-                .tooltip(dynamic(move || tooltip(label.get())))
-                .on_press(move || confirm(Some(app.clone()))),
+                list_item(&format!("stream-source-app-{app}"), selected)
+                    .accessibility_label(move || Some(label.get().into()))
+                    .child(text(move || label.get()).flex_1().truncate())
+                    .tooltip(dynamic(move || tooltip(label.get())))
+                    .on_press(move || confirm(Some(app.clone()))),
             )
     }
 

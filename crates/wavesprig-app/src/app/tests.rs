@@ -6,7 +6,7 @@ use std::{
 use nsh_core::{
     element::{desktop, engine_context},
     file_dialog::FileRequest,
-    platform::{Idiom, Os},
+    platform::{ColorScheme, Idiom, Os},
     prelude::*,
 };
 use nsh_engine::EngineConfig;
@@ -115,7 +115,7 @@ impl Ui {
     fn new() -> Self {
         let (events, commands) = mpsc::channel();
         let (snapshots, updates) = async_channel::bounded(1);
-        let mut config = EngineConfig::new(Root::of::<Fixture>());
+        let mut config = EngineConfig::new(Root::of::<Fixture>().tokens(crate::theme_tokens()));
         config.context = config.context.with(Fixture { updates, events });
         config.environment.os = Os::Windows;
         config.environment.idiom = Idiom::Desktop;
@@ -137,6 +137,10 @@ impl Ui {
 
     fn click(&mut self, id: &str) {
         self.app.press(&format!("id:{id}")).unwrap();
+    }
+
+    fn bounds(&self, selector: &str) -> Bounds<Points> {
+        self.app.screen().layout(selector).unwrap().unwrap().bounds
     }
 
     fn disabled(&self, id: &str) {
@@ -189,24 +193,50 @@ fn long_device_and_stream_labels_fit_beside_their_actions_at_minimum_width() {
     headset.is_default = true;
     headset.name = "Headphones (USB Multichannel Studio Output) ".repeat(3);
     headset.device = "High Definition 7.1 USB Studio Audio Interface ".repeat(3);
-    let stream = &mut Arc::make_mut(&mut scene.live).streams[0];
-    stream.candidates = vec![
-        "ExceptionallyLongApplicationNameThatWouldHideTheStatus.exe"
-            .parse()
-            .unwrap(),
-    ];
+    let app = format!("{}.exe", "LongApplication".repeat(9));
+    Arc::make_mut(&mut scene.live).streams[0].candidates = vec![app.parse().unwrap()];
     for (lang, label) in [("en", "Default"), ("zh-CN", "默认")] {
         Arc::make_mut(&mut scene.state).language = Some(lang.into());
         ui.publish(scene.clone());
-        let bounds = |selector: &str| ui.app.screen().layout(selector).unwrap().unwrap().bounds;
-        let stop = bounds("id:monitor-stop");
-        assert!(bounds("id:device-name").right() < stop.left());
-        assert!(bounds(&format!("text:{label}")).right() < stop.left());
-        let status = bounds("id:capture-status");
-        let listen = bounds("id:stream-preview");
+        let stop = ui.bounds("id:monitor-stop");
+        assert!(ui.bounds("id:device-name").right() < stop.left());
+        assert!(ui.bounds(&format!("text:{label}")).right() < stop.left());
+        let status = ui.bounds("id:capture-status");
+        let listen = ui.bounds("id:stream-preview");
         assert!(status.right() < listen.left());
         assert!(status.top() >= listen.top() && status.bottom() <= listen.bottom());
         assert!(status.size.height <= px(18.));
+    }
+    ui.click("stream-source");
+    let choice = format!("id:stream-source-app-{app}");
+    assert!(ui.bounds(&format!("{choice} >> text:{app}")).right() <= ui.bounds(&choice).right());
+}
+
+#[test]
+fn system_colors_follow_windows_without_recreating_the_open_panel() {
+    let mut ui = Ui::new();
+    ui.click("output-mix");
+    let mut snapshot = monitoring(1);
+    Arc::make_mut(&mut Arc::make_mut(&mut snapshot.state).settings).dirty = true;
+    ui.publish(snapshot);
+    let panel = ui.app.screen().id("id:dialog").unwrap();
+    for (scheme, dark, fill, text) in [
+        (ColorScheme::Light, 0x80_c0_ff, 0x00_44_88_ff, 0xff_ff_ff_ff),
+        (ColorScheme::Dark, 0x80_c0_ff, 0x80_c0_ff_ff, 0x00_00_00_ff),
+        (ColorScheme::Dark, 0x77_dd_99, 0x77_dd_99_ff, 0x00_00_00_ff),
+    ] {
+        ui.app
+            .set_environment("Windows colors", |env| {
+                env.color_scheme = scheme;
+                env.accent_color = Some(AdaptiveColor::rgb(0x00_44_88, dark));
+            })
+            .unwrap();
+        let screen = ui.app.screen();
+        assert_eq!(screen.id("id:dialog").unwrap(), panel);
+        let save = screen.view_style("id:mix-save").unwrap().unwrap();
+        let label = screen.span_style("id:mix-save >> text:Save").unwrap();
+        assert_eq!(save.background_color, Some(fill));
+        assert_eq!(label.color.0, text);
     }
 }
 

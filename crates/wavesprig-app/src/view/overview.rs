@@ -6,8 +6,8 @@ use wavesprig_control::{
 
 use super::{
     Page, Workspace,
-    theme::{WARNING, tone},
-    widgets::{Kind, button, col, field, heading, hint, notice, section, wrap},
+    theme::{WARNING, accent, on_accent, tone},
+    widgets::{Kind, button, col, field, heading, hint, notice, subsection, wrap},
 };
 use crate::locale::t;
 
@@ -68,9 +68,7 @@ impl Workspace {
             },
         );
 
-        notice(theme().muted_foreground)
-            .bg(move || color.get().opacity(0.1))
-            .border_color(color)
+        notice(color)
             .w_full()
             .min_w_0()
             .whitespace_normal()
@@ -81,9 +79,7 @@ impl Workspace {
                     };
                     let l = self.locale();
                     vec![
-                        heading(l.health_title(health))
-                            .text_color(tone(health.tone()))
-                            .into_element(),
+                        heading(l.health_title(health)).into_element(),
                         text(l.health_reason(health)).into_element(),
                         hint(l.health_advice(health)).into_element(),
                     ]
@@ -164,18 +160,13 @@ impl Workspace {
         let l = self.locale();
         let theme = theme();
         let node = |label: String, tap: bool| {
-            let (bg, fg) = if tap {
-                (theme.primary, theme.primary_foreground)
-            } else {
-                (theme.secondary, theme.secondary_foreground)
-            };
             view()
-                .rounded_md()
+                .rounded_sm()
                 .px_2()
                 .py_1()
                 .max_w_full()
-                .text_color(fg)
-                .bg(bg)
+                .bg(theme.accent)
+                .when(tap, |s| s.bg(accent).text_color(on_accent))
                 .child(text(label))
         };
         let next = |path: View, label, tap| path.child(hint("→")).child(node(label, tap));
@@ -196,18 +187,15 @@ impl Workspace {
         let mix = next(input, t!(l, "node-mix"), false);
         let output = chain.post_mix().fold(mix, effect);
         let path = next(output, t!(l, "node-device"), false);
-        let (branch, color) = if entry_present {
-            (t!(l, "path-active"), theme.primary)
+        let branch = if entry_present {
+            text(t!(l, "path-active")).text_color(accent)
         } else {
-            (t!(l, "path-inactive"), theme.muted_foreground)
+            text(t!(l, "path-inactive")).text_color(theme.muted_foreground)
         };
 
-        section(t!(l, "signal-path"))
-            .child(field(t!(l, "overview-main-path"), path).items_center())
-            .child(field(
-                t!(l, "overview-tap-branch"),
-                text(branch).min_w_0().text_color(color),
-            ))
+        subsection(t!(l, "signal-path"))
+            .child(field(t!(l, "overview-main-path"), path))
+            .child(field(t!(l, "overview-tap-branch"), branch.min_w_0()))
             .child(hint(t!(l, "overview-signal-note")))
     }
 
@@ -218,7 +206,7 @@ impl Workspace {
         not_enabled: bool,
     ) -> View {
         let l = self.locale();
-        let mut section = section(t!(l, "chain-title"));
+        let mut section = subsection(t!(l, "chain-title"));
         if chain.modern() {
             section = section.child(self.overview_effects(t!(l, "chain-sfx"), &chain.stream));
             if !chain.mode.is_empty() {
@@ -288,7 +276,7 @@ impl Workspace {
 
     fn overview_hub(self, hub: Option<&HubView>) -> View {
         let l = self.locale();
-        let section = section(t!(l, "hub-title"));
+        let section = subsection(t!(l, "hub-title"));
         let Some(hub) = hub else {
             return section.child(hint(t!(l, "overview-hub-absent")));
         };

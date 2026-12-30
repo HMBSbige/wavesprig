@@ -8,8 +8,8 @@ use wavesprig_control::{
 
 use super::{
     Panel, Workspace,
-    theme::WARNING,
-    widgets::{Kind, button, check, col, field, field_row, hint, notice, radio_group, row, wrap},
+    theme::{NEUTRAL, STRONG, WARNING, accent},
+    widgets::{Kind, button, check, col, field_row, hint, notice, radio_group, row, wrap},
 };
 use crate::locale::t;
 
@@ -75,14 +75,14 @@ impl MixControl {
     ) -> View {
         let readout = computed(move || self.readout(value()));
         let theme = theme();
-        let primary = theme.primary;
         let muted = theme.muted_foreground;
-        let color = move || if enabled() { primary } else { muted };
+        let color = move || if enabled() { accent() } else { NEUTRAL };
         let bar = self
             .slider()
             .test_id(id)
             .value(move || Some(SliderValue::Single(value())))
             .disabled(move || !enabled())
+            .disabled_style(|s| s.opacity(0.5))
             .accessibility_label(move || {
                 Some(SharedString::from(format!("{name}: {}", readout.get())))
             })
@@ -96,16 +96,19 @@ impl MixControl {
             })
             .flex_1()
             .min_w(px(80.0))
-            .track_style(|s| s.w_full().h(px(28.0)).px(px(7.0)).justify_center())
-            .indicator_style(|s| s.h(px(4.0)).rounded_full().bg(theme.input))
+            .track_style(|s| s.w_full().h(px(32.)).px_3().justify_center())
+            .indicator_style(|s| s.h(px(4.)).rounded_full().bg(STRONG))
             .range_style(move |s| s.rounded_full().bg(color))
-            .thumb_class("focus-visible:outline-2")
+            .thumb_class("border-4 hover:border-3 data-dragging:border-5 focus-visible:outline-2")
             .thumb_style(|s| {
-                s.size(px(12.0))
+                s.size(px(20.))
                     .rounded_full()
                     .bg(color)
+                    .border_color(theme.popover)
+                    .ring(px(1.))
+                    .ring_color(theme.input)
                     .outline_color(theme.ring)
-                    .outline_offset(px(2.0))
+                    .outline_offset(px(2.))
             });
         let controls = row().child(bar).child(
             text(move || readout.get())
@@ -138,7 +141,6 @@ fn mix_toggle(
     check(id, label, checked, change)
         .flex_row_reverse()
         .justify_between()
-        .text_color(theme().muted_foreground)
         .w_full()
 }
 
@@ -254,7 +256,12 @@ impl Workspace {
                     })
                     .into_element()
                 }
-                _ => hint(label).into_element(),
+                _ => text(label)
+                    .style_when(
+                        move || !enabled(),
+                        |s| s.text_color(theme().muted_foreground),
+                    )
+                    .into_element(),
             };
             control.field(
                 id,
@@ -273,7 +280,7 @@ impl Workspace {
                 let _ = alert.get();
                 untracked(|| self.settings_alert())
             }))
-            .child(field(t!(l, "output-layout"), layouts).items_center())
+            .child(field_row(text(t!(l, "output-layout")), layouts).items_center())
             .child(control(
                 "mix-center",
                 t!(l, "center-fold"),
@@ -301,7 +308,7 @@ impl Workspace {
                 t!(l, "latency"),
                 MixControl::Latency,
             ))
-            .child(field(t!(l, "endpoint-volume"), follows).items_center())
+            .child(field_row(text(t!(l, "endpoint-volume")), follows).items_center())
     }
 
     pub(super) fn mix_actions(self, endpoint: EndpointId) -> View {
@@ -320,23 +327,19 @@ impl Workspace {
         row()
             .justify_between()
             .flex_none()
-            .mx_5()
+            .mx_6()
             .mt_3()
             .pt_3()
             .border_t_1()
             .border_color(theme().border)
             .child(actions)
-            .child(
-                text(move || {
-                    if dirty.get() {
-                        t!(l, "unsaved")
-                    } else {
-                        t!(l, "saved")
-                    }
-                })
-                .text_size(px(13.0))
-                .text_color(theme().muted_foreground),
-            )
+            .child(hint(move || {
+                if dirty.get() {
+                    t!(l, "unsaved")
+                } else {
+                    t!(l, "saved")
+                }
+            }))
     }
 
     fn mix_route(self, endpoint: EndpointId) -> RouteSettings {

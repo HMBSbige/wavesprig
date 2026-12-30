@@ -4,7 +4,7 @@ use wavesprig_control::{CloseState, Command, UpdateState};
 
 use super::{
     Workspace,
-    theme::{GOOD, WARNING},
+    theme::{GOOD, WARNING, accent},
     widgets::{Kind, button, check, col, field, heading, hint, notice, section, wrap},
 };
 use crate::locale::t;
@@ -28,7 +28,7 @@ impl Workspace {
                 )),
                 UpdateState::UpToDate => Some((t!(l, "update-up-to-date"), GOOD)),
                 UpdateState::Available(_) | UpdateState::Checking { known: Some(_), .. } => {
-                    Some((t!(l, "update-available"), theme().primary))
+                    Some((t!(l, "update-available"), accent()))
                 }
                 _ => None,
             })
@@ -126,7 +126,7 @@ impl Workspace {
                         .test_id("update-installing-progress")
                         .indeterminate(true)
                         .accessibility_label(label.clone())
-                        .child(text(label).text_color(theme().primary))
+                        .child(text(label).text_color(accent))
                 },
             ))
             .child(when(
@@ -249,13 +249,13 @@ impl Workspace {
                     .w_full()
                     .track_style(|s| {
                         s.w_full()
-                            .h(px(6.))
-                            .rounded(px(3.))
+                            .h(px(4.))
+                            .rounded_full()
                             .overflow_hidden()
                             .bg(theme().border)
                     })
                     .indicator_style(move |s| {
-                        let s = s.h_full().bg(theme().primary);
+                        let s = s.h_full().bg(accent);
                         if download.get().1 == 0 {
                             s.w(relative(0.35))
                         } else {
